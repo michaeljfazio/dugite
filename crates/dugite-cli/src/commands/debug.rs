@@ -126,7 +126,7 @@ impl DebugCmd {
 }
 
 /// `debug check-node-configuration` — verify each declared genesis file
-/// (Byron/Shelley/Alonzo/Conway) exists at its declared path (resolved
+/// (Byron/Shelley/Alonzo/Conway/Dijkstra) exists at its declared path (resolved
 /// relative to the config file's own directory, matching cardano-node's own
 /// convention) and its blake2b-256 hash matches the declared
 /// `<Era>GenesisHash` field.
@@ -153,11 +153,12 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."));
 
-    const ERAS: [(&str, &str); 4] = [
+    const ERAS: [(&str, &str); 5] = [
         ("Byron", "ByronGenesisFile"),
         ("Shelley", "ShelleyGenesisFile"),
         ("Alonzo", "AlonzoGenesisFile"),
         ("Conway", "ConwayGenesisFile"),
+        ("Dijkstra", "DijkstraGenesisFile"),
     ];
 
     let mut any_checked = false;
@@ -416,12 +417,15 @@ mod tests {
                 false,
             ),
         ];
-        for (i, (body, passes)) in cases.iter().enumerate() {
+        let dijkstra =
+            |(body, passes): &(String, bool)| (body.replace("Conway", "Dijkstra"), *passes);
+        let cases = cases.iter().map(dijkstra).chain(cases.clone());
+        for (i, (body, passes)) in cases.enumerate() {
             let path = dir.path().join(format!("c{i}.json"));
-            std::fs::write(&path, body).unwrap();
+            std::fs::write(&path, &body).unwrap();
             assert_eq!(
                 cmd_check_node_configuration(&path).is_ok(),
-                *passes,
+                passes,
                 "case {i}: {body}"
             );
         }

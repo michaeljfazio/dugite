@@ -929,7 +929,7 @@ Source: `ouroboros-network/ouroboros-network/lib/Ouroboros/Network/Diffusion/Pol
 ### Identity
 - **Protocol ID:** 0 (same as N2N, runs on raw socket before mux)
 - **Direction:** Same as N2N: client proposes, server accepts or refuses
-- **Versions:** V23 (=32791); V16 (=32784) through V22 (=32790) before cardano-node 11.2
+- **Versions:** V23 (=32791) and, from cardano-node 12.0, V24 (=32792); V16 (=32784) through V22 (=32790) before cardano-node 11.2
 
 ### Wire Format
 
@@ -944,7 +944,7 @@ MsgRefuse          = [2, refuseReason]
 MsgQueryReply      = [3, versionTable]
 
 ; N2C version numbers have bit 15 set to distinguish from N2N
-versionNumber = 32791    ; V23
+versionNumber = 32791 / 32792    ; V23, V24
 
 ; Encoding: versionNumber_wire = logical_version | 0x8000
 ; Decoding: logical_version = wire_value & 0x7FFF (after verifying bit 15 is set)
@@ -968,6 +968,7 @@ with entries sorted in **ascending key order**.
 | V21 | 32789 | New ProtVer codec for Shelley-Babbage; GetPoolDistr2, GetStakeDistribution2, GetMaxMajorProtVersion |
 | V22 | 32790 | SRV records in GetBigLedgerPeerSnapshot |
 | V23 | 32791 | GetDRepDelegations; LedgerPeerSnapshot includes block hash + NetworkMagic |
+| V24 | 32792 | GetStakePoolState, GetLeiosCommittee; GetGenesisConfig with `extraConfig` |
 
 Source: `cardano-diffusion/api/lib/Cardano/Network/NodeToClient/Version.hs`
 
@@ -1261,13 +1262,19 @@ era_query = [1, tag=0]    ; GetLedgerTip
 | 37 | GetStakeDistribution2 | V21 |
 | 38 | GetMaxMajorProtocolVersion | V21 |
 | 39 | GetDRepDelegations | V23 |
+| 40 | GetStakePoolState | V24 (answered on V23 too) |
+| 41 | GetLeiosCommittee | V24 (answered on V23 too) |
 
-Dugite serves every tag that exists at V23; the dispatch lives in
+Dugite serves every tag that exists at V23 or V24; the dispatch lives in
 `crates/dugite-node/src/node/n2c_query/mod.rs`. `GetFuturePParams` (33)
 answers `Nothing`, or the parameters that are certain or expected for the next
 epoch. `GetLedgerPeerSnapshot` (34) has only the V23
 shape, with a peer kind. Tags 4, 5 and 21 do not exist at V23: like any other
 undecodable query they end the protocol.
+
+The replies are those of cardano-node 12.0.1, in every era. `DebugEpochState` (8),
+`DebugNewEpochState` (12) and `DebugChainDepState` (13) have another form than in
+cardano-node 11.2, whatever version was agreed on.
 
 Beyond the Shelley `BlockQuery` tags, Dugite also serves the top-level queries
 `GetSystemStart`, `GetChainBlockNo`, `GetChainPoint`; the `QueryAnytime` query

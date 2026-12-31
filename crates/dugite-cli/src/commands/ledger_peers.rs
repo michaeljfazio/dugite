@@ -12,9 +12,12 @@ use super::query::ratio_to_f64;
 use super::tx_metadata::Json;
 use dugite_primitives::haskell_show::haskell_show_double;
 
-/// `[2, [point, magic, pools]]` for the big pools, `[3, ..]` for all of them. `version` is that of
-/// the connection.
-pub(super) fn snapshot(d: &mut Decoder<'_>, all: bool, version: u16) -> Result<Json> {
+/// The version that the file names is that of its format, and not that of the connection
+/// (ouroboros-network `LedgerPeers/Type.hs` L187, L198). A node reads no other one (L215).
+const FORMAT: u16 = 23;
+
+/// `[2, [point, magic, pools]]` for the big pools, `[3, ..]` for all of them.
+pub(super) fn snapshot(d: &mut Decoder<'_>, all: bool) -> Result<Json> {
     fields(d, 2, "ledger peer snapshot")?;
     let (wanted, name) = if all {
         (3, "allLedgerPools")
@@ -29,7 +32,7 @@ pub(super) fn snapshot(d: &mut Decoder<'_>, all: bool, version: u16) -> Result<J
     let pools = indefinite(d, |d| pool(d, all))?;
     Ok(object([
         ("NetworkMagic", number(magic)),
-        ("NodeToClientVersion", number(version)),
+        ("NodeToClientVersion", number(FORMAT)),
         ("Point", point),
         (name, Json::Array(pools)),
     ]))

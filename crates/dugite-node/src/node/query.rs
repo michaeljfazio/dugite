@@ -332,7 +332,6 @@ fn build_live_stake_pools(
 /// was then reported as a key credential.
 fn build_snapshot_stake_data(
     snap: &dugite_ledger::state::StakeSnapshot,
-    dijkstra: bool,
 ) -> super::n2c_query::SnapshotStakeData {
     use super::n2c_query::types::LeiosSnapshotPart;
     use super::n2c_query::{PoolSnapshotEntry, SnapshotStakeData};
@@ -443,11 +442,11 @@ fn build_snapshot_stake_data(
     SnapshotStakeData {
         stake_entries,
         pool_entries,
-        leios: dijkstra.then(|| LeiosSnapshotPart {
+        leios: LeiosSnapshotPart {
             committee_size: snap.leios_committee_size,
             max_key_age: snap.leios_max_key_age,
             committee: snap.leios_committee(),
-        }),
+        },
     }
 }
 
@@ -724,7 +723,6 @@ fn pool_params_snapshot(
 pub(crate) fn build_ledger_state_detail(
     ls: &dugite_ledger::LedgerState,
 ) -> crate::node::n2c_query::LedgerStateDetail {
-    use crate::node::n2c_query::types::DijkstraStateDetail;
     use crate::node::n2c_query::{
         FutureGenDelegSnapshot, InstantaneousRewardsSnapshot, LedgerAccountEntry,
         LedgerStakePoolState, LedgerStateDetail,
@@ -852,11 +850,9 @@ pub(crate) fn build_ledger_state_detail(
             )
             .collect(),
         instantaneous_rewards,
-        dijkstra: (ls.era >= Era::Dijkstra).then(|| DijkstraStateDetail {
-            last_tick_slot: ls.tip.point.slot().map_or(0, |slot| slot.0),
-            bls_key_hashes: ls.certs.bls_key_hashes.iter().map(|hash| hash.0).collect(),
-            last_eb_announcement: ls.last_eb_announcement,
-        }),
+        last_tick_slot: ls.tip.point.slot().map_or(0, |slot| slot.0),
+        bls_key_hashes: ls.certs.bls_key_hashes.iter().map(|hash| hash.0).collect(),
+        last_eb_announcement: ls.last_eb_announcement,
     }
 }
 
@@ -1096,12 +1092,14 @@ fn build_pulsing_reward_update(
             fv_prot_ver: snap.free_vars.prot_ver,
             // `startStep` freezes them from the parameters of the epoch that ended
             // (`Shelley/LedgerState/PulsingReward.hs`), which stay until the boundary.
-            min_pool_cost_and_margin: inputs.epochs.prev_protocol_params.dijkstra.as_ref().map(
+            // Before Dijkstra there is no such margin: `ppMinPoolMarginG` is 0.
+            min_pool_cost: inputs.epochs.prev_protocol_params.min_pool_cost.0,
+            min_pool_margin: inputs.epochs.prev_protocol_params.dijkstra.as_ref().map_or(
+                (0, 1),
                 |own| {
-                    let margin = &own.min_pool_margin;
                     (
-                        inputs.epochs.prev_protocol_params.min_pool_cost.0,
-                        (margin.numerator, margin.denominator),
+                        own.min_pool_margin.numerator,
+                        own.min_pool_margin.denominator,
                     )
                 },
             ),
@@ -1700,13 +1698,8 @@ impl QueryConstants {
 
         // Build full per-credential snapshot data for DebugNewEpochState (cncli snapshot).
         // Credential types come from the snapshot's own typed keys.
-        let dijkstra = ls.era >= Era::Dijkstra;
-        let of_snapshot = |snap: Option<&dugite_ledger::state::StakeSnapshot>| match snap {
-            Some(snap) => build_snapshot_stake_data(snap, dijkstra),
-            None => super::n2c_query::SnapshotStakeData {
-                leios: dijkstra.then(Default::default),
-                ..Default::default()
-            },
+        let of_snapshot = |snap: Option<&dugite_ledger::state::StakeSnapshot>| {
+            snap.map(build_snapshot_stake_data).unwrap_or_default()
         };
         let snap_mark = of_snapshot(ls.epochs.snapshots.mark.as_ref());
         let snap_set = of_snapshot(ls.epochs.snapshots.set.as_ref());
@@ -3600,7 +3593,7 @@ mod tests {
         let mut dec = minicbor::Decoder::new(&inner);
         assert_eq!(dec.array().unwrap(), Some(4)); // EpochState
         dec.skip().unwrap(); // ChainAccountState
-        assert_eq!(dec.array().unwrap(), Some(2)); // LedgerState
+        assert_eq!(dec.array().unwrap(), Some(3)); // LedgerState
         assert_eq!(dec.array().unwrap(), Some(3)); // CertState
         assert_eq!(dec.array().unwrap(), Some(3)); // VState
         dec.skip().unwrap(); // vsDReps
@@ -4096,7 +4089,7 @@ mod tests {
         snap.delegations = Arc::new([(script, pool)].into_iter().collect());
         snap.stake_distribution = Arc::new([(script, Lovelace(11))].into_iter().collect());
 
-        let data = build_snapshot_stake_data(&snap, false);
+        let data = build_snapshot_stake_data(&snap);
         assert_eq!(data.stake_entries, [(1, [0x5e; 28], 11, [0x90; 28])]);
     }
 
@@ -4277,7 +4270,7 @@ mod tests {
         let mut ls = pulsing_ledger();
         let pool_id = vec![0x60u8; 28];
         let snap_go = crate::node::n2c_query::SnapshotStakeData {
-            leios: None,
+            leios: Default::default(),
             stake_entries: vec![],
             pool_entries: vec![crate::node::n2c_query::PoolSnapshotEntry {
                 pool_id: pool_id.clone(),
@@ -4456,7 +4449,7 @@ mod tests {
             .snapshots
             .go
             .as_ref()
-            .map(|snap| build_snapshot_stake_data(snap, false))
+            .map(build_snapshot_stake_data)
             .unwrap_or_default();
         let ru = LazyRewardUpdate::of(ls, ls.security_param).get(&snap_go);
         let mut buf = Vec::new();
@@ -5292,7 +5285,7 @@ mod tests {
     #[test]
     fn snapshot_stake_data_reports_unfiltered_delegator_facts() {
         let (snap, _, pool_q) = zero_stake_delegator_snapshot();
-        let data = build_snapshot_stake_data(&snap, false);
+        let data = build_snapshot_stake_data(&snap);
         let q = data
             .pool_entries
             .iter()

@@ -203,6 +203,7 @@
                     }
                 },
                 "pstate": {
+                    "blsKeyHashes": [],
                     "futureStakePoolParams": {},
                     "retiring": {},
                     "stakePools": {
@@ -317,6 +318,7 @@
                     "numDormantEpochs": 2
                 }
             },
+            "lastEbAnnouncement": null,
             "utxoState": {
                 "deposited": 1040000000,
                 "fees": 1284909831,
@@ -3378,7 +3380,9 @@
             },
             "pstakeMark": {
                 "epochNo": 2,
+                "leiosCommittee": [],
                 "leiosCommitteeSize": 0,
+                "leiosMaxKeyAge": 0,
                 "snapShot": {
                     "activeStake": {
                         "keyHash-04ed2b91b6f6377c69a820fcc15492935ce73a46f095f1b7f424a796": {

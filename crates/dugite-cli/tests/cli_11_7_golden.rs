@@ -191,6 +191,70 @@ fn bls_registration_certificate_offline() {
 }
 
 #[test]
+fn the_verification_key_of_a_bls_key() {
+    let out = scratch("bls-vkey").join("k");
+    for n in ["bls1", "bls2"] {
+        let key = format!("keys/{n}.skey");
+        let args = ["key", "verification-key", "--signing-key-file", &key];
+        let to = ["--verification-key-file", out.to_str().unwrap()];
+        ok(V12, &[&args[..], &to].concat());
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+        };
+        assert_eq!(
+            read(&out),
+            read(&golden(V12).join(format!("keys/{n}.vkey")))
+        );
+    }
+}
+
+/// The parameters come from the output of `query pool-state` (`pool-state.args`).
+#[test]
+fn bls_registration_certificate_offline_from_a_pool_state() {
+    let dir = scratch("bls-state");
+    let args = std::fs::read_to_string(golden(V12).join("pool-state.args")).unwrap();
+    let (mut written, mut refused) = (0, 0);
+    for line in args.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let (name, pool) = (words[0], words[1].repeat(28));
+        let out = dir.join(format!("{name}.cert"));
+        let mut args = vec![
+            "dijkstra",
+            "stake-pool",
+            "bls-registration-certificate",
+            "offline",
+            "--pool-state-file",
+            "pool-state.json",
+            "--stake-pool-id",
+            &pool,
+            "--bls-signing-key-file",
+            "keys/bls2.skey",
+            "--out-file",
+            out.to_str().unwrap(),
+        ];
+        args.extend(&words[2..]);
+        if !golden(V12).join(format!("bls/{name}.rc")).exists() {
+            let o = ok(V12, &args);
+            same_file(V12, &format!("bls/{name}.cert"), &out);
+            same(V12, &format!("bls/{name}.stderr"), &o.stderr);
+            written += 1;
+            continue;
+        }
+        let o = dugite(V12, &args);
+        assert_eq!(o.status.code(), Some(1), "{name}");
+        assert!(!out.exists(), "{name}");
+        // The text for a wrong command line is another one.
+        let want = std::fs::read_to_string(golden(V12).join(format!("bls/{name}.stderr"))).unwrap();
+        if let Some(error) = want.lines().find(|l| l.starts_with("Error: ")) {
+            let stderr = String::from_utf8_lossy(&o.stderr);
+            assert!(stderr.contains(error), "{name}: {stderr}");
+        }
+        refused += 1;
+    }
+    assert_eq!((written, refused), (6, 6));
+}
+
+#[test]
 fn bls_registration_refuses_a_non_registration() {
     let dir = scratch("bls-not-reg");
     let out = dir.join("x.cert");

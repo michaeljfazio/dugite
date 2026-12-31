@@ -87,7 +87,10 @@ fn hold_builds(h: &Harness) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
 
 /// The tip of the state that a client which acquires now is given.
 async fn acquired_tip(h: &Harness) -> Point {
-    let connection = PerQueryHandler::new(h.node.local_states.clone());
+    let connection = PerQueryHandler::new(
+        h.node.local_states.clone(),
+        dugite_network::handshake::n2c::N2C_V24,
+    );
     let state = connection.run_acquire(&AcquireTarget::VolatileTip).await;
     let state = state.expect("a state").expect("the tip can be acquired");
     state.tip.point.clone()
@@ -403,7 +406,10 @@ fn at(block: (u64, Hash32)) -> AcquireTarget {
 }
 
 async fn acquire(h: &Harness, target: &AcquireTarget) -> Result<AcquiredState, AcquireFailure> {
-    let connection = PerQueryHandler::new(h.node.local_states.clone());
+    let connection = PerQueryHandler::new(
+        h.node.local_states.clone(),
+        dugite_network::handshake::n2c::N2C_V24,
+    );
     let acquired = connection.run_acquire(target).await;
     acquired.expect("not refused")
 }

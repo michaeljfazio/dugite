@@ -1,11 +1,18 @@
-//! `query ledger-state`: the ledger's `NewEpochState` (Conway), written as cardano-cli 11.7.0.0
-//! writes it. The fixtures in `tests/fixtures/ledger_state` hold what it printed.
+//! `query ledger-state`: the ledger's `NewEpochState` (Conway and Dijkstra), written as cardano-cli
+//! 12.0.0.0 writes it. The fixtures in `tests/fixtures/ledger_state` hold what it printed.
+//!
+//! cardano-node 12.0 gave the state another form, in every era. The form of 11.2 is read too, which
+//! cardano-cli 12 does not do: what it lacks is empty.
 //!
 //! An error names the way to the field that cannot be read. cardano-cli prints the CBOR in an
 //! annotated form then; `--output-text` gives the bytes.
 
 use anyhow::{anyhow, bail, ensure, Result};
+use minicbor::data::Type;
 use minicbor::Decoder;
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
 use dugite_primitives::haskell_show::haskell_show_double;
 
@@ -15,19 +22,33 @@ use super::ledger_json::{
     anchor, credential, drep, fields, hash, list, map, maybe, nullable, number, object, or_null,
     set, string, unit_interval,
 };
-use super::pool_state::{metadata, pool_params, relay};
+use super::pool_state::{
+    bls_key, bls_key_state, metadata, pool_params, relay, BlsKeyState, BLS_KEY_HASH,
+};
 use super::tx_metadata::Json;
 
-/// `NewEpochState`. cardano-cli leaves out its last field, the AVVM addresses. `era` is the
-/// index of the era that the reply is of.
+/// `NewEpochState`. cardano-cli leaves out its first field, the slot of the last tick, and the
+/// last, the AVVM addresses. `era` is the index of the era that the reply is of.
 pub(super) fn ledger_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 7, "NewEpochState")?;
+    // The form of 11.2 begins with the epoch, and the blocks follow.
+    let mut ahead = d.clone();
+    ahead.skip()?;
+    let has_slot = !matches!(ahead.datatype()?, Type::Map | Type::MapIndef);
+    if has_slot {
+        field(d, "lastTickSlotNo", natural)?;
+    }
     let epoch = field(d, "lastEpoch", natural)?;
     let before = field(d, "blocksBefore", |d| by_pool(d, natural))?;
     let current = field(d, "blocksCurrent", |d| by_pool(d, natural))?;
-    let state = field(d, "stateBefore", |d| epoch_state(d, era))?;
+    let (state, set) = field(d, "stateBefore", |d| epoch_state(d, era))?;
     let update = field(d, "possibleRewardUpdate", |d| maybe(d, reward_update))?;
-    let stake = field(d, "stakeDistrib", pool_distr)?;
+    let stake = if has_slot {
+        // Nodes no longer send the distribution, which the snapshot gives.
+        set.json()
+    } else {
+        field(d, "stakeDistrib", pool_distr)?
+    };
     d.skip()?;
     Ok(object([
         ("lastEpoch", epoch),
@@ -85,7 +106,7 @@ fn hash_json<const N: usize>(d: &mut Decoder<'_>) -> Result<Json> {
 }
 
 /// A `Rational`, in lowest terms.
-fn rational(d: &mut Decoder<'_>) -> Result<Json> {
+pub(super) fn rational(d: &mut Decoder<'_>) -> Result<Json> {
     ensure!(d.tag()?.as_u64() == 30, "not a ratio");
     fields(d, 2, "ratio")?;
     let (num, den) = (d.u64()?, d.u64()?);
@@ -100,7 +121,8 @@ fn rational(d: &mut Decoder<'_>) -> Result<Json> {
     ]))
 }
 
-fn epoch_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
+/// `EpochState`, and the distribution of the stake in its snapshot `set`.
+fn epoch_state(d: &mut Decoder<'_>, era: u8) -> Result<(Json, PoolDistr)> {
     fields(d, 4, "EpochState")?;
     let pots = field(d, "esChainAccountState", |d| {
         fields(d, 2, "ChainAccountState")?;
@@ -108,18 +130,53 @@ fn epoch_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
         Ok(object([("treasury", treasury), ("reserves", natural(d)?)]))
     })?;
     let ledger = field(d, "esLState", |d| {
-        fields(d, 2, "LedgerState")?;
-        let certs = field(d, "delegationState", cert_state)?;
+        let has_announcement = either(d, 3, 2, "LedgerState")?;
+        let certs = field(d, "delegationState", |d| cert_state(d, era))?;
         let utxo = field(d, "utxoState", |d| utxo_state(d, era))?;
-        Ok(object([("delegationState", certs), ("utxoState", utxo)]))
+        let announcement = if has_announcement {
+            field(d, "lastEbAnnouncement", |d| maybe(d, eb_announcement))?
+        } else {
+            None
+        };
+        Ok(object([
+            ("delegationState", certs),
+            ("utxoState", utxo),
+            ("lastEbAnnouncement", or_null(announcement)),
+        ]))
     })?;
-    let snapshots = field(d, "esSnapshots", snapshots)?;
+    let (snapshots, set) = field(d, "esSnapshots", snapshots)?;
     let non_myopic = field(d, "esNonMyopic", non_myopic)?;
-    Ok(object([
+    let state = object([
         ("esChainAccountState", pots),
         ("esLState", ledger),
         ("esSnapshots", snapshots),
         ("esNonMyopic", non_myopic),
+    ]);
+    Ok((state, set))
+}
+
+/// Whether an array has the length `new`, not `old`.
+fn either(d: &mut Decoder<'_>, new: u64, old: u64, what: &str) -> Result<bool> {
+    match d.array()? {
+        Some(len) if len == new => Ok(true),
+        Some(len) if len == old => Ok(false),
+        got => bail!("{what}: expected {new} fields, got {got:?}"),
+    }
+}
+
+/// `EbAnnouncement`: the endorser block that the last header announced.
+fn eb_announcement(d: &mut Decoder<'_>) -> Result<Json> {
+    fields(d, 4, "EbAnnouncement")?;
+    fields(d, 2, "EbReferencesAnnouncement")?;
+    let hash = hash_json::<32>(d)?;
+    let references = object([("hash", hash), ("size", number(d.u32()?))]);
+    let slot = natural(d)?;
+    let header = hash_json::<32>(d)?;
+    Ok(object([
+        ("announcement", references),
+        ("slotNo", slot),
+        ("announcedInBlockHeader", header),
+        ("isApplied", Json::Bool(d.bool()?)),
     ]))
 }
 
@@ -146,10 +203,10 @@ fn utxo_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     ]))
 }
 
-fn cert_state(d: &mut Decoder<'_>) -> Result<Json> {
+fn cert_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     fields(d, 3, "ConwayCertState")?;
     let vstate = field(d, "vstate", vstate)?;
-    let pstate = field(d, "pstate", pstate)?;
+    let pstate = field(d, "pstate", |d| pstate(d, era))?;
     let dstate = field(d, "dstate", dstate)?;
     Ok(object([
         ("vstate", vstate),
@@ -199,8 +256,8 @@ fn authorization(d: &mut Decoder<'_>) -> Result<Json> {
     Ok(object([("tag", string(tag)), ("contents", contents)]))
 }
 
-fn pstate(d: &mut Decoder<'_>) -> Result<Json> {
-    fields(d, 4, "PState")?;
+fn pstate(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
+    let has_bls_keys = either(d, 5, 4, "PState")?;
     let vrf_keys = field(d, "vrfKeyHashes", |d| {
         let keys = map(d, |d| Ok((hash::<32>(d)?, natural(d)?)))?;
         Ok(Json::Object(keys))
@@ -209,21 +266,29 @@ fn pstate(d: &mut Decoder<'_>) -> Result<Json> {
     let future = field(d, "futureStakePoolParams", |d| {
         let pools = map(d, |d| {
             let pool = hash::<28>(d)?;
-            let params = pool_params(d)?.params_json();
+            let params = pool_params(d, era)?.params_json();
             Ok((pool, params))
         })?;
         Ok(Json::Object(pools))
     })?;
     let retiring = field(d, "retiring", |d| by_pool(d, natural))?;
+    let bls_keys = if has_bls_keys {
+        field(d, "blsKeyHashes", |d| {
+            sorted(d, hash::<BLS_KEY_HASH>, Json::String)
+        })?
+    } else {
+        Json::Array(Vec::new())
+    };
     Ok(object([
         ("vrfKeyHashes", vrf_keys),
         ("stakePools", pools),
         ("futureStakePoolParams", future),
         ("retiring", retiring),
+        ("blsKeyHashes", bls_keys),
     ]))
 }
 
-/// `PoolDistr`: the stake that decides who leads a slot.
+/// `PoolDistr`: the stake that decides who leads a slot. Only nodes before 12.0 send it here.
 fn pool_distr(d: &mut Decoder<'_>) -> Result<Json> {
     fields(d, 2, "PoolDistr")?;
     let pools = field(d, "unPoolDistr", |d| {
@@ -245,16 +310,12 @@ fn pool_distr(d: &mut Decoder<'_>) -> Result<Json> {
     ]))
 }
 
-/// The BLS key of a pool. There is none before Dijkstra.
-fn no_bls_key(d: &mut Decoder<'_>) -> Result<Json> {
-    maybe(d, |_| bail!("a pool with a BLS key")).map(or_null)
-}
-
 /// `StakePoolState`.
 fn pool(d: &mut Decoder<'_>) -> Result<Json> {
     fields(d, 11, "StakePoolState")?;
     let vrf = hash_json::<32>(d)?;
-    let bls_key = no_bls_key(d)?;
+    let bls_key =
+        or_null(maybe(d, bls_key_state)?.map(|key| key.json("bksKey", "bksRegisteredIn")));
     let (pledge, cost) = (natural(d)?, natural(d)?);
     let margin = unit_interval(d)?;
     let account = credential(d)?.json();
@@ -341,80 +402,177 @@ fn gen_deleg(d: &mut Decoder<'_>) -> Result<Json> {
     ]))
 }
 
-fn snapshots(d: &mut Decoder<'_>) -> Result<Json> {
+/// `SnapShots`, and the distribution of the stake in `set`.
+fn snapshots(d: &mut Decoder<'_>) -> Result<(Json, PoolDistr)> {
     fields(d, 4, "SnapShots")?;
     let mark = field(d, "pstakeMark", |d| {
-        fields(d, 3, "MarkSnapShot")?;
-        let snapshot = snapshot(d)?;
-        let epoch = natural(d)?;
+        let has_key_age = either(d, 4, 3, "MarkSnapShot")?;
+        let (snapshot, distr) = snapshot(d)?;
+        let epoch = d.u64()?;
+        let size = d.u16()?;
+        let max_key_age = if has_key_age { d.u32()? } else { 0 };
+        let committee = distr.leios_committee(epoch.saturating_add(1), max_key_age, size);
         Ok(object([
             ("snapShot", snapshot),
-            ("epochNo", epoch),
-            ("leiosCommitteeSize", number(d.u16()?)),
+            ("epochNo", number(epoch)),
+            ("leiosCommitteeSize", number(size)),
+            ("leiosMaxKeyAge", number(max_key_age)),
+            ("leiosCommittee", committee),
         ]))
     })?;
-    let set = field(d, "pstakeSet", |d| {
+    let (set, distr) = field(d, "pstakeSet", |d| {
         fields(d, 2, "SetSnapShot")?;
-        let snapshot = snapshot(d)?;
-        // There is no committee before Dijkstra.
-        let committee = list(d, |_| -> Result<Json> { bail!("a Leios committee") })?;
-        Ok(object([
+        let (snapshot, distr) = snapshot(d)?;
+        let committee = list(d, |d| {
+            fields(d, 2, "LeiosSeat")?;
+            let weight = rational(d)?;
+            Ok(seat(weight, maybe(d, bls_key)?))
+        })?;
+        let set = object([
             ("snapShot", snapshot),
             ("leiosCommittee", Json::Array(committee)),
-        ]))
+        ]);
+        Ok((set, distr))
     })?;
     let go = field(d, "pstakeGo", |d| {
         fields(d, 1, "GoSnapShot")?;
-        Ok(object([("snapShot", snapshot(d)?)]))
+        Ok(object([("snapShot", snapshot(d)?.0)]))
     })?;
     let fees = field(d, "feeSS", natural)?;
-    Ok(object([
+    let snapshots = object([
         ("pstakeMark", mark),
         ("pstakeSet", set),
         ("pstakeGo", go),
         ("feeSS", fees),
-    ]))
+    ]);
+    Ok((snapshots, distr))
 }
 
-fn snapshot(d: &mut Decoder<'_>) -> Result<Json> {
+fn seat(weight: Json, key: Option<String>) -> Json {
+    object([
+        ("seatVKey", or_null(key.map(Json::String))),
+        ("seatWeight", weight),
+    ])
+}
+
+/// What `calculatePoolDistr` makes of a snapshot (cardano-ledger 12.0.1, `State/SnapShots.hs`
+/// L681-697): the stake of the pools that have a delegator. In the order of the pools.
+struct PoolDistr {
+    pools: Vec<(String, PoolStake)>,
+    total: u64,
+}
+
+struct PoolStake {
+    stake: u64,
+    ratio: Json,
+    vrf: Json,
+    bls_key: Option<BlsKeyState>,
+}
+
+impl PoolDistr {
+    fn json(self) -> Json {
+        let pools = self.pools.into_iter().map(|(pool, of)| {
+            let mut stake = BTreeMap::from([
+                ("individualPoolStake".to_string(), of.ratio),
+                ("individualTotalPoolStake".to_string(), number(of.stake)),
+                ("individualPoolStakeVrf".to_string(), of.vrf),
+            ]);
+            if let Some(key) = of.bls_key {
+                let key = key.json("bksKey", "bksRegisteredIn");
+                stake.insert("individualPoolStakeBls".to_string(), key);
+            }
+            (pool, Json::Object(stake))
+        });
+        object([
+            ("unPoolDistr", Json::Object(pools.collect())),
+            ("pdTotalActiveStake", number(self.total)),
+        ])
+    }
+
+    /// `selectLeiosCommittee` (`State/Leios.hs` L93-121): the `size` pools with the most stake, of
+    /// equal ones that with the lower ID first. A key that is too old in `epoch` has no vote.
+    fn leios_committee(&self, epoch: u64, max_key_age: u32, size: u16) -> Json {
+        let mut pools: Vec<_> = self.pools.iter().collect();
+        pools.sort_by_key(|(_, of)| Reverse(of.stake));
+        pools.truncate(size.into());
+        let seats = pools.into_iter().map(|(_, of)| {
+            let honoured = of
+                .bls_key
+                .as_ref()
+                .filter(|key| epoch < key.registered_in.saturating_add(max_key_age.into()));
+            seat(of.ratio.clone(), honoured.map(|key| key.key.clone()))
+        });
+        Json::Array(seats.collect())
+    }
+}
+
+/// `SnapShot`, and the distribution of its stake.
+fn snapshot(d: &mut Decoder<'_>) -> Result<(Json, PoolDistr)> {
     fields(d, 2, "SnapShot")?;
+    let mut total = 0_u64;
     let stake = by_credential(d, |d| {
         fields(d, 2, "StakeWithDelegation")?;
-        let stake = natural(d)?;
+        let stake = d.u64()?;
+        total = total
+            .checked_add(stake)
+            .ok_or_else(|| anyhow!("more stake than there can be"))?;
         Ok(object([
-            ("swdStake", stake),
+            ("swdStake", number(stake)),
             ("swdDelegation", hash_json::<28>(d)?),
         ]))
     })?;
-    let pools = by_pool(d, |d| {
+    let mut distribution = Vec::new();
+    let pools = map(d, |d| {
+        let pool = hash::<28>(d)?;
         fields(d, 11, "StakePoolSnapShot")?;
-        let stake = natural(d)?;
+        let stake = d.u64()?;
         let ratio = rational(d)?;
         let owners = sorted(d, hash::<28>, Json::String)?;
         let owners_stake = natural(d)?;
         let vrf = hash_json::<32>(d)?;
-        let bls_key = no_bls_key(d)?;
+        let bls_key = maybe(d, bls_key_state)?;
+        let key_json = bls_key
+            .as_ref()
+            .map(|key| key.json("bksKey", "bksRegisteredIn"));
         let (pledge, cost) = (natural(d)?, natural(d)?);
         let margin = unit_interval(d)?;
-        let delegators = natural(d)?;
-        Ok(object([
-            ("stake", stake),
+        let delegators = d.u64()?;
+        let account = credential(d)?.json();
+        if delegators > 0 {
+            let of = PoolStake {
+                stake,
+                ratio: ratio.clone(),
+                vrf: vrf.clone(),
+                bls_key,
+            };
+            distribution.push((pool.clone(), of));
+        }
+        let snapshot = object([
+            ("stake", number(stake)),
             ("stakeRatio", ratio),
             ("selfDelegatedOwners", owners),
             ("selfDelegatedOwnersStake", owners_stake),
             ("vrf", vrf),
-            ("blsKey", bls_key),
+            ("blsKey", or_null(key_json)),
             ("pledge", pledge),
             ("cost", cost),
             ("margin", margin),
-            ("numDelegators", delegators),
-            ("accountId", credential(d)?.json()),
-        ]))
+            ("numDelegators", number(delegators)),
+            ("accountId", account),
+        ]);
+        Ok((pool, snapshot))
     })?;
-    Ok(object([
+    distribution.sort_by(|a, b| a.0.cmp(&b.0));
+    let distribution = PoolDistr {
+        pools: distribution,
+        // The sum of no stake is 1, as the ledger divides by it.
+        total: total.max(1),
+    };
+    let snapshot = object([
         ("activeStake", stake),
-        ("stakePoolsSnapShot", pools),
-    ]))
+        ("stakePoolsSnapShot", Json::Object(pools)),
+    ]);
+    Ok((snapshot, distribution))
 }
 
 fn non_myopic(d: &mut Decoder<'_>) -> Result<Json> {

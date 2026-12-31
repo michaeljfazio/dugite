@@ -36,6 +36,16 @@ $B --registration-certificate-file $O/certs/pool-retire.cert --bls-signing-key-f
 echo "$?" > bls/not-reg.rc
 set -e
 
+# From pool-state.json: the output of `query pool-state` for the states in
+# ../../fixtures/n2c_pool_state_12.json, with a retirement added and a pool that has the key bls2.
+# A line of pool-state.args: the name, the byte of the pool id, the arguments.
+while read -r name byte args; do
+  id=$(printf "$byte%.0s" $(seq 28)); rc=0
+  $B --pool-state-file pool-state.json --stake-pool-id "$id" $args --bls-signing-key-file keys/bls2.skey --out-file "bls/$name.cert" 2> "bls/$name.stderr" || rc=$?
+  [ $rc = 0 ] || echo $rc > "bls/$name.rc"
+done < pool-state.args
+# bls/online-* have the same parameters, from a node that answered with the reply in that fixture.
+
 # A sub-transaction with such a certificate and with every option that dugite-cli knows. The
 # arguments are in subtx/full.args, one per line.
 argv=(); while IFS= read -r l; do argv+=("$l"); done < subtx/full.args

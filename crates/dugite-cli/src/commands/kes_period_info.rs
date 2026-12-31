@@ -86,12 +86,12 @@ pub(super) struct KesGenesis {
     start_micros: u64,
 }
 
-/// `CompactGenesis`, `array(15)`: `[0]` systemStart `[year, day of year, picoseconds]`, `[6]`
+/// `CompactGenesis`, `array(15)`, or `array(16)` from NodeToClientV_24 on: `[0]` systemStart `[year, day of year, picoseconds]`, `[6]`
 /// slotsPerKESPeriod, `[7]` maxKESEvolutions. `d` stands at the array.
 pub(super) fn parse_genesis_config(d: &mut minicbor::Decoder<'_>) -> Result<KesGenesis> {
     match d.array()? {
-        Some(15) => {}
-        other => bail!("GetGenesisConfig: expected array(15), got {other:?}"),
+        Some(15 | 16) => {}
+        other => bail!("GetGenesisConfig: expected array(15) or array(16), got {other:?}"),
     }
     if d.array()? != Some(3) {
         bail!("GetGenesisConfig: systemStart is not [year, day of year, picoseconds]");

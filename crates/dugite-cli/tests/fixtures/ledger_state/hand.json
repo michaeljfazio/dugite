@@ -60,10 +60,22 @@
     "stakeDistrib": {
         "pdTotalActiveStake": 27000000000000000,
         "unPoolDistr": {
+            "00000000000000000000000000000000000000000000000000000001": {
+                "individualPoolStake": {
+                    "denominator": 2,
+                    "numerator": 1
+                },
+                "individualPoolStakeVrf": "2972fdee1ee72817d3c24fe82049e9da6f12b069d2e2f2a4af75e264d0f6758a",
+                "individualTotalPoolStake": 13500000000000000
+            },
             "10c73830e218113110a1b5ee0da734daaa159d25116d56c98d361cc4": {
                 "individualPoolStake": {
                     "denominator": 2,
                     "numerator": 1
+                },
+                "individualPoolStakeBls": {
+                    "bksKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                    "bksRegisteredIn": 2
                 },
                 "individualPoolStakeVrf": "2972fdee1ee72817d3c24fe82049e9da6f12b069d2e2f2a4af75e264d0f6758a",
                 "individualTotalPoolStake": 13500000000000000
@@ -73,7 +85,43 @@
                     "denominator": 2,
                     "numerator": 1
                 },
+                "individualPoolStakeBls": {
+                    "bksKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                    "bksRegisteredIn": 0
+                },
                 "individualPoolStakeVrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b",
+                "individualTotalPoolStake": 13500000000000000
+            },
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+                "individualPoolStake": {
+                    "denominator": 2,
+                    "numerator": 1
+                },
+                "individualPoolStakeVrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b",
+                "individualTotalPoolStake": 6
+            },
+            "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+                "individualPoolStake": {
+                    "denominator": 2,
+                    "numerator": 1
+                },
+                "individualPoolStakeBls": {
+                    "bksKey": "01fbd2c42b21ad549232751d0fb36c7af73a0deb496fd4fec69e94968390537efe62759ee4cfe4971feffcafb219256511030c36bd489b2a610b109288957a019533dce87f02266a63db315af729d42749eb1312df1626fd0c50038a8a03b81700a323f532e228c775693dfa837697b3fe66bd6b0b5f8c457ff804fe762d203b5b08d4de233be5258a938ec9f81604d5005907f70fa7c66e28c3142060e3e5ae74724e1feb72432ef2af794994caa8d2277670b5ff3c566445b6ab269048182e",
+                    "bksRegisteredIn": 2
+                },
+                "individualPoolStakeVrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b",
+                "individualTotalPoolStake": 7
+            },
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff": {
+                "individualPoolStake": {
+                    "denominator": 2,
+                    "numerator": 1
+                },
+                "individualPoolStakeBls": {
+                    "bksKey": "04459fbfbd6ee79340f3c79805e5841ea5d116acbf6eebdb93e12e5fb5edee4b9ef74d554edcdad12bc03bebadf3110e0401630ceaa26305c3d3dfbeae7b6b3405f480e5933ab5149ef401e0ed103008a21cddba640cdc88890560e1c8f9711209e91ba464968d62f22e485918a18aed8241960de81d0a5789c65ddf96df2bdf745e7599babc5db8e4b3a16d1b1a002c038455454d52f570f21a609653f9653b89574e13c99811dc37f313d61d92929c71c2883d2dcc38a47bf51ddca14a1ee0",
+                    "bksRegisteredIn": 1
+                },
+                "individualPoolStakeVrf": "2972fdee1ee72817d3c24fe82049e9da6f12b069d2e2f2a4af75e264d0f6758a",
                 "individualTotalPoolStake": 13500000000000000
             }
         }
@@ -314,6 +362,10 @@
                     }
                 },
                 "pstate": {
+                    "blsKeyHashes": [
+                        "1111111111111111111111111111111111111111111111111111111111111111",
+                        "6666666666666666666666666666666666666666666666666666666666666666"
+                    ],
                     "futureStakePoolParams": {
                         "50505050505050505050505050505050505050505050505050505050": {
                             "accountAddress": {
@@ -414,7 +466,10 @@
                             "spsAccountId": {
                                 "keyHash": "8a6e3f410362633bde4c1a7064e1d821526bb383b40ff282e120ef2e"
                             },
-                            "spsBlsKey": null,
+                            "spsBlsKey": {
+                                "bksKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                                "bksRegisteredIn": 2
+                            },
                             "spsCost": 0,
                             "spsDelegators": [
                                 {
@@ -460,7 +515,10 @@
                             "spsAccountId": {
                                 "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
                             },
-                            "spsBlsKey": null,
+                            "spsBlsKey": {
+                                "bksKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                                "bksRegisteredIn": 0
+                            },
                             "spsCost": 0,
                             "spsDelegators": [
                                 {
@@ -553,6 +611,15 @@
                     },
                     "numDormantEpochs": 2
                 }
+            },
+            "lastEbAnnouncement": {
+                "announcedInBlockHeader": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+                "announcement": {
+                    "hash": "abababababababababababababababababababababababababababababababab",
+                    "size": 12345
+                },
+                "isApplied": true,
+                "slotNo": 987
             },
             "utxoState": {
                 "deposited": 1040000000,
@@ -3615,7 +3682,45 @@
             },
             "pstakeMark": {
                 "epochNo": 2,
-                "leiosCommitteeSize": 0,
+                "leiosCommittee": [
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 2700004231737243,
+                            "numerator": 1350002193413545
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 2700004231737243,
+                            "numerator": 1350002038323698
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 2700004231737243,
+                            "numerator": 1350002038323698
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2700004231737243,
+                            "numerator": 1350002038323698
+                        }
+                    },
+                    {
+                        "seatVKey": "01fbd2c42b21ad549232751d0fb36c7af73a0deb496fd4fec69e94968390537efe62759ee4cfe4971feffcafb219256511030c36bd489b2a610b109288957a019533dce87f02266a63db315af729d42749eb1312df1626fd0c50038a8a03b81700a323f532e228c775693dfa837697b3fe66bd6b0b5f8c457ff804fe762d203b5b08d4de233be5258a938ec9f81604d5005907f70fa7c66e28c3142060e3e5ae74724e1feb72432ef2af794994caa8d2277670b5ff3c566445b6ab269048182e",
+                        "seatWeight": {
+                            "denominator": 2700004231737243,
+                            "numerator": 1350002193413545
+                        }
+                    }
+                ],
+                "leiosCommitteeSize": 5,
+                "leiosMaxKeyAge": 2,
                 "snapShot": {
                     "activeStake": {
                         "keyHash-04ed2b91b6f6377c69a820fcc15492935ce73a46f095f1b7f424a796": {
@@ -3700,11 +3805,53 @@
                         }
                     },
                     "stakePoolsSnapShot": {
-                        "10c73830e218113110a1b5ee0da734daaa159d25116d56c98d361cc4": {
+                        "00000000000000000000000000000000000000000000000000000001": {
                             "accountId": {
                                 "keyHash": "8a6e3f410362633bde4c1a7064e1d821526bb383b40ff282e120ef2e"
                             },
                             "blsKey": null,
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 1,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 13500020383236980,
+                            "stakeRatio": {
+                                "denominator": 2700004231737243,
+                                "numerator": 1350002038323698
+                            },
+                            "vrf": "2972fdee1ee72817d3c24fe82049e9da6f12b069d2e2f2a4af75e264d0f6758a"
+                        },
+                        "00000000000000000000000000000000000000000000000000000002": {
+                            "accountId": {
+                                "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
+                            },
+                            "blsKey": {
+                                "bksKey": "01fbd2c42b21ad549232751d0fb36c7af73a0deb496fd4fec69e94968390537efe62759ee4cfe4971feffcafb219256511030c36bd489b2a610b109288957a019533dce87f02266a63db315af729d42749eb1312df1626fd0c50038a8a03b81700a323f532e228c775693dfa837697b3fe66bd6b0b5f8c457ff804fe762d203b5b08d4de233be5258a938ec9f81604d5005907f70fa7c66e28c3142060e3e5ae74724e1feb72432ef2af794994caa8d2277670b5ff3c566445b6ab269048182e",
+                                "bksRegisteredIn": 2
+                            },
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 0,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 13500020383236980,
+                            "stakeRatio": {
+                                "denominator": 2700004231737243,
+                                "numerator": 1350002193413545
+                            },
+                            "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "10c73830e218113110a1b5ee0da734daaa159d25116d56c98d361cc4": {
+                            "accountId": {
+                                "keyHash": "8a6e3f410362633bde4c1a7064e1d821526bb383b40ff282e120ef2e"
+                            },
+                            "blsKey": {
+                                "bksKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                                "bksRegisteredIn": 2
+                            },
                             "cost": 0,
                             "margin": 0,
                             "numDelegators": 10,
@@ -3722,7 +3869,10 @@
                             "accountId": {
                                 "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
                             },
-                            "blsKey": null,
+                            "blsKey": {
+                                "bksKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                                "bksRegisteredIn": 0
+                            },
                             "cost": 0,
                             "margin": 0,
                             "numDelegators": 10,
@@ -3735,12 +3885,241 @@
                                 "numerator": 1350002193413545
                             },
                             "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+                            "accountId": {
+                                "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
+                            },
+                            "blsKey": null,
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 2,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 6,
+                            "stakeRatio": {
+                                "denominator": 2700004231737243,
+                                "numerator": 1350002193413545
+                            },
+                            "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+                            "accountId": {
+                                "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
+                            },
+                            "blsKey": {
+                                "bksKey": "01fbd2c42b21ad549232751d0fb36c7af73a0deb496fd4fec69e94968390537efe62759ee4cfe4971feffcafb219256511030c36bd489b2a610b109288957a019533dce87f02266a63db315af729d42749eb1312df1626fd0c50038a8a03b81700a323f532e228c775693dfa837697b3fe66bd6b0b5f8c457ff804fe762d203b5b08d4de233be5258a938ec9f81604d5005907f70fa7c66e28c3142060e3e5ae74724e1feb72432ef2af794994caa8d2277670b5ff3c566445b6ab269048182e",
+                                "bksRegisteredIn": 2
+                            },
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 2,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 7,
+                            "stakeRatio": {
+                                "denominator": 2700004231737243,
+                                "numerator": 1350002193413545
+                            },
+                            "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff": {
+                            "accountId": {
+                                "keyHash": "8a6e3f410362633bde4c1a7064e1d821526bb383b40ff282e120ef2e"
+                            },
+                            "blsKey": {
+                                "bksKey": "04459fbfbd6ee79340f3c79805e5841ea5d116acbf6eebdb93e12e5fb5edee4b9ef74d554edcdad12bc03bebadf3110e0401630ceaa26305c3d3dfbeae7b6b3405f480e5933ab5149ef401e0ed103008a21cddba640cdc88890560e1c8f9711209e91ba464968d62f22e485918a18aed8241960de81d0a5789c65ddf96df2bdf745e7599babc5db8e4b3a16d1b1a002c038455454d52f570f21a609653f9653b89574e13c99811dc37f313d61d92929c71c2883d2dcc38a47bf51ddca14a1ee0",
+                                "bksRegisteredIn": 1
+                            },
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 3,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 13500021934135450,
+                            "stakeRatio": {
+                                "denominator": 2700004231737243,
+                                "numerator": 1350002038323698
+                            },
+                            "vrf": "2972fdee1ee72817d3c24fe82049e9da6f12b069d2e2f2a4af75e264d0f6758a"
                         }
                     }
                 }
             },
             "pstakeSet": {
-                "leiosCommittee": [],
+                "leiosCommittee": [
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    },
+                    {
+                        "seatVKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                        "seatWeight": {
+                            "denominator": 2,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": null,
+                        "seatWeight": {
+                            "denominator": 3,
+                            "numerator": 1
+                        }
+                    },
+                    {
+                        "seatVKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                        "seatWeight": {
+                            "denominator": 1,
+                            "numerator": 0
+                        }
+                    }
+                ],
                 "snapShot": {
                     "activeStake": {
                         "keyHash-04ed2b91b6f6377c69a820fcc15492935ce73a46f095f1b7f424a796": {
@@ -3825,11 +4204,53 @@
                         }
                     },
                     "stakePoolsSnapShot": {
-                        "10c73830e218113110a1b5ee0da734daaa159d25116d56c98d361cc4": {
+                        "00000000000000000000000000000000000000000000000000000001": {
                             "accountId": {
                                 "keyHash": "8a6e3f410362633bde4c1a7064e1d821526bb383b40ff282e120ef2e"
                             },
                             "blsKey": null,
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 1,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 13500000000000000,
+                            "stakeRatio": {
+                                "denominator": 2,
+                                "numerator": 1
+                            },
+                            "vrf": "2972fdee1ee72817d3c24fe82049e9da6f12b069d2e2f2a4af75e264d0f6758a"
+                        },
+                        "00000000000000000000000000000000000000000000000000000002": {
+                            "accountId": {
+                                "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
+                            },
+                            "blsKey": {
+                                "bksKey": "01fbd2c42b21ad549232751d0fb36c7af73a0deb496fd4fec69e94968390537efe62759ee4cfe4971feffcafb219256511030c36bd489b2a610b109288957a019533dce87f02266a63db315af729d42749eb1312df1626fd0c50038a8a03b81700a323f532e228c775693dfa837697b3fe66bd6b0b5f8c457ff804fe762d203b5b08d4de233be5258a938ec9f81604d5005907f70fa7c66e28c3142060e3e5ae74724e1feb72432ef2af794994caa8d2277670b5ff3c566445b6ab269048182e",
+                                "bksRegisteredIn": 2
+                            },
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 0,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 13500000000000000,
+                            "stakeRatio": {
+                                "denominator": 2,
+                                "numerator": 1
+                            },
+                            "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "10c73830e218113110a1b5ee0da734daaa159d25116d56c98d361cc4": {
+                            "accountId": {
+                                "keyHash": "8a6e3f410362633bde4c1a7064e1d821526bb383b40ff282e120ef2e"
+                            },
+                            "blsKey": {
+                                "bksKey": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+                                "bksRegisteredIn": 2
+                            },
                             "cost": 0,
                             "margin": 0,
                             "numDelegators": 10,
@@ -3847,7 +4268,10 @@
                             "accountId": {
                                 "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
                             },
-                            "blsKey": null,
+                            "blsKey": {
+                                "bksKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623",
+                                "bksRegisteredIn": 0
+                            },
                             "cost": 0,
                             "margin": 0,
                             "numDelegators": 10,
@@ -3860,6 +4284,66 @@
                                 "numerator": 1
                             },
                             "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "dddddddddddddddddddddddddddddddddddddddddddddddddddddddd": {
+                            "accountId": {
+                                "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
+                            },
+                            "blsKey": null,
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 2,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 6,
+                            "stakeRatio": {
+                                "denominator": 2,
+                                "numerator": 1
+                            },
+                            "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee": {
+                            "accountId": {
+                                "keyHash": "d6ae6d7cc0c34e51f9f1035d34c9023db16cc120cc1b6e3753496f7e"
+                            },
+                            "blsKey": {
+                                "bksKey": "01fbd2c42b21ad549232751d0fb36c7af73a0deb496fd4fec69e94968390537efe62759ee4cfe4971feffcafb219256511030c36bd489b2a610b109288957a019533dce87f02266a63db315af729d42749eb1312df1626fd0c50038a8a03b81700a323f532e228c775693dfa837697b3fe66bd6b0b5f8c457ff804fe762d203b5b08d4de233be5258a938ec9f81604d5005907f70fa7c66e28c3142060e3e5ae74724e1feb72432ef2af794994caa8d2277670b5ff3c566445b6ab269048182e",
+                                "bksRegisteredIn": 2
+                            },
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 2,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 7,
+                            "stakeRatio": {
+                                "denominator": 2,
+                                "numerator": 1
+                            },
+                            "vrf": "e750ccfabfb456862c7e0941274f0382c4b1589d6896c97feada1c04fc73051b"
+                        },
+                        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffff": {
+                            "accountId": {
+                                "keyHash": "8a6e3f410362633bde4c1a7064e1d821526bb383b40ff282e120ef2e"
+                            },
+                            "blsKey": {
+                                "bksKey": "04459fbfbd6ee79340f3c79805e5841ea5d116acbf6eebdb93e12e5fb5edee4b9ef74d554edcdad12bc03bebadf3110e0401630ceaa26305c3d3dfbeae7b6b3405f480e5933ab5149ef401e0ed103008a21cddba640cdc88890560e1c8f9711209e91ba464968d62f22e485918a18aed8241960de81d0a5789c65ddf96df2bdf745e7599babc5db8e4b3a16d1b1a002c038455454d52f570f21a609653f9653b89574e13c99811dc37f313d61d92929c71c2883d2dcc38a47bf51ddca14a1ee0",
+                                "bksRegisteredIn": 1
+                            },
+                            "cost": 0,
+                            "margin": 0,
+                            "numDelegators": 3,
+                            "pledge": 0,
+                            "selfDelegatedOwners": [],
+                            "selfDelegatedOwnersStake": 0,
+                            "stake": 13500000000000000,
+                            "stakeRatio": {
+                                "denominator": 2,
+                                "numerator": 1
+                            },
+                            "vrf": "2972fdee1ee72817d3c24fe82049e9da6f12b069d2e2f2a4af75e264d0f6758a"
                         }
                     }
                 }

@@ -811,7 +811,8 @@ impl N2CClient {
 
     /// Query the genesis configuration (`GetGenesisConfig` -- Shelley query tag 11).
     ///
-    /// Returns the raw MsgResult CBOR payload: `CompactGenesis`, `array(15)`.
+    /// Returns the raw MsgResult CBOR payload: `CompactGenesis`, `array(15)`, and `array(16)` from
+    /// NodeToClientV_24 on, with the `extraConfig`.
     pub async fn query_genesis_config(&mut self) -> Result<Vec<u8>, NetworkError> {
         self.send_shelley_query(11).await
     }
@@ -860,6 +861,32 @@ impl N2CClient {
         enc.u32(19).map_err(cbor_err)?; // GetPoolState
         encode_maybe_pool_set(&mut enc, pool_ids)?;
         self.block_query(&inner).await
+    }
+
+    /// Query the state of stake pools (`GetStakePoolState` -- Shelley query tag 40).
+    ///
+    /// `pool_ids` as for [`query_pool_state`](Self::query_pool_state). The delegators of a pool
+    /// are in the reply only `with_delegators`. Nodes answer from version 12.0 on, which is what
+    /// NodeToClientV_24 says. Returns raw MsgResult CBOR payload: a map from the pool to an
+    /// `array(14)`.
+    pub async fn query_stake_pool_state(
+        &mut self,
+        pool_ids: Option<&[Vec<u8>]>,
+        with_delegators: bool,
+    ) -> Result<Vec<u8>, NetworkError> {
+        let mut inner = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut inner);
+        enc.array(3).map_err(cbor_err)?;
+        enc.u32(40).map_err(cbor_err)?; // GetStakePoolState
+        encode_maybe_pool_set(&mut enc, pool_ids)?;
+        enc.bool(with_delegators).map_err(cbor_err)?;
+        self.block_query(&inner).await
+    }
+
+    /// Query the Leios committees (`GetLeiosCommittee` -- Shelley query tag 41), for which the same
+    /// holds. Returns raw MsgResult CBOR payload: `array(2)[current, Maybe future]`.
+    pub async fn query_leios_committee(&mut self) -> Result<Vec<u8>, NetworkError> {
+        self.send_shelley_query(41).await
     }
 
     /// Query SPO (stake pool operator) stake distribution (`GetSPOStakeDistr`

@@ -51,8 +51,8 @@ fn lsq_active_slots_coeff(genesis: &ShelleyGenesis) -> (u64, u64) {
     let mut dec = minicbor::Decoder::new(&inner);
     assert_eq!(
         dec.array().unwrap(),
-        Some(15),
-        "CompactGenesis is array(15)"
+        Some(16),
+        "CompactGenesis is array(16) from version 24 on"
     );
     dec.skip().unwrap(); // [0] systemStart
     dec.skip().unwrap(); // [1] networkMagic

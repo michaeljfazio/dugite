@@ -60,6 +60,7 @@ const TEXT_KEYS: &[(&str, &str, usize)] = &[
     ("pool_sk", "StakePoolSigningKey_ed25519", 32),
     ("vrf_sk", VRF_SKEY, 64),
     ("kes_sk", KES_SKEY, 608),
+    ("bls_sk", BLS_SKEY, 32),
 ];
 
 const ADDRESS_VKEY: &str = "PaymentVerificationKeyShelley_ed25519";
@@ -315,7 +316,7 @@ pub(crate) const SIGNING_TYPES: &[&str] = &[
     "ConstitutionalCommitteeHotSigningKey_ed25519",
 ];
 /// `key verification-key`, besides [`SIGNING_TYPES`]
-pub(crate) const NODE_SIGNING_TYPES: &[&str] = &[VRF_SKEY, KES_SKEY];
+pub(crate) const NODE_SIGNING_TYPES: &[&str] = &[VRF_SKEY, KES_SKEY, BLS_SKEY];
 /// The keys that `transaction sign` and `transaction witness` also take as text. cardano-cli takes
 /// the extended ones too.
 pub(crate) const SIGNING_TEXT: FileText = FileText {
@@ -324,7 +325,9 @@ pub(crate) const SIGNING_TEXT: FileText = FileText {
 };
 /// The same for `key verification-key`
 pub(crate) const VERIFICATION_KEY_TEXT: FileText = FileText {
-    prefixes: &["addr_sk", "stake_sk", "pool_sk", "vrf_sk", "kes_sk"],
+    prefixes: &[
+        "addr_sk", "stake_sk", "pool_sk", "vrf_sk", "kes_sk", "bls_sk",
+    ],
     hex: false,
 };
 /// The same for `issue-op-cert --cold-signing-key-file`
@@ -334,6 +337,10 @@ pub(crate) const COLD_SIGNING_TEXT: FileText = FileText {
 };
 pub(crate) const VRF_SIGNING_TYPES: &[&str] = &[VRF_SKEY];
 pub(crate) const BLS_SIGNING_TYPES: &[&str] = &[BLS_SKEY];
+pub(crate) const BLS_VERIFICATION_TYPE: &str =
+    "BlsVerificationKey_bls12-381-BLS-Signature-Minimal-Signature-Size";
+/// cardano-cli's description of that key.
+pub(crate) const BLS_VERIFICATION_DESCRIPTION: &str = "BLS12-381 verification key";
 
 /// Text envelopes that the `byron key` and `key convert-byron-key` commands take besides the
 /// binary files (`byron.rs`). `cardano-cli key convert-byron-key` writes the first type, earlier

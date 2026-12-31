@@ -577,9 +577,8 @@ fn an_answered_query_frees_its_slot() {
     });
 }
 
-/// A client gets the answers of cardano-node 11.2.4, which offers version 23 only
-/// (`supportedNodeToClientVersions`, ouroboros-consensus 5.5.0.0
-/// `Cardano/Node.hs`).
+/// A client gets the answers of cardano-node 12.0.1, which offers versions 23 and 24
+/// (`supportedNodeToClientVersions`, ouroboros-consensus 6.1.0.0 `Cardano/Node.hs` L361-362).
 #[test]
 fn a_local_client_gets_the_answer_of_cardano_node() {
     with_node(
@@ -592,13 +591,23 @@ fn a_local_client_gets_the_answer_of_cardano_node() {
                 [0x19, high, low]
             };
             let only_magic = [&[0x81], &data[1..6]].concat();
-            let mismatch = [REFUSE_VERSION_MISMATCH, &[0x81, 0x19, 0x80, 23]].concat();
+            let mismatch = [
+                REFUSE_VERSION_MISMATCH,
+                &[0x82, 0x19, 0x80, 23, 0x19, 0x80, 24],
+            ]
+            .concat();
             let old: Vec<_> = (16..23).map(v).collect();
             let old: Vec<(&[u8], &[u8])> = old.iter().map(|key| (&key[..], &data[..])).collect();
             let v23 = v(23);
             let with_old = [&old[..], &[(&v23, &data)]].concat();
+            let accepted = |version| [ACCEPT, &v(version)[..]].concat();
             for (msg, expected, what) in [
-                (raw_proposal(&with_old), ACCEPT, "16 to 23"),
+                (raw_proposal(&with_old), &accepted(23)[..], "16 to 23"),
+                (
+                    raw_proposal(&[(&v(23), &data), (&v(24), &data)]),
+                    &accepted(24)[..],
+                    "23 and 24",
+                ),
                 (raw_proposal(&old), &mismatch, "16 to 22"),
                 (
                     raw_proposal(&[(&[23], &data)]),

@@ -45,6 +45,7 @@ dugite-cli node key-gen-KES \
 |------|----------|-------------|
 | `--verification-key-file` | Yes | Output path for the KES verification key |
 | `--signing-key-file` | Yes | Output path for the KES signing key |
+| `--signing-key-file-in-place` | No | Instead of `--signing-key-file`: write into the file itself, which keeps its owner, permissions and hard links |
 | `--key-output-bech32` | No | Write keys as bech32 instead of a text envelope |
 | `--key-output-text-envelope` | No | Write keys as a text envelope (default) |
 | `--key-output-format` | No | Deprecated: `text-envelope` or `bech32` |
@@ -66,11 +67,27 @@ dugite-cli node key-gen-VRF \
 |------|----------|-------------|
 | `--verification-key-file` | Yes | Output path for the VRF verification key |
 | `--signing-key-file` | Yes | Output path for the VRF signing key |
+| `--signing-key-file-in-place` | No | Instead of `--signing-key-file`: write into the file itself, which keeps its owner, permissions and hard links |
 | `--key-output-bech32` | No | Write keys as bech32 instead of a text envelope |
 | `--key-output-text-envelope` | No | Write keys as a text envelope (default) |
 | `--key-output-format` | No | Deprecated: `text-envelope` or `bech32` |
 
 VRF keys are used for slot leader election and do not need rotation.
+
+## key-gen-BLS
+
+Generate a BLS key pair, which a pool registers in the Dijkstra era to vote for Leios endorser
+blocks. The options are those of `key-gen-VRF`.
+
+```bash
+dugite-cli node key-gen-BLS \
+  --verification-key-file bls.vkey \
+  --signing-key-file bls.skey
+```
+
+`dijkstra stake-pool bls-registration-certificate online` makes the certificate that adds the key to
+a pool, with the pool's other parameters as the node has them. `offline` takes the parameters as
+options, or from the output of `query pool-state` (`--pool-state-file`).
 
 ## key-hash-VRF
 

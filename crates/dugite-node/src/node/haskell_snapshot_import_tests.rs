@@ -560,7 +560,8 @@ fn real_snapshot((_, _, state, tables, meta): Snapshot) -> tempfile::TempDir {
 }
 
 /// A snapshot that cardano-node 11.2.4 wrote is imported whole: dugite's replies to `query
-/// ledger-state` and `query protocol-state` are the bytes in the snapshot, and the UTxOs are
+/// ledger-state` and `query protocol-state` are the states in the snapshot as cardano-node
+/// 12.0.1 writes them, and the UTxOs are
 /// the initial funds of the genesis, as no block of the chain spends one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_real_cardano_node_11_2_4_snapshot_is_imported_whole() {
@@ -598,12 +599,12 @@ async fn a_real_cardano_node_11_2_4_snapshot_is_imported_whole() {
             "slot {slot}"
         );
 
-        let nes = new_epoch_state(state);
+        let nes = as_cardano_node_12(new_epoch_state(state), slot);
         let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
-        assert_same(&format!("slot {slot}"), &reply, nes);
+        assert_same(&format!("slot {slot}"), &reply, &nes);
         let reply = ask(import(dir.path()).unwrap(), DEBUG_CHAIN_DEP_STATE).await;
-        let praos = praos_state(state);
-        assert_same(&format!("protocol state, slot {slot}"), &reply, praos);
+        let praos = praos_as_cardano_node_12(praos_state(state));
+        assert_same(&format!("protocol state, slot {slot}"), &reply, &praos);
     }
 }
 
@@ -670,6 +671,76 @@ fn praos_state(state: &[u8]) -> &[u8] {
 /// The same in a state of another era.
 pub(super) fn praos_state_of(state: &[u8], era: usize) -> &[u8] {
     at(state, &[1, 1, 1, era, 1])
+}
+
+/// The elements of a list of fewer than 24.
+fn fields(cbor: &[u8]) -> Vec<Vec<u8>> {
+    let n = Decoder::new(cbor).array().unwrap().unwrap() as usize;
+    (0..n).map(|i| at(cbor, &[i]).to_vec()).collect()
+}
+
+/// `cbor` with `change` made to the fields of the list at `path`.
+fn with_fields(cbor: &[u8], path: &[usize], change: impl FnOnce(&mut Vec<Vec<u8>>)) -> Vec<u8> {
+    let old = at(cbor, path);
+    let start = old.as_ptr() as usize - cbor.as_ptr() as usize;
+    let mut fields = fields(old);
+    change(&mut fields);
+    let new = collection(4, &fields);
+    [&cbor[..start], &new, &cbor[start + old.len()..]].concat()
+}
+
+/// A Conway `NewEpochState` of cardano-node 11.2.4 at `slot` as cardano-node 12.0.1 writes it,
+/// which is how dugite replies. The values that both have are taken over byte for byte; what
+/// 12.0.1 adds is, in Conway, what is given here (cardano-ledger 12.0.1):
+/// * `nesLastTickSlotNo` is the slot of the last block (`Shelley/Rules/Tick.hs` L278), and
+///   `nesPd` is no longer there (`Shelley/LedgerState/Types.hs` L398-406);
+/// * `lsLastEbAnnouncement` is `SNothing` (L509-513 there);
+/// * `psBlsKeyHashes` is an empty set (`State/CertState.hs` L273-274);
+/// * `msLeiosMaxKeyAge` is 0 (`State/SnapShots.hs` L417-426);
+/// * the free variables of a reward computation have `minPoolCost` of the previous epoch's
+///   parameters, and the margin 0 (`Shelley/RewardUpdate.hs` L233-241,
+///   `Shelley/LedgerState/PulsingReward.hs` L205, `Core/PParams.hs` L521).
+fn as_cardano_node_12(nes: &[u8], slot: u64) -> Vec<u8> {
+    // `minPoolCost` in `cgsPrevPParams`.
+    let min_pool_cost = at(nes, &[3, 1, 1, 3, 4, 13]).to_vec();
+    let mut out = nes.to_vec();
+    let nes_ru = fields(at(nes, &[4]));
+    if nes_ru.first().is_some_and(|ru| fields(ru)[0] == [0]) {
+        out = with_fields(&out, &[4, 0, 2, 1], |free_vars| {
+            assert_eq!(free_vars.len(), 4);
+            free_vars.insert(3, min_pool_cost);
+            free_vars.insert(4, vec![0xd8, 30, 0x82, 0, 1]);
+        });
+    }
+    out = with_fields(&out, &[3, 2, 0], |mark| {
+        assert_eq!(mark.len(), 3);
+        mark.push(vec![0]);
+    });
+    out = with_fields(&out, &[3, 1, 0, 1], |p_state| {
+        assert_eq!(p_state.len(), 4);
+        p_state.push(vec![0xd9, 1, 2, 0x80]);
+    });
+    out = with_fields(&out, &[3, 1], |ledger_state| {
+        assert_eq!(ledger_state.len(), 2);
+        ledger_state.push(vec![0x80]);
+    });
+    with_fields(&out, &[], |nes| {
+        assert_eq!(nes.len(), 7);
+        nes.remove(5);
+        nes.insert(0, minicbor::to_vec(slot).unwrap());
+    })
+}
+
+/// The same for the state of the protocol: 12.0.1 has no version in front of it, and `[slot]`
+/// instead of `[1, slot]` (ouroboros-consensus 12.0.1 `Protocol/PolyPraos.hs` L385-411; 11.2.4
+/// `Protocol/Praos.hs` L308-321).
+fn praos_as_cardano_node_12(praos: &[u8]) -> Vec<u8> {
+    let versioned = fields(praos);
+    assert_eq!((versioned.len(), &versioned[0][..]), (2, &[0][..]));
+    with_fields(&versioned[1], &[0], |slot| {
+        assert_eq!((slot.len(), &slot[0][..]), (2, &[1][..]));
+        slot.remove(0);
+    })
 }
 
 /// Treasury, reserves and the reward accounts' balances (sorted) in a `NewEpochState`.
@@ -750,7 +821,7 @@ async fn an_imported_ledger_goes_on_as_cardano_node_does() {
                 "{what}"
             );
             let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
-            assert_same(&what, &reply, want);
+            assert_same(&what, &reply, &as_cardano_node_12(want, to));
             if to > 1200 {
                 assert_eq!(ask(without, DEBUG_NEW_EPOCH_STATE).await, reply, "{what}");
             }
@@ -819,7 +890,8 @@ async fn a_reward_update_with_nothing_left_to_do_is_imported() {
     let ledger = import(dir.path()).unwrap();
     assert_eq!(ledger.tip.point.slot().unwrap().0, slot);
     let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
-    assert_same("slot 1290", &reply, new_epoch_state(state));
+    let want = as_cardano_node_12(new_epoch_state(state), slot);
+    assert_same("slot 1290", &reply, &want);
 }
 
 /// A rollback to the imported block brings the reward update back to where it stood there. No
@@ -846,10 +918,10 @@ async fn a_rollback_to_the_import_restores_its_reward_update() {
             .unwrap();
         seq.push(delta);
     }
-    let nes = new_epoch_state(REAL[1].2);
-    let nes_ru = |reply: &[u8]| at(reply, &[4]).to_vec();
+    let nes = as_cardano_node_12(new_epoch_state(REAL[1].2), 1084);
+    let nes_ru = |reply: &[u8]| at(reply, &[5]).to_vec();
     let reply = ask(ledger.clone_without_utxos(), DEBUG_NEW_EPOCH_STATE).await;
-    assert_ne!(nes_ru(&reply), nes_ru(nes), "control: it went on");
+    assert_ne!(nes_ru(&reply), nes_ru(&nes), "control: it went on");
 
     let older = dugite_primitives::block::Point::Specific(
         dugite_primitives::time::SlotNo(1030),
@@ -859,7 +931,7 @@ async fn a_rollback_to_the_import_restores_its_reward_update() {
     assert_eq!(ledger.rollback_via_seq(&mut seq, &imported), Some(10));
     assert_eq!(ledger.tip.point, imported);
     let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
-    assert_same("back at slot 1084", &reply, nes);
+    assert_same("back at slot 1084", &reply, &nes);
 }
 
 /// The ledger of `snapshot`, decoded, and changed by `change` before its reward update is taken
@@ -1153,7 +1225,7 @@ async fn the_likelihoods_of_the_snapshot_reach_the_next_epoch() {
         let mut of_epoch_6 = Vec::new();
         for (ledger, is_changed) in [(changed, true), (unchanged, false)] {
             let reply = ask(ledger.clone_without_utxos(), DEBUG_NEW_EPOCH_STATE).await;
-            let nes_ru = at(&reply, &[4]);
+            let nes_ru = at(&reply, &[5]);
             let shown = nes_ru.windows(bytes.len()).any(|w| w == bytes);
             assert_eq!(shown, is_changed, "{what}");
 
@@ -1272,7 +1344,7 @@ fn assert_state_with_the_stake_of_the_tables(ledger: LedgerState, reply: &[u8], 
             *stake.entry(key).or_insert(0) += output.value.coin.0;
         }
     }
-    let mut d = Decoder::new(at(reply, &[3, 1, 1, 4]));
+    let mut d = Decoder::new(at(reply, &[4, 1, 1, 4]));
     let length = d.map().unwrap();
     let mut got = Vec::new();
     while length.map_or_else(
@@ -1286,13 +1358,14 @@ fn assert_state_with_the_stake_of_the_tables(ledger: LedgerState, reply: &[u8], 
     assert!(stake.len() > 10);
     assert_eq!(got, stake.into_iter().collect::<Vec<_>>());
 
-    let differences = differences(reply, state);
+    let slot = ledger.tip.point.slot().unwrap().0;
+    let differences = differences(reply, &as_cardano_node_12(state, slot));
     assert_eq!(differences.len(), 1, "{}", differences.join("\n"));
-    assert!(differences[0].starts_with("/3/1/1/4: "), "{differences:?}");
+    assert!(differences[0].starts_with("/4/1/1/4: "), "{differences:?}");
 }
 
 /// A snapshot with cardano-node 11.2.2's `NewEpochState` is imported whole: dugite then gives
-/// cardano-node's own reply to `query ledger-state`, and holds every UTxO of `tables`.
+/// cardano-node 12.0.1's reply to `query ledger-state`, and holds every UTxO of `tables`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_snapshot_with_a_recorded_ledger_state_is_imported_whole() {
     let dir = tempfile::tempdir().unwrap();

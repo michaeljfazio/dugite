@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::genesis::ratio::{parse_bounded_ratio_word64, RatioBounds};
 use std::path::PathBuf;
@@ -8,8 +8,8 @@ use super::friendly::{json_value, json_yaml, write_yaml};
 use super::tx_metadata::{parse_json, Json};
 use super::{
     address_text, committee_state, credential, gov_state, haskell_json, kes_period_info, key_file,
-    leadership, ledger_json, ledger_peers, ledger_state, pool_state, stake_address_info,
-    utxo_output,
+    leadership, ledger_json, ledger_peers, ledger_state, leios_committee, pool_state,
+    stake_address_info, utxo_output,
 };
 
 #[derive(Args, Debug)]
@@ -429,9 +429,11 @@ enum QuerySubcommand {
     #[command(name = "slot-number")]
     SlotNumber {
         /// UTC timestamp in ISO-8601 format, e.g. "2024-01-15T00:00:00Z".
-        /// Matches cardano-cli `query slot-number --utc-time`.
-        #[arg(long = "utc-time")]
-        utc_time: String,
+        #[arg(value_name = "TIMESTAMP", required_unless_present = "utc_time")]
+        timestamp: Option<String>,
+        /// The same as an option, which cardano-cli does not have.
+        #[arg(long, value_name = "TIMESTAMP", conflicts_with = "timestamp")]
+        utc_time: Option<String>,
         #[command(flatten)]
         socket: NodeSocket,
         #[command(flatten)]
@@ -642,6 +644,21 @@ enum QuerySubcommand {
         all_stake_pools: bool,
         #[arg(long = "stake-pool-id", value_name = "STAKE_POOL_ID")]
         ps_stake_pool_id: Vec<String>,
+        #[command(flatten)]
+        socket: NodeSocket,
+        #[command(flatten)]
+        network: QueryNode,
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        #[arg(long)]
+        output_yaml: bool,
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
+    },
+    /// Get the Leios voting committees of the current and the next epoch.
+    ///
+    /// Matches `cardano-cli conway query leios-committee`. Both are empty before the Dijkstra era.
+    LeiosCommittee {
         #[command(flatten)]
         socket: NodeSocket,
         #[command(flatten)]
@@ -872,10 +889,10 @@ fn tip_relative_secs(history: &[EraSummaryView], tip_slot: u64) -> Option<u128> 
 }
 
 /// `textEnvelopeToJSON`: cardano-api writes the keys in the order type, description,
-/// cborHex with aeson-pretty's 4-space indent and no trailing newline.
+/// cborHex with aeson-pretty's 4-space indent and a line end.
 fn render_text_envelope(type_name: &str, description: &str, cbor: &[u8]) -> String {
     format!(
-        "{{\n    \"type\": \"{type_name}\",\n    \"description\": \"{description}\",\n    \"cborHex\": \"{}\"\n}}",
+        "{{\n    \"type\": \"{type_name}\",\n    \"description\": \"{description}\",\n    \"cborHex\": \"{}\"\n}}\n",
         hex::encode(cbor)
     )
 }
@@ -1302,7 +1319,7 @@ async fn connect_and_handshake(
 
 /// The node of a query, and which of its states to ask.
 #[derive(clap::Args, Debug)]
-struct QueryNode {
+pub struct QueryNode {
     #[command(flatten)]
     network: NodeNetwork,
     /// Query the state at the tip of the node's chain (default).
@@ -1311,6 +1328,13 @@ struct QueryNode {
     /// Query the state at the last block that the node cannot roll back.
     #[arg(long)]
     immutable_tip: bool,
+}
+
+impl QueryNode {
+    /// Whether the network of the command line is mainnet.
+    pub(super) fn is_mainnet(&self) -> Result<bool> {
+        Ok(self.network.testnet_magic()?.is_none())
+    }
 }
 
 /// The members that `committee-state` asks for. Every option can be repeated, and those of a group
@@ -1835,31 +1859,40 @@ fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
 
 /// Parse the raw MsgResult CBOR from `query_chain_dep_state()`.
 ///
-/// Wire format: MsgResult [tag, HFC [array(2)[version=0, array(8)[...PraosState fields...]]]]
-///
-/// cardano-node 11.x encodes 8 fields (`praosStatePreviousEpochNonce` sits at [5], see
-/// #902); 10.x encoded 7. `praosStateLastEpochBlockNonce` is the last field of both.
+/// cardano-node 12.x sends `array(8)[...PraosState fields...]`, and in Dijkstra a ninth field with
+/// the Leios state, which cardano-cli leaves out. Before 12.0 the value was in
+/// `array(2)[version=0, ...]`; 11.x has 8 fields (`praosStatePreviousEpochNonce` sits at [5], see
+/// #902) and 10.x 7.
 fn parse_protocol_state(raw: &[u8]) -> Result<PraosState> {
     let mut d = enter_msg_result(raw)?;
 
-    // Versioned wrapper: array(2)[0, payload]
-    anyhow::ensure!(d.array()? == Some(2), "the protocol state has no version");
-    let version = d.u8()?;
-    if version != 0 {
-        anyhow::bail!("Unexpected PraosState version: {version}");
+    let mut len = d.array()?;
+    let versioned = len == Some(2);
+    if versioned {
+        let version = d.u8()?;
+        if version != 0 {
+            anyhow::bail!("Unexpected PraosState version: {version}");
+        }
+        len = d.array()?;
     }
-
-    // PraosState: array(7) on cardano-node 10.x, array(8) on 11.x.
-    let fields = match d.array()? {
-        Some(n @ (7 | 8)) => n,
-        other => anyhow::bail!("Unexpected PraosState length: {other:?}"),
+    let fields = match (versioned, len) {
+        (true, Some(n @ (7 | 8))) | (false, Some(n @ (8 | 9))) => n,
+        _ => anyhow::bail!("Unexpected PraosState length: {len:?}"),
     };
 
     // [0] lastSlot, `WithOrigin SlotNo`
-    let last_slot = match (d.array()?, d.u8()?) {
-        (Some(1), 0) => None,
-        (Some(2), 1) => Some(d.u64()?),
-        other => anyhow::bail!("Unexpected lastSlot encoding: {other:?}"),
+    let last_slot = if versioned {
+        match (d.array()?, d.u8()?) {
+            (Some(1), 0) => None,
+            (Some(2), 1) => Some(d.u64()?),
+            other => anyhow::bail!("Unexpected lastSlot encoding: {other:?}"),
+        }
+    } else {
+        match d.array()? {
+            Some(0) => None,
+            Some(1) => Some(d.u64()?),
+            other => anyhow::bail!("Unexpected lastSlot encoding: {other:?}"),
+        }
     };
 
     // [1] ocertCounters
@@ -1888,7 +1921,7 @@ fn parse_protocol_state(raw: &[u8]) -> Result<PraosState> {
     let evolving = parse_cbor_nonce(&mut d)?; // [2]
     let candidate = parse_cbor_nonce(&mut d)?; // [3]
     let epoch = parse_cbor_nonce(&mut d)?; // [4]
-    if fields == 8 {
+    if fields > 7 {
         parse_cbor_nonce(&mut d)?; // previousEpochNonce
     }
     let lab = parse_cbor_nonce(&mut d)?;
@@ -2232,14 +2265,55 @@ async fn query_pool_state(
     out_file: Option<&std::path::Path>,
     yaml: bool,
 ) -> Result<()> {
+    let state = queried_pool_state(socket, network, pools, None).await?;
+    write_json(out_file, &state, yaml)
+}
+
+/// What `query pool-state` prints. The node must be in the era `wanted`, if one is given.
+async fn queried_pool_state(
+    socket: &NodeSocket,
+    network: &QueryNode,
+    pools: Option<&[Vec<u8>]>,
+    wanted: Option<u8>,
+) -> Result<Json> {
     let mut client = acquire_tip(socket, network).await?;
+    require_supported_era(&mut client).await?;
+    require_version(&client, 24)?;
     let raw = client
-        .query_pool_state(pools)
+        .query_stake_pool_state(pools, false)
         .await
         .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
+    let era = answered_era(&client)?;
     release_and_done(&mut client).await;
-    let state = ledger_json::whole(enter_msg_result(&raw)?, pool_state::pool_state)?;
-    write_json(out_file, &state, yaml)
+    if let Some(wanted) = wanted.filter(|wanted| *wanted != era) {
+        anyhow::bail!(
+            "The query's era is not the node's.\nSpecified query era: {}\n\
+             Current ledger era: {}",
+            era_name(wanted.into()),
+            era_name(era.into())
+        );
+    }
+    ledger_json::whole(enter_msg_result(&raw)?, |d| pool_state::pool_state(d, era))
+}
+
+/// The state of one pool, for a command of the Dijkstra era.
+pub(super) fn pool_state_of(socket: &NodeSocket, network: &QueryNode, pool: &[u8]) -> Result<Json> {
+    let pools = [pool.to_vec()];
+    let query = queried_pool_state(socket, network, Some(&pools), Some(pool_state::DIJKSTRA));
+    tokio::runtime::Runtime::new()?.block_on(query)
+}
+
+/// The query is one that nodes know from the node-to-client version `version` on. cardano-cli says
+/// the same, with the two versions the wrong way round.
+fn require_version(client: &dugite_network::N2CClient, version: u16) -> Result<()> {
+    let negotiated = client.version();
+    anyhow::ensure!(
+        negotiated >= version,
+        "Unsupported feature for the node-to-client protocol version.\n\
+         This query requires at least NodeToClientV_{version} but the node negotiated \
+         NodeToClientV_{negotiated}."
+    );
+    Ok(())
 }
 
 /// `value` as JSON, or as YAML.
@@ -3181,10 +3255,12 @@ impl QueryCmd {
                 Ok(())
             }
             QuerySubcommand::SlotNumber {
+                timestamp,
                 utc_time,
                 socket,
                 network,
             } => {
+                let utc_time = timestamp.or(utc_time).context("missing: TIMESTAMP")?;
                 // Parse the caller-supplied UTC timestamp to a Unix timestamp
                 // (seconds since 1970-01-01T00:00:00Z).
                 let target_unix = parse_iso8601_to_unix(&utc_time).ok_or_else(|| {
@@ -3475,10 +3551,7 @@ impl QueryCmd {
                 let rendered = render_text_envelope("EraHistory", "", payload);
                 match out_file {
                     Some(path) => std::fs::write(&path, &rendered)?,
-                    None => {
-                        use std::io::Write;
-                        std::io::stdout().lock().write_all(rendered.as_bytes())?;
-                    }
+                    None => print!("{rendered}"),
                 }
                 Ok(())
             }
@@ -3512,14 +3585,13 @@ impl QueryCmd {
                 out_file,
             } => {
                 let mut client = acquire_tip(&socket, &network).await?;
-                let version = client.version();
                 let raw = client
                     .query_ledger_peer_snapshot(Some(!all_ledger_peers))
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query ledger peer snapshot: {e}"))?;
                 release_and_done(&mut client).await;
                 let snapshot = ledger_json::whole(enter_msg_result(&raw)?, |d| {
-                    ledger_peers::snapshot(d, all_ledger_peers, version)
+                    ledger_peers::snapshot(d, all_ledger_peers)
                 })?;
                 write_json(out_file.as_deref(), &snapshot, output_yaml)
             }
@@ -3541,6 +3613,25 @@ impl QueryCmd {
                     output_yaml,
                 )
                 .await
+            }
+            QuerySubcommand::LeiosCommittee {
+                socket,
+                network,
+                output_json: _,
+                output_yaml,
+                out_file,
+            } => {
+                let mut client = acquire_tip(&socket, &network).await?;
+                require_supported_era(&mut client).await?;
+                require_version(&client, 24)?;
+                let raw = client
+                    .query_leios_committee()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query the Leios committee: {e}"))?;
+                release_and_done(&mut client).await;
+                let committee =
+                    ledger_json::whole(enter_msg_result(&raw)?, leios_committee::leios_committee)?;
+                write_json(out_file.as_deref(), &committee, output_yaml)
             }
             QuerySubcommand::RefScriptSize {
                 tx_ins,
@@ -3622,8 +3713,10 @@ impl QueryCmd {
                     .query_pool_state(Some(&pools))
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
-                let accounts =
-                    ledger_json::whole(enter_msg_result(&raw)?, pool_state::reward_accounts)?;
+                let era = answered_era(&client)?;
+                let accounts = ledger_json::whole(enter_msg_result(&raw)?, |d| {
+                    pool_state::reward_accounts(d, era)
+                })?;
                 let credentials = accounts
                     .values()
                     .map(ledger_json::Credential::parts)
@@ -4005,6 +4098,43 @@ mod tests {
         assert_eq!(nonces.previous_lab, Some([0xEE; 32]));
     }
 
+    /// A reply of cardano-node 12.0.1 in the Dijkstra era: no version around it, the slot is a list
+    /// of none or one, and a ninth field has the Leios state. Without that field it is Conway's.
+    #[test]
+    fn the_protocol_state_of_cardano_node_12() {
+        let reply = hex::decode(
+            "8204818981190334a2581c7fd9b11be6163f5ffa473be52a79fb97a8a26b33a26bb94f5ce913\
+             f400581ceb4056f0e57d08bd736821f67cd5f0bb4060f9a41bb21a0040e45817008201582021\
+             611decb964d7e6b24846e390cb5f3474d216cd5f7996e37c338010ab2dddb582015820331b67\
+             ccc9ce7cc0e68ecc5a72ef8a0d541533bd8610baab1db0adf4ac93b7c48201582063e614efcb\
+             21e5b922cbb9e330cb1ee0f7febc36d53359c0c0324e3ad2f1e55382015820331b67ccc9ce7c\
+             c0e68ecc5a72ef8a0d541533bd8610baab1db0adf4ac93b7c48201582051b8ce9c8a75a5a921\
+             12b4366db3de3ea66caec57759dcf59e51a6d26708135e820158201d5bc62dca93f0152feb5c\
+             b7de1ea1fa427c875305718862684766824864740e8100",
+        )
+        .unwrap();
+        let state = parse_protocol_state(&reply).unwrap();
+        assert_eq!(state.last_slot, Some(820));
+        assert_eq!(state.op_cert_counters.len(), 2);
+        assert_eq!(
+            hex::encode(state.nonces.epoch.unwrap()),
+            "63e614efcb21e5b922cbb9e330cb1ee0f7febc36d53359c0c0324e3ad2f1e553"
+        );
+        assert_eq!(
+            hex::encode(state.nonces.previous_lab.unwrap()),
+            "1d5bc62dca93f0152feb5cb7de1ea1fa427c875305718862684766824864740e"
+        );
+        let mut conway = reply[..reply.len() - 2].to_vec();
+        assert_eq!(conway[3], 0x89);
+        conway[3] = 0x88;
+        let conway = parse_protocol_state(&conway).unwrap();
+        assert_eq!(conway.last_slot, state.last_slot);
+        assert_eq!(conway.nonces.epoch, state.nonces.epoch);
+        let mut short = reply;
+        short[3] = 0x87;
+        assert!(parse_protocol_state(&short).is_err());
+    }
+
     /// cardano-ledger `State/PoolDistr.hs`: `encodeListLen $ case blsKey of SJust _ -> 4;
     /// SNothing -> 3`, the key itself a `StrictMaybe`, `array(1) [bytes]`. One reply can hold
     /// both kinds of pool.
@@ -4328,48 +4458,32 @@ mod tests {
         v
     }
 
-    /// `MsgResult` for `GetPoolState`: the HFC `array(1)` success wrapper around
-    /// `QueryPoolStateResult = array(4)` of four `encodeMap` maps, each indefinite above 23.
+    /// `MsgResult` for `GetStakePoolState`: the HFC `array(1)` success wrapper around a map, which
+    /// has no length above 23 entries. The relays are those of the parameters that wait.
     fn pool_state_reply(pools: usize, relays: usize) -> Vec<u8> {
-        fn key(i: usize) -> Vec<u8> {
-            let mut k = vec![0x58, 0x1c];
-            k.extend([0u8; 26]);
-            k.extend((i as u16).to_be_bytes());
-            k
-        }
-        fn map_open(n: usize) -> Vec<u8> {
-            if n <= 23 {
-                vec![0xa0 | n as u8]
-            } else {
-                vec![0xbf]
-            }
-        }
-        fn map_close(n: usize, out: &mut Vec<u8>) {
-            if n > 23 {
-                out.push(0xff);
-            }
-        }
-        let mut v = vec![0x82, 0x04, 0x81, 0x84];
-        v.extend(map_open(pools));
+        let mut v = vec![0x82, 0x04, 0x81];
+        v.push(if pools <= 23 {
+            0xa0 | pools as u8
+        } else {
+            0xbf
+        });
         for i in 0..pools {
-            v.extend(key(i));
+            v.extend([0x58, 0x1c]);
+            v.extend([0u8; 26]);
+            v.extend((i as u16).to_be_bytes());
+            v.extend([0x8e, 0x58, 0x20]);
+            v.extend([0x09; 32]); // VRF key hash
+            v.extend([0xf6, 0x01, 0x02, 0xd8, 0x1e, 0x82, 0x00, 0x01]); // no BLS key, 1, 2, 0 %
+            v.extend([0x82, 0x00, 0x58, 0x1c]);
+            v.extend([0x33; 28]); // account
+            v.extend([0xd9, 0x01, 0x02, 0x80, 0x80, 0xf6]); // no owners, relays or metadata
+            v.extend([0x1a, 0x1d, 0xcd, 0x65, 0x00, 0x05, 0xf6]); // 500_000_000, 5 delegators
+            v.extend([0x18, 0x20 + i as u8 % 8]); // retiring
             v.extend(pool_params_cbor(relays));
         }
-        map_close(pools, &mut v);
-        v.push(0xa0); // futurePoolParams: empty
-        v.extend(map_open(pools)); // retiring
-        for i in 0..pools {
-            v.extend(key(i));
-            v.push(0x18);
-            v.push(0x20 + i as u8 % 8); // epoch
+        if pools > 23 {
+            v.push(0xff);
         }
-        map_close(pools, &mut v);
-        v.extend(map_open(pools)); // deposits
-        for i in 0..pools {
-            v.extend(key(i));
-            v.extend([0x1a, 0x1d, 0xcd, 0x65, 0x00]); // 500_000_000
-        }
-        map_close(pools, &mut v);
         v
     }
 
@@ -4377,18 +4491,19 @@ mod tests {
     fn a_pool_state_reply_is_read_at_every_size() {
         for (pools, relays) in SEQ_SIZES.into_iter().flat_map(|n| [(n, 1), (1, n)]) {
             let raw = pool_state_reply(pools, relays);
-            let state = ledger_json::whole(enter_msg_result(&raw).unwrap(), pool_state::pool_state)
-                .unwrap_or_else(|e| panic!("{pools} pools, {relays} relays: {e}"));
+            let state = ledger_json::whole(enter_msg_result(&raw).unwrap(), |d| {
+                pool_state::pool_state(d, 6)
+            })
+            .unwrap_or_else(|e| panic!("{pools} pools, {relays} relays: {e}"));
             let state: serde_json::Value =
                 serde_json::from_str(&ledger_json::pretty(&state)).unwrap();
             let state = state.as_object().unwrap();
             assert_eq!(state.len(), pools);
             for (i, pool) in state.values().enumerate() {
-                let params = &pool["poolParams"];
-                assert_eq!(params["spsRelays"].as_array().unwrap().len(), relays);
-                assert_eq!(params["spsDeposit"], 500_000_000u64);
+                let params = &pool["futureStakePoolParams"];
+                assert_eq!(params["relays"].as_array().unwrap().len(), relays);
+                assert_eq!(pool["deposit"], 500_000_000u64);
                 assert_eq!(pool["retiring"], 0x20 + i as u64 % 8);
-                assert_eq!(pool["futurePoolParams"], serde_json::Value::Null);
             }
         }
     }

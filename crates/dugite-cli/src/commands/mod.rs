@@ -23,6 +23,7 @@ pub(crate) mod leadership;
 mod ledger_json;
 mod ledger_peers;
 mod ledger_state;
+mod leios_committee;
 mod min_fee;
 pub mod node;
 pub(crate) mod op_cert_counter;

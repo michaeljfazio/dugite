@@ -541,7 +541,7 @@ Convert a wall-clock time to a Cardano slot number:
 dugite-cli query slot-number \
   --socket-path ./node.sock \
   --testnet-magic 2 \
-  --utc-time "2026-03-20T12:00:00Z"
+  "2026-03-20T12:00:00Z"
 ```
 
 Output:

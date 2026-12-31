@@ -1,0 +1,12 @@
+Command failed: stake-pool bls-registration-certificate
+Error: The pool state file pool-state.json has no pool pool1gar5w368gar5w368gar5w368gar5w368gar5w368gar5w3akrkm.
+CallStack (from HasCallStack):
+  $, called at src/Cardano/CLI/EraBased/StakePool/Run.hs:300:72 in cardano-cli-12.0.0.0-2qci9FhCJ8LHcxQi0V21fn:Cardano.CLI.EraBased.StakePool.Run
+  selectPoolParameters, called at src/Cardano/CLI/EraBased/StakePool/Run.hs:231:5 in cardano-cli-12.0.0.0-2qci9FhCJ8LHcxQi0V21fn:Cardano.CLI.EraBased.StakePool.Run
+  readStakePoolParameters, called at src/Cardano/CLI/EraBased/StakePool/Run.hs:183:34 in cardano-cli-12.0.0.0-2qci9FhCJ8LHcxQi0V21fn:Cardano.CLI.EraBased.StakePool.Run
+  runStakePoolBlsRegistrationCertificateCmd, called at src/Cardano/CLI/EraBased/StakePool/Run.hs:77:50 in cardano-cli-12.0.0.0-2qci9FhCJ8LHcxQi0V21fn:Cardano.CLI.EraBased.StakePool.Run
+  runStakePoolCmds, called at src/Cardano/CLI/EraBased/Run.hs:58:5 in cardano-cli-12.0.0.0-2qci9FhCJ8LHcxQi0V21fn:Cardano.CLI.EraBased.Run
+  runCmds, called at src/Cardano/CLI/EraBased/Run.hs:36:35 in cardano-cli-12.0.0.0-2qci9FhCJ8LHcxQi0V21fn:Cardano.CLI.EraBased.Run
+  runAnyEraCommand, called at src/Cardano/CLI/Run.hs:54:5 in cardano-cli-12.0.0.0-2qci9FhCJ8LHcxQi0V21fn:Cardano.CLI.Run
+  runClientCommand, called at app/cardano-cli.hs:98:14 in cardano-cli-12.0.0.0-JKGpDufQbl4HhU9jChw6qw-cardano-cli:Main
+

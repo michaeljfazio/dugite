@@ -68,6 +68,8 @@ pub enum QueryResult {
         reserves: u64,
     },
     GenesisConfig(Box<GenesisConfigSnapshot>),
+    /// The genesis for a client of version 24, which gets `sgExtraConfig` too.
+    GenesisConfigV24(Box<GenesisConfigSnapshot>),
     /// NonMyopicMemberRewards: map from `Either Coin (Credential Staking)` -> pool rewards
     NonMyopicMemberRewards(Vec<NonMyopicRewardEntry>),
     /// Constitution: anchor + optional guardrail script hash
@@ -172,10 +174,6 @@ pub enum QueryResult {
         snap_go: Box<SnapshotStakeData>,
         /// Snapshot fee (lovelace unclaimed at last epoch boundary)
         snap_fee: u64,
-        /// Total active stake for GetStakeDistribution (used in PoolDistr)
-        total_active_stake: u64,
-        /// Current pool stake distribution (pool_id_28B → (stake_rational_num, stake_rational_den, vrf_hash_32B))
-        pool_distr: Vec<PoolDistrEntry>,
         /// See [`QueryResult::DebugEpochState::gov`].
         gov: Box<GovStateSnapshot>,
         /// See [`QueryResult::DebugEpochState::retiring`].
@@ -243,7 +241,7 @@ pub enum QueryResult {
         /// Last epoch block nonce — lab nonce from the last block of the prior epoch
         last_epoch_block_nonce: Vec<u8>,
         /// `praosStateLeiosAnnouncement` in Dijkstra: the last header's announcement and its
-        /// issuer, if it has one. `None` before Dijkstra: the state is then cardano-node 11.2's.
+        /// issuer, if it has one. `None` before Dijkstra, whose state alone has the field.
         leios: Option<Option<EbAnnouncement>>,
     },
     // GetRewardProvenance (tag 14) has NO variant on purpose.
@@ -350,6 +348,11 @@ pub enum QueryResult {
     /// evidence; see the #977/#992 postmortems for the same trap on the
     /// embedded copy of this field).
     FuturePParamsResult(Option<Box<ProtocolParamsSnapshot>>),
+    /// GetStakePoolState (tag 40).
+    StakePoolState {
+        pools: Vec<QueriedStakePoolState>,
+        with_delegators: bool,
+    },
     /// GetLeiosCommittee (tag 41): the committee of this epoch, and of the next.
     LeiosCommittee {
         current: Vec<LeiosSeat>,
@@ -494,8 +497,7 @@ pub struct SnapshotStakeData {
     pub stake_entries: Vec<(u8, [u8; 28], u64, [u8; 28])>,
     /// One `stakePoolsSnapShot` entry per pool in the snapshot.
     pub pool_entries: Vec<PoolSnapshotEntry>,
-    /// `None` before Dijkstra: the snapshot is then written as cardano-node 11.2 does.
-    pub leios: Option<LeiosSnapshotPart>,
+    pub leios: LeiosSnapshotPart,
 }
 
 /// `EpochState.esNonMyopic` — the fourth field of `EpochState` (#1067).
@@ -607,8 +609,10 @@ pub struct PulsingRewardUpdateSnapshot {
     /// `fvTotalStake` — a `Coin`.
     pub total_stake: i64,
     pub fv_prot_ver: (u64, u64),
-    /// `fvMinPoolCost` and `fvMinPoolMargin`, which cardano-node 12.0.1 has: `Some` in Dijkstra.
-    pub min_pool_cost_and_margin: Option<(u64, (u64, u64))>,
+    /// `fvMinPoolCost`.
+    pub min_pool_cost: u64,
+    /// `fvMinPoolMargin`, 0 before Dijkstra.
+    pub min_pool_margin: (u64, u64),
     pub pool_reward_info: Vec<PulsingPoolRewardInfo>,
     /// `balance`: `(credential_type, credential_hash, stake, pool_id)`.
     pub balance: Vec<(u8, Vec<u8>, u64, Vec<u8>)>,
@@ -1067,6 +1071,16 @@ pub struct LedgerStakePoolState {
     pub delegators: Vec<(u8, [u8; 28])>,
 }
 
+/// One pool of `GetStakePoolState`'s reply (`QueryResultStakePoolState`).
+#[derive(Debug, Clone)]
+pub struct QueriedStakePoolState {
+    pub pool: LedgerStakePoolState,
+    /// The epoch at the beginning of which the pool retires.
+    pub retiring: Option<u64>,
+    /// The parameters that apply from the next epoch on.
+    pub future_params: Option<PoolParamsSnapshot>,
+}
+
 /// The parts of `LedgerState` that `DebugEpochState`/`DebugNewEpochState`
 /// report and no other query needs: per-credential accounts, per-pool state,
 /// the VRF registry, the instant-stake index and the `UTxOState`/`VState`
@@ -1095,23 +1109,15 @@ pub struct LedgerStateDetail {
     pub future_gen_delegs: Vec<FutureGenDelegSnapshot>,
     /// `DState.dsIRewards`.
     pub instantaneous_rewards: InstantaneousRewardsSnapshot,
-    /// What the state of cardano-node 12.0.1 has more. `None` before Dijkstra: the reply is then
-    /// that of cardano-node 11.2.
-    pub dijkstra: Option<DijkstraStateDetail>,
-}
-
-/// See [`LedgerStateDetail::dijkstra`].
-#[derive(Debug, Clone, Default)]
-pub struct DijkstraStateDetail {
     /// `nesLastTickSlotNo`: the slot of the tip.
     pub last_tick_slot: u64,
-    /// `PState.psBlsKeyHashes`.
+    /// `PState.psBlsKeyHashes`, empty before Dijkstra.
     pub bls_key_hashes: Vec<[u8; 32]>,
-    /// `lsLastEbAnnouncement`.
+    /// `lsLastEbAnnouncement`, `None` before Dijkstra.
     pub last_eb_announcement: Option<EbAnnouncement>,
 }
 
-/// The Leios committee's part of a stake snapshot, from Dijkstra on.
+/// The Leios committee's part of a stake snapshot: before Dijkstra zeros and no seats.
 #[derive(Debug, Clone, Default)]
 pub struct LeiosSnapshotPart {
     /// `msLeiosCommitteeSize` and `msLeiosMaxKeyAge`.

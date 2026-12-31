@@ -1,0 +1,256 @@
+{
+    "01010101010101010101010101010101010101010101010101010101": {
+        "accountId": {
+            "keyHash": "05050505050505050505050505050505050505050505050505050505"
+        },
+        "blsKey": null,
+        "cost": 340000000,
+        "delegators": null,
+        "deposit": 500000000,
+        "futureStakePoolParams": null,
+        "margin": 0.03,
+        "metadata": {
+            "hash": "0303030303030303030303030303030303030303030303030303030303030303",
+            "url": "https://x.example/m.json"
+        },
+        "numDelegators": 3,
+        "owners": [
+            "09090909090909090909090909090909090909090909090909090909"
+        ],
+        "pledge": 1000000,
+        "relays": [
+            {
+                "single host address": {
+                    "IPv4": "1.2.3.4",
+                    "IPv6": null,
+                    "port": 3001
+                }
+            },
+            {
+                "single host name": {
+                    "dnsName": "relay.example.com",
+                    "port": null
+                }
+            },
+            {
+                "multi host name": {
+                    "dnsName": "m.example.com"
+                }
+            },
+            {
+                "single host address": {
+                    "IPv4": null,
+                    "IPv6": "909:909:909:909:909:909:909:909",
+                    "port": null
+                }
+            }
+        ],
+        "retiring": null,
+        "vrf": "0707070707070707070707070707070707070707070707070707070707070707"
+    },
+    "02020202020202020202020202020202020202020202020202020202": {
+        "accountId": {
+            "scriptHash": "34343434343434343434343434343434343434343434343434343434"
+        },
+        "blsKey": null,
+        "cost": 340000000,
+        "delegators": null,
+        "deposit": 1,
+        "futureStakePoolParams": null,
+        "margin": {
+            "denominator": 3,
+            "numerator": 1
+        },
+        "metadata": null,
+        "numDelegators": 4,
+        "owners": [
+            "03030303030303030303030303030303030303030303030303030303"
+        ],
+        "pledge": 100000000,
+        "relays": [],
+        "retiring": null,
+        "vrf": "0909090909090909090909090909090909090909090909090909090909090909"
+    },
+    "44444444444444444444444444444444444444444444444444444444": {
+        "accountId": {
+            "keyHash": "33333333333333333333333333333333333333333333333333333333"
+        },
+        "blsKey": {
+            "key": "01411e0e7f7aeb130b1c68bd6c32030ef77f3de52c7579fcb2efdbed30aff14f6a5790c28ec991e41752d36d2de90bd5115d3bc6c793446ca18c3d18ef752f23928823598bbff0e4f87e3155101c35e5ae150d2286527f322101d4accaf7d4c5033e2cd4381170b49314904804a323d4f997d4fe6972466067cebf6678df4aa5accdd2819a3a8d074027656c08517bbf01b4dc28ac2a17ef8858329fc7ac265ceb8f716703af2af188b54976a179a4e0a1335b12dfa03d39bae2b2b2e4ea668b",
+            "registeredIn": 1527
+        },
+        "cost": 340000000,
+        "delegators": [
+            {
+                "scriptHash": "33333333333333333333333333333333333333333333333333333333"
+            },
+            {
+                "keyHash": "22222222222222222222222222222222222222222222222222222222"
+            },
+            {
+                "keyHash": "44444444444444444444444444444444444444444444444444444444"
+            }
+        ],
+        "deposit": 500000000,
+        "futureStakePoolParams": {
+            "accountAddress": {
+                "credential": {
+                    "scriptHash": "34343434343434343434343434343434343434343434343434343434"
+                },
+                "network": "Mainnet"
+            },
+            "blsKey": {
+                "blsPossessionProof": "03a5065ca1caf8f6e07d931d1b6a8452a233bf4d2cfec0769ec389c75c9452dead406a523108bc8baf7355b7df7de779167b09fd071ca8d1301aa1a4efa42c7b8dc05281745b8d1b09188da8e28859ddb94bbe9c2fc1f65bccb573c9c0dcbc4e",
+                "blsPubKey": "0430dd86cdfc5b902559049f9cbab1a8b99b76ea5258fe3da37be58bc107acea2564a5169b7759a333e1c3b740c456d915524baad1691a1ba34ac04050d4b98e1e7c37a567605e0b6fe324b2cf1fc092d61f44d6a7fe6083858e0fca64d2909019f26645831257ae5a5936553a589e2a32fd24c5463ce641e056e46b6803f9db3cc9f1afc7d46f738abfcbb201d60d4f0b26d9f1b5c9619113dc3da22b77a37567525a3eac8e8f5ad3522c8821fa3e92a9bc19aa782a7083dcda9cb745bcd623"
+            },
+            "cost": 340000000,
+            "margin": 0,
+            "metadata": null,
+            "owners": [
+                "01010101010101010101010101010101010101010101010101010101"
+            ],
+            "pledge": 100000000,
+            "poolId": "44444444444444444444444444444444444444444444444444444444",
+            "relays": [],
+            "vrf": "0909090909090909090909090909090909090909090909090909090909090909"
+        },
+        "margin": 0.025,
+        "metadata": {
+            "hash": "0808080808080808080808080808080808080808080808080808080808080808",
+            "url": "https://p.example/m.json"
+        },
+        "numDelegators": 3,
+        "owners": [
+            "01010101010101010101010101010101010101010101010101010101",
+            "02020202020202020202020202020202020202020202020202020202"
+        ],
+        "pledge": 100000000,
+        "relays": [
+            {
+                "single host address": {
+                    "IPv4": "1.2.3.4",
+                    "IPv6": "302:100:706:504:b0a:908:f0e:d0c",
+                    "port": 3001
+                }
+            },
+            {
+                "single host address": {
+                    "IPv4": null,
+                    "IPv6": null,
+                    "port": null
+                }
+            },
+            {
+                "single host name": {
+                    "dnsName": "a.example",
+                    "port": 6000
+                }
+            },
+            {
+                "single host name": {
+                    "dnsName": "b.example",
+                    "port": null
+                }
+            },
+            {
+                "multi host name": {
+                    "dnsName": "c.example"
+                }
+            }
+        ],
+        "retiring": 301,
+        "vrf": "0909090909090909090909090909090909090909090909090909090909090909"
+    },
+    "45454545454545454545454545454545454545454545454545454545": {
+        "accountId": {
+            "scriptHash": "34343434343434343434343434343434343434343434343434343434"
+        },
+        "blsKey": null,
+        "cost": 340000000,
+        "delegators": null,
+        "deposit": 500000001,
+        "futureStakePoolParams": null,
+        "margin": {
+            "denominator": 3,
+            "numerator": 1
+        },
+        "metadata": null,
+        "numDelegators": 4,
+        "owners": [
+            "03030303030303030303030303030303030303030303030303030303"
+        ],
+        "pledge": 100000000,
+        "relays": [],
+        "retiring": 300,
+        "vrf": "0909090909090909090909090909090909090909090909090909090909090909"
+    },
+    "46464646464646464646464646464646464646464646464646464646": {
+        "accountId": {
+            "keyHash": "33333333333333333333333333333333333333333333333333333333"
+        },
+        "blsKey": {
+            "key": "0870f52711831b631f20a394ae8541ba6f344c66f7978a64386076b48a69c2d04109b2386e9819fbae40a435bfd933c60b1b93f3dd0045482ca6d6a8414fbdd6c8914d2665f6528db3e68210c4956efb48dba3695ca4b3ea5612db2cc4a8d482188ddf3abca2afa78c998f7727ea018545f7d62dfb578d5de08a2e19d24dad88d1d5adfa4d9bea4cfc874c18d98a19ab18fbb18b95f7cd755ed9b4de8f85784fb93cadd8b838388ef3f5c8491973278e310e964686263e5ca78f9837ce82320e",
+            "registeredIn": 3
+        },
+        "cost": 340000000,
+        "delegators": [
+            {
+                "scriptHash": "33333333333333333333333333333333333333333333333333333333"
+            },
+            {
+                "keyHash": "22222222222222222222222222222222222222222222222222222222"
+            },
+            {
+                "keyHash": "44444444444444444444444444444444444444444444444444444444"
+            }
+        ],
+        "deposit": 500000000,
+        "futureStakePoolParams": null,
+        "margin": 0.025,
+        "metadata": {
+            "hash": "0808080808080808080808080808080808080808080808080808080808080808",
+            "url": "https://p.example/m.json"
+        },
+        "numDelegators": 3,
+        "owners": [
+            "01010101010101010101010101010101010101010101010101010101",
+            "02020202020202020202020202020202020202020202020202020202"
+        ],
+        "pledge": 100000000,
+        "relays": [
+            {
+                "single host address": {
+                    "IPv4": "1.2.3.4",
+                    "IPv6": "302:100:706:504:b0a:908:f0e:d0c",
+                    "port": 3001
+                }
+            },
+            {
+                "single host address": {
+                    "IPv4": null,
+                    "IPv6": null,
+                    "port": null
+                }
+            },
+            {
+                "single host name": {
+                    "dnsName": "a.example",
+                    "port": 6000
+                }
+            },
+            {
+                "single host name": {
+                    "dnsName": "b.example",
+                    "port": null
+                }
+            },
+            {
+                "multi host name": {
+                    "dnsName": "c.example"
+                }
+            }
+        ],
+        "retiring": null,
+        "vrf": "0909090909090909090909090909090909090909090909090909090909090909"
+    }
+}

@@ -417,7 +417,7 @@ async fn an_imported_previous_epochs_block_counts_are_served() {
                 .map(|_| (d.bytes().unwrap()[0], d.u64().unwrap()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(blocks(1), vec![(0xA1, 5), (0xB2, 3)], "nesBprev");
-        assert_eq!(blocks(2), vec![(0xB2, 1)], "nesBcur");
+        assert_eq!(blocks(2), vec![(0xA1, 5), (0xB2, 3)], "nesBprev");
+        assert_eq!(blocks(3), vec![(0xB2, 1)], "nesBcur");
     }
 }

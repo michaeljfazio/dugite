@@ -1524,8 +1524,8 @@ mod tests {
 
     // ── What cardano-node answers ────────────────────────────────────────────
 
-    /// Proposals and the answers of cardano-node 11.2.4 to them, recorded on a network with
-    /// magic 42. The texts are from `nodeToNodeCodecCBORTerm` (ouroboros-network f4bf3dd066
+    /// Proposals and the answers of cardano-node to them, recorded on a network with magic 42:
+    /// 11.2.4 for node-to-node, 12.0.1 for node-to-client. The texts are from `nodeToNodeCodecCBORTerm` (ouroboros-network f4bf3dd066
     /// `NodeToNode/Version.hs` L203, L213, L225) and `nodeToClientCodecCBORTerm`
     /// (`NodeToClient/Version.hs` L148, L152); `acceptOrRefuse` puts them into the refusal
     /// (`Protocol/Handshake/Client.hs` L210).
@@ -1557,7 +1557,11 @@ mod tests {
             ),
         ];
         const N2C: &[(&str, &str, &str)] = &[
-            ("query", "8200a119801782182af5", "8203a119801782182af4"),
+            (
+                "query",
+                "8200a119801782182af5",
+                "8203a219801782182af419801882182af4",
+            ),
             (
                 "data without query",
                 "8200a119801781182a",

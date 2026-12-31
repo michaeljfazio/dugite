@@ -18,7 +18,7 @@ const SERVER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30
 const GET_CURRENT_ERA: [u8; 8] = [0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x01];
 
 /// A node that answers `GetCurrentEra` (Conway) and every other query with an empty
-/// `GetPoolState`, and returns the queries it was sent. `cli_exited` fires
+/// `GetStakePoolState`, and returns the queries it was sent. `cli_exited` fires
 /// once the CLI process has exited: a CLI that never connected leaves nothing to
 /// serve, so the node returns at once instead of waiting out the hang guard.
 async fn serve(
@@ -80,10 +80,8 @@ async fn serve(
             }
             TAG_QUERY => {
                 queries.push(msg.to_vec());
-                // MsgResult [4, [[{}, {}, {}, {}]]]
-                sq.send(vec![0x82, 0x04, 0x81, 0x84, 0xa0, 0xa0, 0xa0, 0xa0])
-                    .await
-                    .unwrap();
+                // MsgResult [4, [{}]]
+                sq.send(vec![0x82, 0x04, 0x81, 0xa0]).await.unwrap();
             }
             TAG_RELEASE => {}
             TAG_DONE => break,
@@ -126,11 +124,12 @@ fn run(id: &str) -> (std::process::Output, Vec<Vec<u8>>) {
     (output, queries)
 }
 
-/// `MsgQuery [3, [0, [0, [6, [19, [tag258 [id]]]]]]]`'s tail: the set holds exactly `id`. It is in
-/// a list of one, the `Just` of GetPoolState, as cardano-cli 11.7.0.0 sends it.
+/// `MsgQuery [3, [0, [0, [6, [40, [tag258 [id]], false]]]]]`'s tail: the set holds exactly `id`. It
+/// is in a list of one, the `Just` of GetStakePoolState, as cardano-cli 12.0.0.0 sends it.
 fn asks_only_for(query: &[u8], id: &[u8]) -> bool {
-    let mut want = vec![0x82, 0x13, 0x81, 0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c];
+    let mut want = vec![0x83, 0x18, 0x28, 0x81, 0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c];
     want.extend_from_slice(id);
+    want.push(0xf4);
     query.ends_with(&want)
 }
 

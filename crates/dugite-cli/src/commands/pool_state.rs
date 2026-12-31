@@ -1,74 +1,133 @@
-//! `query pool-state` and its older name `query pool-params`: the ledger's `QueryPoolStateResult`
-//! written as cardano-cli 11.7.0.0 writes it. The fixtures in
-//! `tests/fixtures/n2c_gov_replies.json` hold what it printed.
+//! `query pool-state` and its older name `query pool-params`, written as cardano-cli 12.0.0.0 writes
+//! them, and the parts of a pool that other states have too. The fixtures in
+//! `tests/fixtures/n2c_pool_state_12.json` hold what it printed.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
+use dugite_primitives::transaction::PoolBlsKey;
+use dugite_serialization::decode::{check_bls_possession_proof, check_bls_public_key};
 use minicbor::Decoder;
 
 use super::gov_state::account_json;
 use super::ledger_json::{
-    account, fields, hash, list, map, nullable, number, object, or_null, set, string,
-    unit_interval, Credential,
+    account, credential, fields, hash, hash_bytes, list, map, nullable, number, object, or_null,
+    set, string, unit_interval, Credential,
 };
 use super::tx_metadata::Json;
 
-/// `[parameters, future parameters, retiring, deposits]`, each a map from the pool. Like
-/// cardano-cli, only the pools that have parameters are written, and the parameters of a pool
-/// without a deposit are `null`.
-pub(super) fn pool_state(d: &mut Decoder<'_>) -> Result<Json> {
-    let PoolState {
-        current,
-        mut future,
-        retiring,
-        deposits,
-    } = read(d)?;
-    let pools = current.into_iter().map(|(pool, current)| {
-        let deposit = deposits.get(&pool);
-        let with_deposit = |params: Option<Params>| match (params, deposit) {
-            (Some(params), Some(deposit)) => params.json(*deposit),
-            _ => Json::Null,
-        };
-        let state = object([
-            ("futurePoolParams", with_deposit(future.remove(&pool))),
-            ("poolParams", with_deposit(Some(current))),
-            ("retiring", or_null(retiring.get(&pool).map(number))),
-        ]);
-        (pool, state)
-    });
-    Ok(Json::Object(pools.collect()))
+/// The index of the Dijkstra era.
+pub(super) const DIJKSTRA: u8 = 7;
+/// The size of the hash of a BLS key.
+pub(super) const BLS_KEY_HASH: usize = 32;
+
+/// The BLS key of a pool in force, and the epoch from which its age counts.
+pub(super) struct BlsKeyState {
+    pub(super) key: String,
+    pub(super) registered_in: u64,
 }
 
-/// The credential of each pool's reward account, by the parameters in force.
-pub(super) fn reward_accounts(d: &mut Decoder<'_>) -> Result<BTreeMap<String, Credential>> {
-    let pools = read(d)?.current.into_iter();
-    Ok(pools
+impl BlsKeyState {
+    /// The two fields have other names in the ledger's state than in the reply to a query.
+    pub(super) fn json(&self, key: &str, registered_in: &str) -> Json {
+        object([
+            (key, string(&self.key)),
+            (registered_in, number(self.registered_in)),
+        ])
+    }
+}
+
+/// The public BLS key of a pool, in hex.
+pub(super) fn bls_key(d: &mut Decoder<'_>) -> Result<String> {
+    let bytes = hash_bytes::<{ PoolBlsKey::PUBLIC_KEY_SIZE }>(d)?;
+    check_bls_public_key(&bytes).map_err(|e| anyhow!("a BLS key: {e}"))?;
+    Ok(hex::encode(bytes))
+}
+
+/// `BlsKeyState`.
+pub(super) fn bls_key_state(d: &mut Decoder<'_>) -> Result<BlsKeyState> {
+    fields(d, 2, "BlsKeyState")?;
+    Ok(BlsKeyState {
+        key: bls_key(d)?,
+        registered_in: d.u64()?,
+    })
+}
+
+/// The reply to `GetStakePoolState`: a `QueryResultStakePoolState` of each pool (cardano-ledger
+/// 12.0.1, `Api/State/Query.hs` L578-633).
+pub(super) fn pool_state(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
+    let pools = map(d, |d| Ok((hash::<28>(d)?, queried_pool(d, era)?)))?;
+    Ok(Json::Object(pools))
+}
+
+fn queried_pool(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
+    fields(d, 14, "stake pool state")?;
+    let vrf = string(hash::<32>(d)?);
+    let bls_key = nullable(d, bls_key_state)?.map(|key| key.json("key", "registeredIn"));
+    let (pledge, cost) = (d.u64()?, d.u64()?);
+    let margin = unit_interval(d)?;
+    let account = credential(d)?.json();
+    let mut owners = set(d, hash::<28>)?;
+    owners.sort();
+    let relays = list(d, relay)?;
+    let metadata = nullable(d, metadata)?;
+    let deposit = d.u64()?;
+    let delegator_count = d.u64()?;
+    let delegators = nullable(d, |d| {
+        let mut delegators = set(d, credential)?;
+        delegators.sort();
+        let delegators = delegators.into_iter().map(|c| c.json());
+        Ok(Json::Array(delegators.collect()))
+    })?;
+    let retiring = nullable(d, |d| Ok(number(d.u64()?)))?;
+    let future = nullable(d, |d| Ok(pool_params(d, era)?.params_json()))?;
+    Ok(object([
+        ("vrf", vrf),
+        ("blsKey", or_null(bls_key)),
+        ("pledge", number(pledge)),
+        ("cost", number(cost)),
+        ("margin", margin),
+        ("accountId", account),
+        (
+            "owners",
+            Json::Array(owners.into_iter().map(Json::String).collect()),
+        ),
+        ("relays", Json::Array(relays)),
+        ("metadata", or_null(metadata)),
+        ("deposit", number(deposit)),
+        ("numDelegators", number(delegator_count)),
+        ("delegators", or_null(delegators)),
+        ("retiring", or_null(retiring)),
+        ("futureStakePoolParams", or_null(future)),
+    ]))
+}
+
+/// The credential of each pool's reward account by the parameters in force, from the reply to
+/// `GetPoolState`: `[parameters, future parameters, retiring, deposits]`, each a map from the pool.
+pub(super) fn reward_accounts(
+    d: &mut Decoder<'_>,
+    era: u8,
+) -> Result<BTreeMap<String, Credential>> {
+    fields(d, 4, "pool state")?;
+    let current = map(d, |d| Ok((hash::<28>(d)?, pool_params(d, era)?)))?;
+    map(d, |d| {
+        Ok((hash::<28>(d)?, pool_params(d, era).map(|_| ())?))
+    })?;
+    for _ in ["retiring", "deposits"] {
+        map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?;
+    }
+    let accounts = current.into_iter();
+    Ok(accounts
         .map(|(pool, params)| (pool, params.account.1))
         .collect())
-}
-
-struct PoolState {
-    current: BTreeMap<String, Params>,
-    future: BTreeMap<String, Params>,
-    retiring: BTreeMap<String, u64>,
-    deposits: BTreeMap<String, u64>,
-}
-
-fn read(d: &mut Decoder<'_>) -> Result<PoolState> {
-    fields(d, 4, "pool state")?;
-    Ok(PoolState {
-        current: map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?,
-        future: map(d, |d| Ok((hash::<28>(d)?, pool_params(d)?)))?,
-        retiring: map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?,
-        deposits: map(d, |d| Ok((hash::<28>(d)?, d.u64()?)))?,
-    })
 }
 
 pub(super) struct Params {
     pool: String,
     vrf: String,
+    /// With its proof of possession, `null` if there is none.
+    bls_key: Json,
     pledge: u64,
     cost: u64,
     margin: Json,
@@ -80,32 +139,12 @@ pub(super) struct Params {
 }
 
 impl Params {
-    /// `StakePoolState`. cardano-cli has no delegators and no BLS key to put in.
-    fn json(self, deposit: u64) -> Json {
-        object([
-            ("spsVrf", string(self.vrf)),
-            ("spsPledge", number(self.pledge)),
-            ("spsCost", number(self.cost)),
-            ("spsMargin", self.margin),
-            ("spsAccountId", self.account.1.json()),
-            (
-                "spsOwners",
-                Json::Array(self.owners.into_iter().map(Json::String).collect()),
-            ),
-            ("spsRelays", Json::Array(self.relays)),
-            ("spsMetadata", self.metadata),
-            ("spsDeposit", number(deposit)),
-            ("spsDelegators", Json::Array(Vec::new())),
-            ("spsBlsKey", Json::Null),
-        ])
-    }
-
-    /// `StakePoolParams`. There is no BLS key before Dijkstra.
+    /// `StakePoolParams`.
     pub(super) fn params_json(self) -> Json {
         object([
             ("poolId", string(self.pool)),
             ("vrf", string(self.vrf)),
-            ("blsKey", Json::Null),
+            ("blsKey", self.bls_key),
             ("pledge", number(self.pledge)),
             ("cost", number(self.cost)),
             ("margin", self.margin),
@@ -120,10 +159,28 @@ impl Params {
     }
 }
 
-pub(super) fn pool_params(d: &mut Decoder<'_>) -> Result<Params> {
-    fields(d, 9, "pool parameters")?;
+/// `era` is the index of the era that the reply is of, here and above.
+pub(super) fn pool_params(d: &mut Decoder<'_>, era: u8) -> Result<Params> {
+    // A pool with a BLS key has a field more, from Dijkstra on.
+    let len = d.array()?;
+    ensure!(
+        len == Some(9) || (len == Some(10) && era >= DIJKSTRA),
+        "pool parameters: expected 9 fields, got {len:?}"
+    );
     let pool = hash::<28>(d)?;
     let vrf = hash::<32>(d)?;
+    let bls_key = if len == Some(10) {
+        nullable(d, |d| {
+            fields(d, 2, "BLS key")?;
+            let key = string(bls_key(d)?);
+            let proof = hash_bytes::<{ PoolBlsKey::POSSESSION_PROOF_SIZE }>(d)?;
+            check_bls_possession_proof(&proof).map_err(|e| anyhow!("a BLS proof: {e}"))?;
+            let proof = string(hex::encode(proof));
+            Ok(object([("blsPubKey", key), ("blsPossessionProof", proof)]))
+        })?
+    } else {
+        None
+    };
     let (pledge, cost) = (d.u64()?, d.u64()?);
     let margin = unit_interval(d)?;
     let account = account(d)?;
@@ -134,6 +191,7 @@ pub(super) fn pool_params(d: &mut Decoder<'_>) -> Result<Params> {
     Ok(Params {
         pool,
         vrf,
+        bls_key: or_null(bls_key),
         pledge,
         cost,
         margin,

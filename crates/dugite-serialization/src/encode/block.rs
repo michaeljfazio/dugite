@@ -263,12 +263,32 @@ pub fn encode_block(block: &Block, kes_signature: &[u8]) -> Vec<u8> {
     buf
 }
 
+/// Append a Dijkstra transaction as a block has it,
+/// `[body, witness_set, auxiliary_data / nil, is_valid]`, of the original bytes of its parts,
+/// where it has them (`EncCBOR (DijkstraTopTxRaw era)`, `Dijkstra/Tx.hs`).
+pub fn encode_dijkstra_transaction_in_block(buf: &mut Vec<u8>, tx: &Transaction) {
+    buf.extend(encode_array_header(4));
+    match &tx.raw_body_cbor {
+        Some(raw) => buf.extend_from_slice(raw),
+        None => buf.extend(encode_transaction_body_for_era(&tx.body, tx.era)),
+    }
+    match &tx.raw_witness_cbor {
+        Some(raw) => buf.extend_from_slice(raw),
+        None => buf.extend(encode_witness_set_for_era(&tx.witness_set, tx.era)),
+    }
+    match &tx.auxiliary_data {
+        Some(aux) => match &aux.raw_cbor {
+            Some(raw) => buf.extend_from_slice(raw),
+            None => buf.extend(encode_auxiliary_data_for_era(aux, tx.era)),
+        },
+        None => buf.extend(encode_null()),
+    }
+    buf.extend(encode_bool(tx.is_valid));
+}
+
 /// Encode a Dijkstra block body, `[[* transaction], leios_cert / nil, peras_cert / nil]`
 /// (`EncCBOR (DijkstraBlockBodyRaw era)`, `Dijkstra/BlockBody/Internal.hs`). The header's body
 /// size is its length and the header's body hash its hash.
-///
-/// Each transaction is `[body, witness_set, auxiliary_data / nil, is_valid]` of the original
-/// bytes of its parts, where it has them.
 pub fn encode_dijkstra_block_body(
     transactions: &[Transaction],
     certs: &DijkstraBlockCerts,
@@ -276,23 +296,7 @@ pub fn encode_dijkstra_block_body(
     let mut buf = encode_array_header(3);
     buf.extend(encode_array_open(transactions.len()));
     for tx in transactions {
-        buf.extend(encode_array_header(4));
-        match &tx.raw_body_cbor {
-            Some(raw) => buf.extend_from_slice(raw),
-            None => buf.extend(encode_transaction_body_for_era(&tx.body, tx.era)),
-        }
-        match &tx.raw_witness_cbor {
-            Some(raw) => buf.extend_from_slice(raw),
-            None => buf.extend(encode_witness_set_for_era(&tx.witness_set, tx.era)),
-        }
-        match &tx.auxiliary_data {
-            Some(aux) => match &aux.raw_cbor {
-                Some(raw) => buf.extend_from_slice(raw),
-                None => buf.extend(encode_auxiliary_data_for_era(aux, tx.era)),
-            },
-            None => buf.extend(encode_null()),
-        }
-        buf.extend(encode_bool(tx.is_valid));
+        encode_dijkstra_transaction_in_block(&mut buf, tx);
     }
     encode_array_close(&mut buf, transactions.len());
     encode_block_certs(&mut buf, certs);

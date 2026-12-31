@@ -193,9 +193,10 @@ fn run_on(
         .unwrap();
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
     let server = rt.spawn(serve(listener, magic, script));
+    // A command in the words of cardano-cli, or a query without that word.
     let output = Command::new(BIN)
         .current_dir(cwd)
-        .arg("query")
+        .args((args[0] != "dijkstra").then_some("query"))
         .args(args)
         .arg("--socket-path")
         .arg(&socket)
@@ -438,7 +439,7 @@ fn era_history_acquires_first_and_writes_the_text_envelope() {
     assert_eq!(
         stdout(&output),
         format!(
-            "{{\n    \"type\": \"EraHistory\",\n    \"description\": \"\",\n    \"cborHex\": \"{reply}\"\n}}"
+            "{{\n    \"type\": \"EraHistory\",\n    \"description\": \"\",\n    \"cborHex\": \"{reply}\"\n}}\n"
         )
     );
 }
@@ -464,10 +465,7 @@ fn slot_number_acquires_first_and_matches_cardano_cli() {
     );
     assert_eq!(stdout(&output), "90");
     // 16,000 + 4,700 s: Shelley slot 800 + 4,700.
-    let (output, _) = run(
-        &["slot-number", "--utc-time", "2022-10-25T05:45:00Z"],
-        history_script(),
-    );
+    let (output, _) = run(&["slot-number", "2022-10-25T05:45:00Z"], history_script());
     assert_eq!(stdout(&output), "5500");
 }
 
@@ -926,13 +924,13 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
     for (args, query) in [
         (
             vec!["pool-state", id, two, id, one, id, two],
-            format!("821381d9010282581c{one}581c{two}"),
+            format!("83182881d9010282581c{one}581c{two}f4"),
         ),
         (
             vec!["pool-state", id, one],
-            format!("821381d9010281581c{one}"),
+            format!("83182881d9010281581c{one}f4"),
         ),
-        (vec!["pool-state", "--all-stake-pools"], "821380".into()),
+        (vec!["pool-state", "--all-stake-pools"], "83182880f4".into()),
         (vec!["stake-snapshot", "--all-stake-pools"], "821480".into()),
         (
             vec!["stake-snapshot", id, two, id, one],
@@ -940,7 +938,7 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
         ),
         (
             vec!["pool-params", id, two, id, one],
-            format!("821381d9010282581c{one}581c{two}"),
+            format!("83182881d9010282581c{one}581c{two}f4"),
         ),
         (
             vec!["stake-snapshot", id, one],
@@ -981,9 +979,17 @@ fn small_queries_print_what_cardano_cli_prints() {
 /// parameters, lists and maps of 24 entries (without a length), and replies with a value the
 /// ledger cannot hold or a key twice.
 #[test]
-fn governance_and_pool_queries_print_what_cardano_cli_prints() {
+fn governance_queries_print_what_cardano_cli_prints() {
     let gov = include_str!("fixtures/n2c_gov_replies.json");
-    assert_eq!(prints_what_cardano_cli_prints(gov), (22, 48));
+    assert_eq!(prints_what_cardano_cli_prints(gov), (15, 34));
+}
+
+/// `fixtures/n2c_pool_state_12.json`, of cardano-cli 12.0.0.0: `pool-state` and `leios-committee`
+/// with BLS keys and without, and replies that the ledger's decoder refuses.
+#[test]
+fn queries_of_version_24_print_what_cardano_cli_12_prints() {
+    let pools = include_str!("fixtures/n2c_pool_state_12.json");
+    assert_eq!(prints_what_cardano_cli_prints(pools), (25, 20));
 }
 
 /// `fixtures/n2c_utxo_queries.json`: outputs with every kind of address, value, datum and reference
@@ -1017,21 +1023,30 @@ fn queries_with_a_second_question_print_what_cardano_cli_prints() {
 #[test]
 fn queries_print_the_yaml_of_cardano_cli() {
     let yaml = include_str!("fixtures/n2c_yaml_replies.json");
-    assert_eq!(prints_what_cardano_cli_prints(yaml), (29, 0));
+    assert_eq!(prints_what_cardano_cli_prints(yaml), (24, 0));
 }
 
-/// The texts with control characters in that fixture, a pool of preprod among them, in the other
+/// The texts with control characters in the fixtures, a pool of preprod among them, in the other
 /// formats. cardano-cli escapes them as `\u001b` in JSON; U+007F to U+009F it prints as they are.
 #[test]
 fn a_text_from_the_chain_brings_no_control_character_to_the_terminal() {
-    let recorded = include_str!("fixtures/n2c_yaml_replies.json");
-    let recorded: serde_json::Value = serde_json::from_str(recorded).unwrap();
+    let recorded = [
+        include_str!("fixtures/n2c_yaml_replies.json"),
+        include_str!("fixtures/n2c_pool_state_12.json"),
+    ];
+    let recorded = recorded.map(|cases| -> serde_json::Value {
+        let mut cases: serde_json::Value = serde_json::from_str(cases).unwrap();
+        cases["cases"].take()
+    });
     let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
     let is_unsafe = |c: char| c.is_control() && c != '\n';
     let mut seen = 0;
-    for case in recorded["cases"].as_array().unwrap() {
+    for case in recorded.iter().flat_map(|cases| cases.as_array().unwrap()) {
         // libyaml writes ESC as `\e`.
-        if !case["stdout"].as_str().unwrap().contains(r"\e[") {
+        if !case["stdout"]
+            .as_str()
+            .is_some_and(|text| text.contains(r"\e["))
+        {
             continue;
         }
         let mut args = args_of(case);
@@ -1229,8 +1244,9 @@ fn ledger_state(era: Vec<u8>, state: &[u8], args: &[&str]) -> std::process::Outp
     run(&[&["ledger-state"], args].concat(), script).0
 }
 
-/// `fixtures/ledger_state`: what cardano-cli 11.7.0.0 printed for the state of a cardano-node, and
-/// for one with parts made by hand.
+/// `fixtures/ledger_state`: what cardano-cli 12.0.0.0 printed for the state of a cardano-node, and
+/// for one with parts made by hand. The state in the form of cardano-node 11.2, which it cannot
+/// read, gives the same.
 #[test]
 fn ledger_state_prints_what_cardano_cli_prints() {
     let devnet: &[u8] = include_bytes!("fixtures/ledger_state/devnet.cbor");
@@ -1240,11 +1256,13 @@ fn ledger_state_prints_what_cardano_cli_prints() {
     let hand_json = include_str!("fixtures/ledger_state/hand.json");
     assert_eq!(hand_json.matches('\u{9b}').count(), 6);
     let hand_json = &hand_json.replace('\u{9b}', "\\u009b");
+    let devnet_json = include_str!("fixtures/ledger_state/devnet.json");
     for (state, args, printed) in [
+        (devnet, &[][..], devnet_json),
         (
-            devnet,
-            &[][..],
-            include_str!("fixtures/ledger_state/devnet.json"),
+            include_bytes!("fixtures/ledger_state/devnet-11.cbor"),
+            &[],
+            devnet_json,
         ),
         (hand, &[], hand_json),
         (hand, &["--output-json"], hand_json),
@@ -1269,6 +1287,25 @@ fn ledger_state_prints_what_cardano_cli_prints() {
         );
         assert!(stdout == printed, "{args:?}: not the same length");
     }
+}
+
+/// The state that a cardano-node 12.0.1 sent in Dijkstra, and what cardano-cli 12.0.0.0 printed at
+/// the same point.
+#[test]
+fn ledger_state_reads_the_reply_of_cardano_node_12() {
+    let state: &[u8] = include_bytes!("fixtures/cardano_node_12/ledger_state.cbor");
+    let theirs = include_str!("fixtures/cardano_node_12/ledger_state.json");
+    let bytes = |text: &str| hex::decode(text).unwrap();
+    let script = Script(vec![
+        (bytes("8203820082028101"), bytes("820407")),
+        (
+            bytes("8203820082008207810c"),
+            [&[0x82, 0x04, 0x81], state].concat(),
+        ),
+    ]);
+    let (output, asked) = run(&["ledger-state"], script);
+    assert!(output.status.success(), "{asked:?}");
+    assert!(stdout(&output) == theirs, "not what cardano-cli printed");
 }
 
 /// Nothing is printed for a state that cannot be read, and the error names the field. cardano-cli
@@ -1477,6 +1514,71 @@ fn prints_what_cardano_cli_prints(cases: &str) -> (u32, u32) {
     (printed, refused)
 }
 
+/// `golden/cli-12.0/bls/online-*`: what cardano-cli 12.0.0.0 wrote with the parameters of a pool of
+/// `fixtures/n2c_pool_state_12.json`. It refuses the state of a node that is in another era.
+#[test]
+fn a_bls_key_is_registered_with_the_parameters_that_the_node_has() {
+    let golden = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cli-12.0");
+    let cases = include_str!("fixtures/n2c_pool_state_12.json");
+    let cases: serde_json::Value = serde_json::from_str(cases).unwrap();
+    let pool = "44".repeat(28);
+    let with_key = |case: &&serde_json::Value| {
+        let printed = case["stdout"].as_str().unwrap_or_default();
+        case["era"] == 7 && printed.contains("blsPossessionProof") && printed.starts_with('{')
+    };
+    let reply = cases["cases"].as_array().unwrap().iter().find(with_key);
+    let reply = hex::decode(reply.unwrap()["reply"].as_str().unwrap()).unwrap();
+    let none = vec![0x82, 0x04, 0x81, 0xa0];
+    for (name, option, era, reply) in [
+        ("online-current", "--current-params", 7, &reply),
+        ("online-pending", "--pending-params", 7, &reply),
+        ("online-no-pool", "--current-params", 7, &none),
+        ("in Conway", "--current-params", 6, &reply),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let args = [
+            "dijkstra",
+            "stake-pool",
+            "bls-registration-certificate",
+            "online",
+            "--stake-pool-id",
+            &pool,
+            option,
+            "--bls-signing-key-file",
+            "keys/bls2.skey",
+            "--out-file",
+            out.to_str().unwrap(),
+        ];
+        let query = format!("820382008200820{era}83182881d9010281581c{pool}f4");
+        let script = Script(vec![
+            (query_bytes("era"), vec![0x82, 0x04, era]),
+            (hex::decode(query).unwrap(), reply.clone()),
+        ]);
+        let (output, asked) = run_in(&golden, &args, script);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let expected = |suffix| std::fs::read(golden.join(format!("bls/{name}.{suffix}")));
+        if let Ok(certificate) = expected("cert") {
+            assert!(output.status.success(), "{name}: {asked:?} {stderr}");
+            assert_eq!(std::fs::read(&out).unwrap(), certificate, "{name}");
+            assert_eq!(stderr.as_bytes(), expected("stderr").unwrap(), "{name}");
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{name}");
+            assert!(!out.exists(), "{name}");
+            let error = match expected("stderr") {
+                Ok(text) => String::from_utf8(text)
+                    .unwrap()
+                    .lines()
+                    .nth(1)
+                    .unwrap()
+                    .into(),
+                Err(_) => "Current ledger era: Conway".to_string(),
+            };
+            assert!(stderr.contains(&error), "{name}: {stderr}");
+        }
+    }
+}
+
 /// cardano-cli 11.7.0.0 refuses each of these command lines, before it opens the socket: it
 /// needs `--all-stake-pools` or an id, and an id has the prefix `pool` or is hex.
 #[test]
@@ -1593,6 +1695,28 @@ fn kes_period_info_and_protocol_state_print_what_cardano_cli_prints() {
     ] {
         assert!(names.iter().any(|n| n == wanted), "{wanted}");
     }
+}
+
+/// `protocol-state` in Dijkstra: a reply of cardano-node 12.0.1, and what cardano-cli 12.0.0.0
+/// printed at the same point.
+#[test]
+fn protocol_state_reads_the_reply_of_cardano_node_12() {
+    let recorded: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/cardano_node_12/protocol_state.json")).unwrap();
+    let bytes = |text: &str| hex::decode(text).unwrap();
+    let script = Script(vec![
+        (bytes("8203820082028101"), bytes("820407")),
+        (
+            bytes("8203820082008207810d"),
+            bytes(recorded["dijkstra"].as_str().unwrap()),
+        ),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let (output, asked) = run_in(dir.path(), &["protocol-state"], script);
+    assert!(output.status.success(), "{asked:?} {output:?}");
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let theirs = recorded["dijkstra_printed"].as_str().unwrap();
+    assert_eq!(printed.trim_end(), theirs.trim_end());
 }
 
 /// `stake-address-info`: what cardano-cli 11.7.0.0 printed for hand-made node replies, for a key

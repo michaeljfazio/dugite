@@ -4,6 +4,7 @@
 //! (MsgNextTx, MsgHasTx, MsgGetSizes) operate on that frozen snapshot.
 
 use minicbor::{Decoder, Encoder};
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
 use crate::MempoolProvider;
+use dugite_primitives::era::Era;
 use dugite_primitives::transaction::Transaction;
 
 // Message tags
@@ -48,6 +50,19 @@ struct MonitorSnapshot {
     next_tx_index: usize,
     /// The slot of the snapshot, as `MsgAcquired` gave it.
     slot: u64,
+}
+
+/// The bytes of a pooled `tx` for a client: as they were submitted or, from Dijkstra on, as a
+/// block has them, with the result of phase 2 (`EraLocalTxMonitorTx`, ouroboros-consensus 6.1.0.0
+/// `Shelley/Eras.hs` L169-176).
+fn monitored_tx(tx: &Transaction) -> Option<Cow<'_, [u8]>> {
+    let submitted = tx.raw_cbor.as_deref()?;
+    if tx.era < Era::Dijkstra {
+        return Some(Cow::Borrowed(submitted));
+    }
+    let mut in_block = Vec::with_capacity(submitted.len() + 1);
+    dugite_serialization::encode::encode_dijkstra_transaction_in_block(&mut in_block, tx);
+    Some(Cow::Owned(in_block))
 }
 
 /// LocalTxMonitor server.
@@ -166,10 +181,10 @@ impl LocalTxMonitorServer {
                     // mempool (ouroboros-consensus 5.5.0.0 `LocalTxMonitor/Server.hs`
                     // L54-61): a tx that has left the pool since the acquire is still sent.
                     // Only a tx built in memory has no bytes to send.
-                    let next = snap.txs.get(snap.next_tx_index).and_then(|tx| {
-                        let cbor = tx.raw_cbor.as_deref()?;
-                        Some((tx.era, cbor))
-                    });
+                    let next = snap
+                        .txs
+                        .get(snap.next_tx_index)
+                        .and_then(|tx| Some((tx.era, monitored_tx(tx)?)));
                     snap.next_tx_index += 1;
                     if let Some((era, tx_cbor)) = next {
                         // #874: MsgReplyNextTx present = [6, <GenTx>] where
@@ -187,7 +202,7 @@ impl LocalTxMonitorServer {
                         enc.array(2).expect("infallible");
                         enc.u32(era.to_era_index()).expect("infallible");
                         enc.tag(minicbor::data::Tag::new(24)).expect("infallible");
-                        enc.bytes(tx_cbor).expect("infallible");
+                        enc.bytes(&tx_cbor).expect("infallible");
                     } else {
                         // No more transactions — MsgReplyNextTx with no tx
                         enc.array(1).expect("infallible");
@@ -830,6 +845,31 @@ mod tests {
 
         send_raw(&ingress_tx, encode_tag_only(TAG_DONE)).await;
         handle.await.unwrap().unwrap();
+    }
+
+    /// A client gets a Dijkstra transaction with the result of phase 2, which is not in what
+    /// was submitted, and an older one as it was submitted.
+    #[test]
+    fn a_dijkstra_tx_is_served_as_a_block_has_it() {
+        for era in [Era::Conway, Era::Dijkstra] {
+            for is_valid in [true, false] {
+                let tx = Transaction {
+                    raw_cbor: Some(vec![0x83, 0xa1, 0x00, 0x01, 0xa0, 0xf6]),
+                    raw_body_cbor: Some(vec![0xa1, 0x00, 0x01]),
+                    raw_witness_cbor: Some(vec![0xa0]),
+                    is_valid,
+                    era,
+                    ..Transaction::empty_with_hash(Hash::from_bytes([1; 32]))
+                };
+                let served = monitored_tx(&tx).unwrap();
+                if era == Era::Conway {
+                    assert_eq!(served, tx.raw_cbor.as_deref().unwrap());
+                } else {
+                    let flag = if is_valid { 0xf5 } else { 0xf4 };
+                    assert_eq!(*served, [0x84, 0xa1, 0x00, 0x01, 0xa0, 0xf6, flag]);
+                }
+            }
+        }
     }
 
     /// #880: MsgRelease has client agency only in StAcquired — sending it from

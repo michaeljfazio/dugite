@@ -24,6 +24,8 @@ fn commands() -> Vec<String> {
         "node key-gen-KES",
         "node key-gen-VRF --key-output-bech32",
         "node key-gen-KES --key-output-bech32",
+        "node key-gen-BLS",
+        "dijkstra node key-gen-BLS --key-output-bech32",
     ]
     .iter()
     .map(|c| format!("{c} {KEYS}"))
@@ -51,6 +53,29 @@ fn a_migrated_byron_key_is_written_for_the_owner_only() {
     let line = "byron key migrate-delegate-key-from --from byron --to k.skey";
     run(dir.path(), line);
     assert_eq!(mode(&dir.path().join("k.skey")), 0o600);
+}
+
+/// `--signing-key-file-in-place` writes into the file that is there, and a new file is the owner's.
+#[test]
+fn a_key_written_in_place_keeps_the_file() {
+    for kind in ["KES", "VRF", "BLS"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k.skey");
+        let line = format!(
+            "node key-gen-{kind} --verification-key-file k.vkey --signing-key-file-in-place k.skey"
+        );
+        run(dir.path(), &line);
+        assert_eq!(mode(&path), 0o600, "{kind}");
+        let link = dir.path().join("link");
+        std::fs::write(&path, "x".repeat(10_000)).unwrap();
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(0o640)).unwrap();
+        std::fs::hard_link(&path, &link).unwrap();
+        run(dir.path(), &line);
+        assert_eq!(mode(&path), 0o640, "{kind}");
+        let text = std::fs::read_to_string(&link).unwrap();
+        let key: serde_json::Value = serde_json::from_str(&text).expect("the whole key, no more");
+        assert!(key["type"].as_str().unwrap().contains("SigningKey"));
+    }
 }
 
 /// Run a command in `dir` with umask 000: the mode must not depend on the caller's umask.

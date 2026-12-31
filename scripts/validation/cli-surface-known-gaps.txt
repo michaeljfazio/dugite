@@ -56,8 +56,7 @@
 # read a dugite-cli-produced vote file) — see git history for that commit.
 #
 # Not a commitment to implement every remaining item — several are Byron-era
-# ceremony tooling, Peras BLS keys (unreleased Dijkstra-era), or this
-# project's own devnet-bootstrap-supersedes-genesis-ceremony call. Those are
+# ceremony tooling, or this project's own devnet-bootstrap-supersedes-genesis-ceremony call. Those are
 # WONTFIX below, not silently dropped.
 #
 # #1091 (2026-08-21) closed 9 of the 22 entries #1008 deferred: all 4
@@ -117,13 +116,6 @@ genesis key-gen-utxo	1008	WONTFIX	Genesis ceremony initial-UTxO key generation
 
 # ── Governance: Byron-adjacent genesis delegation (1) — WONTFIX ────────────
 governance create-genesis-key-delegation-certificate	1008	WONTFIX	Byron/Shelley-genesis-delegate ceremony cert, same class as the genesis group above
-
-# ── node / BLS (1) — WONTFIX ────────────────────────────────────────────────
-# Peras-related BLS key material. Peras is Dijkstra-era and unreleased; this
-# repo's current directive is to skip Dijkstra work entirely until it ships.
-# cardano-cli 11.7.0.0 (the CI pin) removed `node issue-pop-BLS` and
-# `node key-hash-BLS`; their entries were dropped as stale.
-node key-gen-BLS	1008	WONTFIX	Peras BLS key generation, Dijkstra-era and unreleased
 
 # ── debug (1) — DEFERRED ────────────────────────────────────────────────────
 # `check-node-configuration` and `transaction view` closed in #1091

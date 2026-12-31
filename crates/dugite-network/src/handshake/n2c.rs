@@ -1,6 +1,6 @@
 //! N2C (node-to-client) handshake version data codec.
 //!
-//! Supports protocol version V23, as cardano-node 11.2.4 does.
+//! Supports protocol versions V23 and V24, as cardano-node 12.0.1 does.
 //!
 //! ## Bit-15 Version Encoding
 //! N2C protocol versions use bit-15 encoding on the wire: the version number
@@ -16,12 +16,16 @@ use super::term;
 /// N2C protocol version number (logical value, before bit-15 encoding).
 pub const N2C_V23: u16 = 23;
 
+/// Has `GetStakePoolState` and `GetLeiosCommittee`, and the genesis with its `extraConfig`.
+pub const N2C_V24: u16 = 24;
+
 /// All N2C versions we support, in preference order (highest first).
 ///
-/// `supportedNodeToClientVersions` (ouroboros-consensus 5.5.0.0
-/// `Cardano/Node.hs`) has 23 only, which came with cardano-node 10.7.0. Older
-/// clients can talk to neither node.
-pub const N2C_VERSIONS: &[u16] = &[N2C_V23];
+/// `supportedNodeToClientVersions` (ouroboros-consensus 6.1.0.0 `Cardano/Node.hs` L361-362):
+/// 23 came with cardano-node 10.7.0, 24 with 12.0.0. `latestReleasedNodeVersion` (L365) is 24,
+/// so it is offered without `ExperimentalProtocolsEnabled`. Older clients can talk to neither
+/// node.
+pub const N2C_VERSIONS: &[u16] = &[N2C_V24, N2C_V23];
 
 /// Encode a logical N2C version to its wire representation (bit-15 set).
 pub fn encode_n2c_version(v: u16) -> u16 {
