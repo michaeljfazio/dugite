@@ -185,8 +185,7 @@ async fn a_forged_block_that_cannot_be_stored_stops_the_node() {
     let tx = signed_spend(&spender(), input, 10_000_000);
     let id = tx.hash;
     h.node.mempool.add_tx(id, tx, 200).expect("pooled");
-    let (blocks, mut announced) = tokio::sync::broadcast::channel(16);
-    h.node.block_announcement_tx = Some(blocks);
+    let mut announced = super::announce_order_tests::Announced::by(&h).await;
     refuse_the_log(&h).await;
     let mut slot = tip.0;
     while h.node.ledger_halted().is_none() {
@@ -198,7 +197,7 @@ async fn a_forged_block_that_cannot_be_stored_stops_the_node() {
     let forged = &h.node.metrics.blocks_forged;
     assert_eq!(forged.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(h.node.mempool.contains(&id), "no transaction is blamed");
-    assert!(announced.try_recv().is_err(), "not announced");
+    assert!(announced.next().await.is_none(), "not announced");
 
     let mut h = restarted(h).await;
     h.enable_forging().await;

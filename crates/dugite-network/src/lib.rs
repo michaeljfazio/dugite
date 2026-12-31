@@ -43,19 +43,32 @@ pub use dugite_primitives::mempool::{MempoolProvider, MempoolTimeoutConfig};
 /// A block to serve: slot, header hash, CBOR.
 pub type ServedBlock = (u64, [u8; 32], Vec<u8>);
 
+/// A range of blocks that is being read (Haskell's `Iterator`).
+pub trait BlockRange: Send {
+    /// The next blocks in chain order, at most `limit`; none after the last. A block that is
+    /// not stored any more is an error.
+    fn next_blocks(&mut self, limit: usize) -> Result<Vec<ServedBlock>, BlockLookupError>;
+}
+
 /// Provides block data from ChainDB for N2N server protocols.
 ///
 /// The node crate implements this trait over its ChainDB instance so that
 /// the network layer can serve blocks to peers without depending on storage internals.
 ///
-/// The successor and range lookups tell "there is no such block" (`Ok(None)`,
+/// The successor lookups and ranges tell "there is no such block" (`Ok(None)`,
 /// the end of the chain) from "it cannot be read" ([`BlockLookupError`]). A
 /// server ends the session on the latter: waiting at the tip, or going on with
 /// a later block, would tell the peer that the chain has no block there.
 /// cardano-node's followers and iterators throw as well (ouroboros-consensus
 /// 5.5.0.0 `ImmutableDB/Impl/Iterator.hs`, `extractBlockComponent`), which ends
 /// the connection.
+///
+/// All of it is about one chain, which the peers and clients are served: a block that is stored
+/// but not on it is as good as unknown.
 pub trait BlockProvider: Send + Sync + 'static {
+    /// A new follower of the chain, for one client of a ChainSync server.
+    fn new_follower(&self) -> Box<dyn ChainFollower>;
+
     /// Get raw block CBOR by its 32-byte header hash.
     fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>>;
 
@@ -68,7 +81,7 @@ pub trait BlockProvider: Send + Sync + 'static {
         Ok(block)
     }
 
-    /// Check if a block with the given header hash exists in the chain database.
+    /// Whether the block with this header hash is on the chain.
     fn has_block(&self, hash: &[u8; 32]) -> bool;
 
     /// Get current chain tip information (slot, hash, block number).
@@ -104,59 +117,10 @@ pub trait BlockProvider: Send + Sync + 'static {
         self.get_next_block_after_slot(slot)
     }
 
-    /// Return `true` iff `hash` is on the current canonical chain (the
-    /// volatile `selected_chain` window OR the immutable layer).  A fork
-    /// block stored alongside the chain returns `false`.
-    ///
-    /// Used by the ChainSync server to detect when its follower cursor's
-    /// block has been rolled back off the active chain and to trigger a
-    /// downstream `MsgRollBackward` before serving any further blocks
-    /// (Haskell's "follower cursor revalidation").
-    ///
-    /// Default implementation: assume any known block is on chain, which
-    /// is correct for simple block stores that do not maintain forks.
-    fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
-        self.has_block(hash)
-    }
-
-    /// Actual slot of `hash` if it is on the current canonical chain, else
-    /// `None` (#908).
-    ///
-    /// Used by the ChainSync server to validate a `MsgFindIntersect` point:
-    /// the hash must be canonical AND the client's claimed slot must match.
-    ///
-    /// Default implementation: derive it from [`Self::find_chain_ancestor`],
-    /// accepting only a self-ancestor. Providers backed by real chain storage
-    /// MUST override this — `find_chain_ancestor` is a *rewind* helper and
-    /// typically resolves only the volatile window plus the immutable tip, so
-    /// it answers `None` for the deep history that clients legitimately offer
-    /// as intersection anchors.
+    /// The slot of the block `hash` if it is on the chain, else `None`.
     ///
     /// An error is not "not on our chain": the server ends the session.
-    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
-        Ok(match self.find_chain_ancestor(hash) {
-            Some((slot, found, _)) if &found == hash => Some(slot),
-            _ => None,
-        })
-    }
-
-    /// Find the most recent ancestor of `start_hash` that is on the current
-    /// canonical chain.  Returns `Some((slot, hash, block_number))` for the
-    /// first ancestor (walking via `prev_hash` links) found on chain, or
-    /// `None` when no on-chain ancestor exists within reach. A branch that leaves
-    /// the chain at genesis has the ancestor `(0, [0; 32], 0)`.
-    ///
-    /// Callers invoke this after observing `!is_on_chain(cursor_hash)` —
-    /// the follower cursor's block has been displaced by a chain switch
-    /// and must be rewound before any forward serving resumes.
-    ///
-    /// Default implementation: report `start_hash` itself if it is known;
-    /// concrete providers MUST override this to walk the prev_hash chain
-    /// through their volatile store.
-    fn find_chain_ancestor(&self, start_hash: &[u8; 32]) -> Option<(u64, [u8; 32], u64)> {
-        let _ = start_hash;
-        None
-    }
+    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError>;
 
     /// Get the first block at or after a given slot. Returns `(slot, hash, cbor)`.
     ///
@@ -176,42 +140,53 @@ pub trait BlockProvider: Send + Sync + 'static {
         }
     }
 
-    /// Collect multiple blocks in a contiguous slot range [`from_slot`, `to_slot`].
+    /// The blocks from `from` to `to`, both included. `None` if one of the two is not on the
+    /// chain, or `to` comes first.
     ///
-    /// Returns up to `limit` blocks as `(slot, hash, cbor)` tuples in ascending
-    /// slot order.  Implementations SHOULD acquire the storage lock **once** for
-    /// the entire batch rather than once per block — this is the primary purpose
-    /// of this method.
-    ///
-    /// The default implementation delegates to [`get_block_at_or_after_slot`] and
-    /// [`get_next_block_after_point`] in a loop.  Concrete implementations backed
-    /// by a real storage layer MUST override this with a single lock acquisition.
-    ///
-    /// Iteration is point-cursor driven so that a Byron EBB and the same-slot
-    /// first main block of the epoch are BOTH returned, in chain order.
-    fn get_blocks_in_range(
+    /// The range is what it is now, whatever happens to the chain while it is read.
+    fn range(
         &self,
-        from_slot: u64,
-        to_slot: u64,
-        limit: usize,
-    ) -> Result<Vec<ServedBlock>, BlockLookupError> {
-        let mut blocks: Vec<(u64, [u8; 32], Vec<u8>)> = Vec::new();
-        let mut cursor: Option<(u64, [u8; 32])> = None;
-        while blocks.len() < limit {
-            let next = match cursor {
-                None => self.get_block_at_or_after_slot(from_slot)?,
-                Some((slot, hash)) => self.get_next_block_after_point(slot, &hash)?,
-            };
-            match next {
-                Some((slot, hash, cbor)) if slot <= to_slot => {
-                    cursor = Some((slot, hash));
-                    blocks.push((slot, hash, cbor));
-                }
-                _ => break,
-            }
-        }
-        Ok(blocks)
-    }
+        from: &codec::Point,
+        to: &codec::Point,
+    ) -> Result<Option<Box<dyn BlockRange>>, BlockLookupError>;
+}
+
+/// What a [`ChainFollower`]'s client is to do next.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainUpdate {
+    /// Go back to this point, which the client has.
+    RollBack(codec::Point),
+    /// Add this block to the last one.
+    AddBlock(ServedBlock),
+}
+
+/// The answer to one point of a `MsgFindIntersect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intersection {
+    /// The point is on the chain, and the follower goes on from it.
+    Found,
+    /// It is not, and the follower stays where it was.
+    NotOnChain,
+    /// The same: the block is on the chain, but in this slot and not in the point's.
+    InAnotherSlot(u64),
+}
+
+/// The place of one client on the chain of a [`BlockProvider`].
+///
+/// Haskell's `Follower` (ouroboros-consensus 12.0.1 `ChainDB/API.hs`). Whoever changes the chain
+/// moves the followers with it: one that stands on a block that is dropped is sent back to the
+/// last block that both chains have, however long its client asks for nothing. A new one is to
+/// roll back to genesis first.
+pub trait ChainFollower: Send {
+    /// What the client is to do next, with the tip of the chain, or `None` at its end. What is
+    /// returned counts as done.
+    fn instruction(&mut self) -> Result<Option<(ChainUpdate, TipInfo)>, BlockLookupError>;
+
+    /// Go on from `point` if it is on the chain: the next instruction is a rollback to it.
+    fn follow_from(&mut self, point: &codec::Point) -> Result<Intersection, BlockLookupError>;
+
+    /// Marked as changed whenever the chain is, once however many blocks a switch changes.
+    fn changes(&self) -> tokio::sync::watch::Receiver<()>;
 }
 
 /// Chain tip information returned by [`BlockProvider::get_tip`].
@@ -2297,7 +2272,6 @@ pub use protocol::chainsync::jumping::{
     bisect_midpoint, EraParams as CsjEraParams, JumpInstruction, JumpState, JumperState,
     PeerJumpState, TransitionError as CsjTransitionError,
 };
-pub use protocol::chainsync::server::{BlockAnnouncement, RollbackAnnouncement};
 pub use protocol::keepalive::client::{KeepAliveClient, DEFAULT_KEEPALIVE_INTERVAL};
 pub use protocol::keepalive::server::KeepAliveServer;
 pub use protocol::local_state_query::server::QueryHandler;

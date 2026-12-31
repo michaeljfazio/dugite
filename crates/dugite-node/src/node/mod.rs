@@ -101,7 +101,7 @@ use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_mempool::{Mempool, MempoolConfig, MempoolRemoveReason};
 use dugite_network::accept::shortened;
 use dugite_network::log_for_peer;
-use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
+use dugite_network::{Governor, GovernorConfig, PeerTargets};
 
 use crate::node::n2c_query::QueryHandler;
 
@@ -322,23 +322,6 @@ impl LedgerBehindTicks {
 fn ledger_behind_ticks_needed(interval: Duration, timeout: Duration) -> u32 {
     (timeout.as_millis() / interval.as_millis().max(1)).max(1) as u32
 }
-
-// ── N2N broadcast channel capacities ──────────────────────────────────────
-
-/// Block-announcement broadcast channel capacity for N2N and N2C servers.
-///
-/// 64 was the original value; increased to 512 to absorb burst fork events
-/// without triggering the `RecvError::Lagged` path that causes downstream
-/// peers to receive an incorrect rollback point (G6).
-const BLOCK_ANN_CHANNEL_CAP: usize = 512;
-
-/// Rollback-announcement broadcast channel capacity.
-///
-/// 16 was the original value; increased to 256 (G6). Every cut matters to a
-/// follower on the suffix it dropped, and a slow one loses the oldest. It then
-/// finds its place in the store, unless its block was removed from there and the
-/// lost cut was the one to say so: then it is sent to Origin.
-const ROLLBACK_ANN_CHANNEL_CAP: usize = 256;
 
 // ── Fetch pipeline channel capacity ───────────────────────────────────────
 
@@ -1811,12 +1794,6 @@ pub struct Node {
     /// started without them cannot be made to forge by a signal, and one that
     /// can forge has been a block producer here since its start.
     pub(crate) has_forging_credentials: bool,
-    /// Broadcast sender for announcing forged blocks to connected peers
-    pub(crate) block_announcement_tx:
-        Option<tokio::sync::broadcast::Sender<dugite_network::BlockAnnouncement>>,
-    /// Broadcast sender for notifying connected peers of chain rollbacks
-    pub(crate) rollback_announcement_tx:
-        Option<tokio::sync::broadcast::Sender<RollbackAnnouncement>>,
     /// UTxO RPC server configuration — `None` if disabled (default).
     pub(crate) rpc_config: Option<dugite_rpc::RpcConfig>,
     /// Address or name the metrics server listens on
@@ -1859,7 +1836,7 @@ pub struct Node {
     /// Chain selections in a row that ended at `MAX_RESELECT_ROUNDS`.
     unsettled_selections: u32,
     /// What the steps of the visible chain have found.
-    visible_chain: visible_chain::Shadow,
+    visible_chain: visible_chain::Watched,
 
     /// Limit on Patience (capacity, rate) handed to every ChainSync task;
     /// `None` in praos mode or with `EnableLoP=false`.
@@ -4511,7 +4488,7 @@ impl Node {
             consensus,
             mempool,
             // Lifecycle manager, fetch task, and fetch channel are initialized
-            // in run() once the block_announcement_tx is created.
+            // in run().
             connection_lifecycle: None,
             fetched_blocks_rx: None,
             defer_phase2_window: std::env::var("DUGITE_DEFER_PHASE2_WINDOW")
@@ -4597,8 +4574,6 @@ impl Node {
             credential_paths,
             config_dir,
             has_forging_credentials,
-            block_announcement_tx: None,
-            rollback_announcement_tx: None,
             rpc_config: args.rpc_config,
             metrics_host: args.metrics_host,
             metrics_port: args.metrics_port,
@@ -5842,20 +5817,6 @@ impl Node {
                 "N2C server listening"
             );
 
-            // We need a block_announcement_tx for LocalChainSync server.
-            // It will be set below when the N2N server creates the broadcast channels.
-            // For now, create a placeholder that will be replaced.
-            // Actually, we share the same broadcast channel — create it here and use
-            // it for both N2C LocalChainSync and N2N ChainSync server.
-            let (block_ann_tx, _) = tokio::sync::broadcast::channel::<
-                dugite_network::BlockAnnouncement,
-            >(BLOCK_ANN_CHANNEL_CAP);
-            let (rollback_ann_tx, _) =
-                tokio::sync::broadcast::channel::<RollbackAnnouncement>(ROLLBACK_ANN_CHANNEL_CAP);
-            self.block_announcement_tx = Some(block_ann_tx.clone());
-            self.rollback_announcement_tx = Some(rollback_ann_tx.clone());
-            let n2c_block_ann_tx = block_ann_tx;
-            let n2c_rollback_ann_tx = rollback_ann_tx;
             // C4 + G3: bound the number of concurrent N2C connections.
             // Reads from NodeConfig::max_n2c_connections (default 16); the
             // semaphore enforces it via owned permits held for the connection
@@ -5923,8 +5884,6 @@ impl Node {
                                     let mp = n2c_mempool.clone();
                                     let tv = n2c_tx_validator.clone();
                                     let metrics = conn_metrics.clone();
-                                    let ann_rx = n2c_block_ann_tx.subscribe();
-                                    let rb_rx = n2c_rollback_ann_tx.subscribe();
                                     let magic = n2c_network_magic;
                                     #[cfg(test)]
                                     let panics = panic_for_test.clone();
@@ -5940,8 +5899,7 @@ impl Node {
                                         #[cfg(test)]
                                         panics.in_connection();
                                         if let Err(e) = Self::handle_n2c_connection(
-                                            stream, magic, states, bp, mp, tv, ann_rx,
-                                            rb_rx, metrics,
+                                            stream, magic, states, bp, mp, tv, metrics,
                                         )
                                         .await
                                         {
@@ -6600,19 +6558,6 @@ impl Node {
         //   - KeepAlive (protocol 8, responder)
         //   - PeerSharing (protocol 10, responder)
         //
-        // The broadcast channels were already created by the N2C server above.
-        // If block_announcement_tx is None (N2C server was skipped for some reason),
-        // create the channels here as a fallback.
-        if self.block_announcement_tx.is_none() {
-            let (block_ann_tx, _) = tokio::sync::broadcast::channel::<
-                dugite_network::BlockAnnouncement,
-            >(BLOCK_ANN_CHANNEL_CAP);
-            let (rollback_ann_tx, _) =
-                tokio::sync::broadcast::channel::<RollbackAnnouncement>(ROLLBACK_ANN_CHANNEL_CAP);
-            self.block_announcement_tx = Some(block_ann_tx);
-            self.rollback_announcement_tx = Some(rollback_ann_tx);
-        }
-
         // ─── UTxO RPC server (#672) ─────────────────────────────────────────
         //
         // Gated entirely on RpcConfig.is_some() — when the operator
@@ -7002,10 +6947,6 @@ impl Node {
             connect_timeout,
             candidate_chains.clone(),
             fetched_blocks_tx,
-            self.block_announcement_tx
-                .as_ref()
-                .expect("block_announcement_tx was just set")
-                .clone(),
             self.chain_db.clone(),
             // #1057: the SAME cell chain selection gates its genesis-anchor arm on,
             // so BlockFetch cannot decline blocks storage is prepared to switch to.
@@ -7035,10 +6976,6 @@ impl Node {
             Arc::new(serve::ChainDBBlockProvider {
                 chain_db: self.chain_db.clone(),
             }),
-            self.rollback_announcement_tx
-                .as_ref()
-                .expect("rollback_announcement_tx was just set")
-                .clone(),
             peer_manager.clone(),
             n2n_tx_validator,
             crate::node::connection_lifecycle::resolve_blockfetch_max_range(
@@ -9196,8 +9133,6 @@ impl Node {
     /// Roll the store's selected chain back to `parent`, then remove the block
     /// stored under `bad_hash` durably. The rollback comes first: removing a
     /// block does not move the store's tip, which would go on naming it (#1785).
-    /// Followers that were served the block are sent back to `parent`
-    /// ([`Self::announce_cut`]), before the store is unlocked.
     async fn unstore_block(
         &self,
         bad_hash: dugite_primitives::hash::Hash32,
@@ -9207,7 +9142,7 @@ impl Node {
         // Also if the storage has stopped, and the removal below does nothing.
         db.hide_blocks(&[bad_hash]);
         match db.rollback_to_point(parent) {
-            Ok(dropped) => self.announce_cut(&dropped, parent),
+            Ok(_) => {}
             Err(e) => {
                 error!(error = %e, "Discarding a stored block copy: volatile rollback to parent failed");
             }
@@ -9389,10 +9324,7 @@ impl Node {
     async fn cut_selected_chain(&self, to: &Point) -> Vec<dugite_primitives::hash::Hash32> {
         let mut db = self.chain_db.write().await;
         match db.rollback_to_point(to) {
-            Ok(dropped) => {
-                self.announce_cut(&dropped, to);
-                dropped
-            }
+            Ok(dropped) => dropped,
             Err(e) => {
                 error!(error = %e, "Cutting the selected chain back to {to} failed");
                 Vec::new()
@@ -10447,16 +10379,6 @@ impl Node {
                             self.metrics.set_era(fork_block.era.to_era_index() as u64);
                             self.update_sync_progress(fork_slot.0, &self.view().slot_config)
                                 .await;
-                            // Announce each fork block to downstream peers.
-                            if let Some(ref tx) = self.block_announcement_tx {
-                                let mut hash_bytes = [0u8; 32];
-                                hash_bytes.copy_from_slice(fork_block.header.header_hash.as_ref());
-                                let _ = tx.send(dugite_network::BlockAnnouncement {
-                                    slot: fork_slot.0,
-                                    hash: hash_bytes,
-                                    block_number: fork_block_no.0,
-                                });
-                            }
                             replay.last = Some(fork_block);
                         }
                         // The next block would be judged against a state that is
@@ -11738,74 +11660,54 @@ impl Node {
         self.post_block_apply_updates(block.era, block_slot, block_number)
             .await;
 
+        // Tell peers and clients: the step moves and wakes their followers. The block is in the
+        // ChainDB (stored above) and the ledger has applied it: it is adopted. This does not wait
+        // for the mempool, which syncs afterwards in its own step (`sync_mempool_with_ledger`).
+        // Not yet for a block whose Plutus scripts are still to be run.
         #[cfg(test)]
         let step_from = std::time::Instant::now();
-        // Before anyone is told. Not yet for a block whose Plutus scripts are still to be run.
         if deferred_parent.is_none() {
             self.show_applied_chain(visible_chain::Step::Settled).await;
         }
         #[cfg(test)]
-        let step = step_from.elapsed();
-
-        // Announce to downstream peers. The block is in the ChainDB (stored above) and the
-        // ledger has applied it: it is adopted. The announcement does not wait for the mempool,
-        // which syncs afterwards in its own step (`sync_mempool_with_ledger`).
-        if let Some(ref tx) = self.block_announcement_tx {
-            let mut hash_bytes = [0u8; 32];
-            hash_bytes.copy_from_slice(block.header.header_hash.as_ref());
-            let subscribers = tx.receiver_count();
-            let delivered = tx.send(dugite_network::BlockAnnouncement {
-                slot: block_slot.0,
-                hash: hash_bytes,
-                block_number: block_number.0,
-            });
-            #[cfg(test)]
-            self.visible_chain
-                .times
-                .lock()
-                .push((adopted.elapsed(), step));
-            match origin {
-                BlockOrigin::Peer(_) => debug!(
-                    slot = block_slot.0,
-                    block = block_number.0,
-                    subscribers,
-                    "live-tip: announced block to peers"
-                ),
-                BlockOrigin::Own if subscribers == 0 => {
-                    warn!(
-                        target: "forge",
-                        slot = block_slot.0,
-                        block_no = block_number.0,
-                        block_hash = %block_hash.to_hex(),
-                        "Forged block announced but NO peers are subscribed — \
-                         block will NOT propagate and will be orphaned. \
-                         Check that at least one N2N peer is connected and in hot state."
-                    );
-                    self.metrics
-                        .forge_announce_no_subscribers
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-                BlockOrigin::Own => info!(
+        self.visible_chain
+            .times
+            .lock()
+            .push((adopted, adopted.elapsed(), step_from.elapsed()));
+        let followers = self.chain_db.read().await.followers().clients();
+        match origin {
+            BlockOrigin::Peer(_) => debug!(
+                slot = block_slot.0,
+                block = block_number.0,
+                followers,
+                "live-tip: block shown to peers"
+            ),
+            BlockOrigin::Own if followers == 0 => {
+                warn!(
                     target: "forge",
                     slot = block_slot.0,
                     block_no = block_number.0,
                     block_hash = %block_hash.to_hex(),
-                    subscribers,
-                    delivered = delivered.unwrap_or(0),
-                    "Announced forged block to peers"
-                ),
+                    "Forged block adopted but NO peer follows our chain — \
+                     block will NOT propagate and will be orphaned. \
+                     Check that at least one N2N peer is connected and in hot state."
+                );
+                self.metrics
+                    .forge_announce_no_subscribers
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            self.metrics
-                .blocks_announced
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else if origin == BlockOrigin::Own {
-            warn!(
+            BlockOrigin::Own => info!(
                 target: "forge",
                 slot = block_slot.0,
                 block_no = block_number.0,
-                "Forged block has no announcement channel — block will NOT propagate"
-            );
+                block_hash = %block_hash.to_hex(),
+                followers,
+                "Announced forged block to peers"
+            ),
         }
+        self.metrics
+            .blocks_announced
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
         // mempool sync runs in its own thread off the chain's tip point.
@@ -12473,8 +12375,6 @@ impl Node {
         block_provider: Arc<serve::ChainDBBlockProvider>,
         mempool: Arc<Mempool>,
         tx_validator: Arc<serve::LedgerTxValidator>,
-        announcement_rx: tokio::sync::broadcast::Receiver<dugite_network::BlockAnnouncement>,
-        rollback_rx: tokio::sync::broadcast::Receiver<RollbackAnnouncement>,
         metrics: Arc<crate::metrics::NodeMetrics>,
     ) -> Result<()> {
         use dugite_network::protocol;
@@ -12560,14 +12460,9 @@ impl Node {
 
         // LocalChainSync server
         let lcs_bp = block_provider.clone();
-        let lcs_ann_rx = announcement_rx;
-        let lcs_rb_rx = rollback_rx;
         let lcs_task = tokio::spawn(async move {
             let mut server = protocol::local_chainsync::server::LocalChainSyncServer::new();
-            if let Err(e) = server
-                .run(&mut cs_ch, lcs_bp.as_ref(), lcs_ann_rx, lcs_rb_rx)
-                .await
-            {
+            if let Err(e) = server.run(&mut cs_ch, lcs_bp.as_ref()).await {
                 log_local_protocol_end("LocalChainSync", &e);
             }
         });
@@ -15561,6 +15456,8 @@ mod announce_order_tests;
 mod big_ledger_peer_tests;
 #[cfg(test)]
 mod block_no_tests;
+#[cfg(test)]
+mod block_range_tests;
 #[cfg(test)]
 mod body_binding_tests;
 #[cfg(test)]

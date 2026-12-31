@@ -198,7 +198,7 @@ per-protocol sections below give the upstream number.
 | ChainSync pipeline depth | `DUGITE_PIPELINE_DEPTH`, default **300**, low mark ⅔ (~200); collapses toward 1 near the tip | `node/sync.rs` |
 | ChainSync `StMustReply` timeout | uniform random per connection in **[601 s, 911 s]** | `protocol/chainsync/serve_core.rs` |
 | ChainSync max intersect points | 100 | `protocol/chainsync/mod.rs` |
-| BlockFetch batch | 2000 blocks per range; 2 500 000 B per `MsgBlock`; range span ≤ 432 000 slots | `protocol/blockfetch/` |
+| BlockFetch batch | client: 2000 blocks per range, 2 500 000 B per `MsgBlock`; server: range span ≤ 432 000 slots, no limit on its blocks, 50 of them in memory at a time | `protocol/blockfetch/` |
 | BlockFetch in-flight ranges | 100 per peer | `protocol/blockfetch/decision.rs` |
 | TxSubmission2 | at most 3 txids and 2 txs per request, 10 unacknowledged txids | `protocol/txsubmission/server.rs` |
 | KeepAlive | a random `u16` cookie for each ping; ping every 10 s; the first ping not answered within 60 s closes the connection; server accepts at most 144 000 pings/session | `protocol/keepalive/` |

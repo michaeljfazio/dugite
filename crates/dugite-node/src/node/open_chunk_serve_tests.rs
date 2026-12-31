@@ -30,7 +30,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use dugite_storage::{ChainDB, SharedChainDb};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::bytes::Bytes;
 
 use super::era_tag_tests::Harness;
@@ -168,20 +168,10 @@ async fn follow(
 ) -> (Vec<Vec<u8>>, Option<Result<(), ProtocolError>>) {
     let provider = ChainDBBlockProvider { chain_db };
     let (mut ch, mut egress, ingress) = channel(if wire == Wire::N2n { 2 } else { 5 });
-    let (ann_tx, ann_rx) = broadcast::channel(16);
-    let (rb_tx, rb_rx) = broadcast::channel(16);
     let server = tokio::spawn(async move {
         match wire {
-            Wire::N2n => {
-                ChainSyncServer::new()
-                    .run(&mut ch, &provider, ann_rx, rb_rx)
-                    .await
-            }
-            Wire::N2c => {
-                LocalChainSyncServer::new()
-                    .run(&mut ch, &provider, ann_rx, rb_rx)
-                    .await
-            }
+            Wire::N2n => ChainSyncServer::new().run(&mut ch, &provider).await,
+            Wire::N2c => LocalChainSyncServer::new().run(&mut ch, &provider).await,
         }
     });
     let mut served = Vec::new();
@@ -215,7 +205,6 @@ async fn follow(
             other => panic!("unexpected {other:?}"),
         }
     };
-    drop((ann_tx, rb_tx));
     (served, ended)
 }
 
@@ -598,6 +587,8 @@ async fn after_a_halt_the_next_start_repairs_the_chain_and_serves_the_block() {
             assert_eq!(tip.unwrap().1, chain[last].1);
         }
         for restart in 1..=3 {
+            // As the node does once its ledger is on the chain again.
+            h.node.chain_db.write().await.shown();
             let db = h.node.chain_db.clone();
             let (blocks, ended) = fetch(db, &chain[0], &chain[last]).await;
             assert!(ended.is_none(), "restart {restart}: {ended:?}");

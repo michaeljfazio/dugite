@@ -1,115 +1,154 @@
-//! What a ChainSync follower is told about a block the ledger refuses after it was served.
+//! What peers and local clients see of a block that the ledger has still to judge: nothing.
 //!
-//! A block is on the selected chain, and so served, from its storage until the ledger's verdict.
-//! Haskell (ouroboros-consensus 5.5.0.0) shows a follower at most a tentative header, and takes
-//! it back at once: `switchFork` (Follower.hs L543-564) sets every follower on the dropped suffix
-//! to `RollBackTo` the intersection, called when the chain changes (ChainSel.hs L957) and when a
-//! tentative header's block is refused (L1216-1223). A rollback to anything the peer did not get
-//! from us (Origin, here) makes a Haskell peer disconnect with `RolledBackPastIntersection`.
+//! Haskell validates a candidate before it becomes the current chain (`validateCandidate` before
+//! `switchTo`, ouroboros-consensus 12.0.1 `ChainDB/Impl/ChainSel.hs`), and followers, iterators
+//! and local clients read the current chain only. Here the selected chain is moved first, so
+//! each test holds the ledger (a read guard) between a block's storage and its verdict, and asks
+//! in every way there is: ChainSync of both kinds, BlockFetch, and gRPC.
 //!
-//! The followers are real: `ChainSyncServer` on the node's `ChainDBBlockProvider`, over a mux on
-//! a socket pair. The ledger is held (a read guard) between the block's storage and its verdict,
-//! which is when the follower is served it.
+//! The servers are the real ones on the node's `ChainDBBlockProvider`, over a mux on a socket
+//! pair.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use dugite_network::codec::Point as WirePoint;
+use dugite_network::protocol::blockfetch::server::BlockFetchServer;
+use dugite_network::protocol::blockfetch::{self, BlockFetchMessage};
 use dugite_network::protocol::chainsync::server::ChainSyncServer;
-use dugite_network::protocol::chainsync::{decode_message, encode_message, ChainSyncMessage};
-use dugite_network::protocol::PROTOCOL_N2N_CHAINSYNC;
-use dugite_network::{
-    codec::Point as WirePoint, BlockAnnouncement, BlockLookupError, BlockProvider, Direction, Mux,
-    MuxChannel, ServedBlock, TipInfo,
+use dugite_network::protocol::chainsync::{
+    decode_message, decode_message_n2c, encode_message, ChainSyncMessage,
 };
+use dugite_network::protocol::local_chainsync::server::LocalChainSyncServer;
+use dugite_network::protocol::{
+    PROTOCOL_N2C_CHAINSYNC, PROTOCOL_N2N_BLOCKFETCH, PROTOCOL_N2N_CHAINSYNC,
+};
+use dugite_network::{BlockProvider, Direction, Mux, MuxChannel, UnixBearer};
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
-use tokio::sync::broadcast;
+use dugite_rpc::LedgerContext;
+use dugite_storage::SharedChainDb;
 
 use super::announce_order_tests::pool_a_refused_block;
 use super::body_binding_tests::{forge_with, missing_input_spend, point};
+use super::deferred_phase2_tests::{deferring_harness, deliver_deferred, poison, utxo};
 use super::era_tag_tests::{pool_credentials_with_counter, retag, Harness, EPOCH_LENGTH};
 use super::rollback_window_tests::restart;
 use super::serve::ChainDBBlockProvider;
 use super::startup_replay_tests::{extend, lsm_storage};
 
-/// The node's announcement channels, as `Node::run` sets them up.
-struct Channels {
-    blocks: broadcast::Sender<BlockAnnouncement>,
-    rollbacks: broadcast::Sender<dugite_network::RollbackAnnouncement>,
-}
+type At = (u64, Hash32);
 
-fn open_channels(h: &mut Harness) -> Channels {
-    let (blocks, _) = broadcast::channel(64);
-    let (rollbacks, _) = broadcast::channel(64);
-    h.node.block_announcement_tx = Some(blocks.clone());
-    h.node.rollback_announcement_tx = Some(rollbacks.clone());
-    Channels { blocks, rollbacks }
-}
-
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 enum Reply {
-    /// Rolled forward to the server's tip, or to a block below it.
-    Forward {
-        to_tip: bool,
-        tip: [u8; 32],
-    },
+    Forward { block: Hash32, tip: Hash32 },
     Back(WirePoint),
     Await,
 }
 
-/// A downstream peer that has intersected at the parent, and the server it has at our node.
-struct Follower(
-    MuxChannel,
-    tokio::task::JoinHandle<Result<(), dugite_network::error::ProtocolError>>,
-);
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wire {
+    N2n,
+    N2c,
+}
+
+fn wire(p: At) -> WirePoint {
+    WirePoint::Specific(p.0, *p.1.as_bytes())
+}
+
+/// The two ends of a mini-protocol: ours, and the client's.
+fn channels(protocol: u16) -> (MuxChannel, MuxChannel) {
+    let (ours, theirs) = tokio::net::UnixStream::pair().expect("socket pair");
+    let mut server = Mux::new(UnixBearer::new(ours), false);
+    let server_ch = server.subscribe(protocol, Direction::ResponderDir, 1 << 20);
+    let mut client = Mux::new(UnixBearer::new(theirs), true);
+    let client_ch = client.subscribe(protocol, Direction::InitiatorDir, 1 << 20);
+    tokio::spawn(async move { server.run().await });
+    tokio::spawn(async move { client.run().await });
+    (server_ch, client_ch)
+}
+
+/// A client of one of the ChainSync servers.
+struct Follower {
+    wire: Wire,
+    ch: MuxChannel,
+    /// Our tip, as the last answer to an intersection had it.
+    tip: Option<Hash32>,
+}
 
 impl Follower {
-    async fn at(h: &Harness, ch: &Channels, at: (u64, Hash32)) -> Self {
-        let chain_db = h.node.chain_db.clone();
-        Self::of(ChainDBBlockProvider { chain_db }, ch, at).await
+    fn new(chain_db: &Arc<SharedChainDb>, wire: Wire) -> Self {
+        let chain_db = chain_db.clone();
+        let provider = ChainDBBlockProvider { chain_db };
+        let protocol = match wire {
+            Wire::N2n => PROTOCOL_N2N_CHAINSYNC,
+            Wire::N2c => PROTOCOL_N2C_CHAINSYNC,
+        };
+        let (mut ours, ch) = channels(protocol);
+        tokio::spawn(async move {
+            match wire {
+                Wire::N2n => ChainSyncServer::new().run(&mut ours, &provider).await,
+                Wire::N2c => LocalChainSyncServer::new().run(&mut ours, &provider).await,
+            }
+        });
+        let tip = None;
+        Self { wire, ch, tip }
     }
 
-    async fn of(provider: impl BlockProvider, ch: &Channels, at: (u64, Hash32)) -> Self {
-        let (ours, theirs) = tokio::net::UnixStream::pair().expect("socket pair");
-        let mut server_mux = Mux::new(dugite_network::UnixBearer::new(ours), false);
-        let mut server_ch =
-            server_mux.subscribe(PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir, 1 << 20);
-        let mut client_mux = Mux::new(dugite_network::UnixBearer::new(theirs), true);
-        let client_ch =
-            client_mux.subscribe(PROTOCOL_N2N_CHAINSYNC, Direction::InitiatorDir, 1 << 20);
-        let (blocks, rollbacks) = (ch.blocks.subscribe(), ch.rollbacks.subscribe());
-        tokio::spawn(async move { server_mux.run().await });
-        tokio::spawn(async move { client_mux.run().await });
-        let server = tokio::spawn(async move {
-            ChainSyncServer::new()
-                .run(&mut server_ch, &provider, blocks, rollbacks)
-                .await
-        });
-        let mut follower = Follower(client_ch, server);
-        let points = vec![wire(at)];
-        follower
-            .send(ChainSyncMessage::MsgFindIntersect(points))
-            .await;
-        assert!(matches!(
-            follower.recv().await,
-            ChainSyncMessage::MsgIntersectFound { .. }
-        ));
+    /// Intersected at `at`, and sent back to it.
+    async fn at(chain_db: &Arc<SharedChainDb>, wire: Wire, at: At) -> Self {
+        let mut follower = Self::new(chain_db, wire);
+        assert!(follower.intersects(at).await);
         // The first reply after an intersection is a rollback to it.
-        assert_eq!(follower.next().await, Reply::Back(wire(at)));
+        assert_eq!(follower.next().await, Reply::Back(self::wire(at)));
         follower
+    }
+
+    async fn intersects(&mut self, at: At) -> bool {
+        self.send(ChainSyncMessage::MsgFindIntersect(vec![wire(at)]))
+            .await;
+        let (found, tip) = match self.recv().await {
+            ChainSyncMessage::MsgIntersectFound { tip_hash, .. } => (true, tip_hash),
+            ChainSyncMessage::MsgIntersectNotFound { tip_hash, .. } => (false, tip_hash),
+            other => panic!("unexpected {other:?}"),
+        };
+        self.tip = Some(Hash32::from_bytes(tip));
+        found
     }
 
     async fn send(&mut self, msg: ChainSyncMessage) {
-        self.0.send(encode_message(&msg)).await.expect("send");
+        self.ch.send(encode_message(&msg)).await.expect("send");
     }
 
     async fn recv(&mut self) -> ChainSyncMessage {
-        let bytes = tokio::time::timeout(Duration::from_secs(5), self.0.recv())
+        let bytes = tokio::time::timeout(Duration::from_secs(5), self.ch.recv())
             .await
             .expect("the server answers promptly")
             .expect("open");
-        decode_message(&bytes).expect("decodes")
+        match self.wire {
+            Wire::N2n => decode_message(&bytes),
+            Wire::N2c => decode_message_n2c(&bytes),
+        }
+        .expect("decodes")
+    }
+
+    /// The hash of the block in a `MsgRollForward`: `[era, #6.24(header)]` or `#6.24(block)`.
+    fn hash_in(&self, payload: &[u8]) -> Hash32 {
+        let mut d = minicbor::Decoder::new(payload);
+        if self.wire == Wire::N2n {
+            d.array().expect("the HFC wrapper");
+            d.u32().expect("the era");
+        }
+        d.tag().expect("tag 24");
+        let bytes = d.bytes().expect("bytes");
+        match self.wire {
+            Wire::N2n => dugite_primitives::hash::blake2b_256(bytes),
+            Wire::N2c => *dugite_serialization::decode_block(bytes).unwrap().hash(),
+        }
     }
 
     /// The next reply, whether or not `MsgAwaitReply` came before it.
@@ -118,8 +157,8 @@ impl Follower {
             ChainSyncMessage::MsgRollForward {
                 header, tip_hash, ..
             } => Reply::Forward {
-                to_tip: header_hash(&header) == tip_hash,
-                tip: tip_hash,
+                block: self.hash_in(&header),
+                tip: Hash32::from_bytes(tip_hash),
             },
             ChainSyncMessage::MsgRollBackward { point, .. } => Reply::Back(point),
             ChainSyncMessage::MsgAwaitReply => Reply::Await,
@@ -133,36 +172,124 @@ impl Follower {
     }
 }
 
-/// The hash of an N2N header, `[era, #6.24(bstr(header))]`.
-fn header_hash(wrapped: &[u8]) -> [u8; 32] {
-    let mut d = minicbor::Decoder::new(wrapped);
-    d.array().expect("the HFC wrapper");
-    d.u32().expect("the era");
-    d.tag().expect("tag 24");
-    let header = d.bytes().expect("the header");
-    *dugite_primitives::hash::blake2b_256(header).as_bytes()
+/// `blocks` in one go: the chain has moved to the last one before the first is announced.
+fn forward(blocks: &[At]) -> Vec<Reply> {
+    let tip = blocks[blocks.len() - 1].1;
+    let reply = |b: &At| Reply::Forward { block: b.1, tip };
+    blocks.iter().map(reply).collect()
 }
 
-fn wire(p: (u64, Hash32)) -> WirePoint {
-    WirePoint::Specific(p.0, *p.1.as_bytes())
+fn rpc_of(node: &super::Node) -> crate::rpc_adapter::NodeRpcAdapter {
+    let validator = Arc::new(node.ledger_tx_validator());
+    let slots = validator.slot_config;
+    crate::rpc_adapter::NodeRpcAdapter::new(
+        node.chain_db.clone(),
+        node.ledger_state.clone(),
+        node.mempool.clone(),
+        validator,
+        slots,
+        None,
+        node.era_history.clone(),
+    )
 }
 
-fn forward_to(p: (u64, Hash32)) -> Reply {
-    Reply::Forward {
-        to_tip: true,
-        tip: *p.1.as_bytes(),
+/// Whoever can ask the node for its chain.
+struct Clients {
+    chain_db: Arc<SharedChainDb>,
+    rpc: crate::rpc_adapter::NodeRpcAdapter,
+    /// One of each kind that has all blocks, and waits.
+    waiting: Vec<Follower>,
+}
+
+impl Clients {
+    async fn at(h: &Harness, at: At) -> Self {
+        let chain_db = h.node.chain_db.clone();
+        let mut waiting = vec![];
+        for wire in [Wire::N2n, Wire::N2c] {
+            let mut follower = Follower::at(&chain_db, wire, at).await;
+            assert_eq!(follower.next().await, Reply::Await);
+            waiting.push(follower);
+        }
+        Self {
+            chain_db,
+            rpc: rpc_of(&h.node),
+            waiting,
+        }
+    }
+
+    /// The chain ends at `tip` for everybody who asks now, and has none of `blocks`.
+    async fn nobody_sees(&self, blocks: &[At], tip: At) {
+        for wire in [Wire::N2n, Wire::N2c] {
+            let mut follower = Follower::new(&self.chain_db, wire);
+            for block in blocks {
+                assert!(!follower.intersects(*block).await, "{wire:?}: {block:?}");
+                assert_eq!(follower.tip, Some(tip.1), "{wire:?}: our tip");
+            }
+            let mut follower = Follower::at(&self.chain_db, wire, tip).await;
+            assert_eq!(follower.tip, Some(tip.1), "{wire:?}: our tip");
+            assert_eq!(follower.next().await, Reply::Await, "{wire:?}");
+        }
+        let chain_db = self.chain_db.clone();
+        let provider = ChainDBBlockProvider { chain_db };
+        for block in blocks {
+            assert!(provider.get_block(block.1.as_bytes()).is_none());
+            assert!(!provider.has_block(block.1.as_bytes()));
+            assert!(!self.fetches(*block, *block).await, "BlockFetch");
+            assert!(!self.fetches(tip, *block).await, "BlockFetch, a range");
+            let by_hash = self.rpc.block_by_hash(&block.1).await.unwrap();
+            assert!(by_hash.is_none(), "gRPC, by hash");
+            let at_slot = self.rpc.block_at_slot(block.0).await.unwrap();
+            let at_slot = at_slot.is_some_and(|b| b.hash == *block.1.as_bytes());
+            assert!(!at_slot, "gRPC, at its slot");
+            let found = self.rpc.intersect(&[point(*block)]).await.unwrap();
+            assert_eq!(found, None, "gRPC, intersection");
+        }
+        assert!(self.fetches(tip, tip).await, "control");
+        assert!(provider.get_block(tip.1.as_bytes()).is_some(), "control");
+        assert_eq!(self.rpc.tip().await.unwrap().hash, *tip.1.as_bytes());
+        assert!(self.rpc.block_after(tip.0).await.unwrap().is_none());
+        let range = self.rpc.blocks_range(tip.0, u64::MAX, 100).await.unwrap();
+        assert_eq!(range.len(), 1, "gRPC, a range");
+    }
+
+    async fn fetches(&self, from: At, to: At) -> bool {
+        let (mut ours, mut ch) = channels(PROTOCOL_N2N_BLOCKFETCH);
+        let chain_db = self.chain_db.clone();
+        let provider = ChainDBBlockProvider { chain_db };
+        tokio::spawn(async move { BlockFetchServer::run(&mut ours, &provider).await });
+        let (from, to) = (wire(from), wire(to));
+        let ask = BlockFetchMessage::MsgRequestRange { from, to };
+        ch.send(blockfetch::encode_message(&ask)).await.unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), ch.recv()).await;
+        match blockfetch::decode_message(&answer.unwrap().unwrap()).unwrap() {
+            BlockFetchMessage::MsgStartBatch => true,
+            BlockFetchMessage::MsgNoBlocks => false,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Everything that the waiting followers have been told since: `replies`, in this order, and
+    /// no more. They wait again.
+    async fn were_told(&mut self, replies: &[Reply]) {
+        assert!(!replies.is_empty(), "a waiting follower cannot be asked");
+        for follower in &mut self.waiting {
+            for (n, wanted) in replies.iter().enumerate() {
+                let got = match n {
+                    0 => follower.reply().await,
+                    _ => follower.next().await,
+                };
+                assert_eq!(got, *wanted, "{:?}, reply {n}", follower.wire);
+            }
+            assert_eq!(follower.next().await, Reply::Await, "{:?}", follower.wire);
+        }
     }
 }
 
-type Store = dugite_storage::SharedChainDb;
+type Work<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
 
 /// Run `work` until the store's tip is another block than `old`, whose verdict the ledger then
 /// still owes. `None` if `work` ends first.
-async fn until_stored_on<T>(
-    db: &Store,
-    old: (u64, Hash32),
-    work: &mut std::pin::Pin<Box<impl std::future::Future<Output = T>>>,
-) -> Option<(u64, Hash32)> {
+async fn until_stored_on(db: &SharedChainDb, old: At, work: &mut Work<'_>) -> Option<At> {
     let stored = async {
         loop {
             let tip = store_tip(db).await;
@@ -184,27 +311,49 @@ async fn until_stored_on<T>(
         .expect("the block is stored, or there is none")
 }
 
-async fn store_tip(db: &Store) -> (u64, Hash32) {
+/// Run `check` while `work` waits for the ledger. It has to be polled all the while: it can be the
+/// next one to get the ChainDB, and nobody else gets that until it has had its turn.
+async fn meanwhile(work: &mut Work<'_>, check: impl Future<Output = ()>) {
+    tokio::select! {
+        () = work => panic!("it waits for the ledger"),
+        () = check => {}
+    }
+}
+
+async fn store_tip(db: &SharedChainDb) -> At {
     match db.read().await.get_tip().point {
         Point::Specific(s, h) => (s.0, h),
         Point::Origin => panic!("the store has a tip"),
     }
 }
 
-/// Forge up to the first slot the node leads, whose block the ledger refuses, with the ledger
-/// held until the followers have been served that block. `served[0]` then asks for more and is
-/// left waiting; the others do not ask. Returns the refused block.
-async fn forge_a_refused_block(
-    h: &mut Harness,
-    parent: (u64, Hash32),
-    served: &mut [Follower],
-) -> (u64, Hash32) {
+/// Deliver `cbor` with the ledger held: `blocks`, which are selected by it, are not to be seen.
+async fn deliver_unseen(h: &mut Harness, clients: &Clients, cbor: &[u8], blocks: &[At], old: At) {
+    let (ledger, db) = (h.node.ledger_state.clone(), h.node.chain_db.clone());
+    let held = ledger.read().await;
+    let mut deliver: Work = Box::pin(async {
+        h.deliver(cbor).await;
+    });
+    let stored = until_stored_on(&db, old, &mut deliver).await;
+    assert_eq!(stored, blocks.last().copied(), "waits for the ledger");
+    meanwhile(&mut deliver, clients.nobody_sees(blocks, old)).await;
+    drop(held);
+    deliver.await;
+}
+
+/// Forge up to the first slot the node leads, whose block the ledger refuses, and hold the ledger
+/// while the block is on the selected chain. Returns the refused block.
+async fn forge_a_refused_block(h: &mut Harness, parent: At, clients: Option<&Clients>) -> At {
     let (ledger, db) = (h.node.ledger_state.clone(), h.node.chain_db.clone());
     let held = ledger.read().await;
     for slot in parent.0 + 1..EPOCH_LENGTH - 1 {
-        let mut forge = Box::pin(h.node.try_forge_block_at(SlotNo(slot)));
+        let mut forge: Work = Box::pin(async {
+            h.node.try_forge_block_at(SlotNo(slot)).await;
+        });
         if let Some(refused) = until_stored_on(&db, parent, &mut forge).await {
-            be_served(served, refused).await;
+            if let Some(clients) = clients {
+                meanwhile(&mut forge, clients.nobody_sees(&[refused], parent)).await;
+            }
             drop(held);
             forge.await;
             return refused;
@@ -213,32 +362,16 @@ async fn forge_a_refused_block(
     panic!("the node leads a slot");
 }
 
-async fn be_served(served: &mut [Follower], block: (u64, Hash32)) {
-    for f in served.iter_mut() {
-        assert_eq!(f.next().await, forward_to(block));
-    }
-    if let Some(waiting) = served.first_mut() {
-        assert_eq!(waiting.next().await, Reply::Await);
-    }
-}
-
-/// Our own block, refused by the ledger after two followers were served it. The one that waits
-/// for more is sent back to the parent at once. The one that asks only after the chain has grown
-/// by two blocks and lost the second again is sent to the parent too: it knows no later block.
+/// Our own block, refused by the ledger. The next one is all that a waiting client hears of.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn followers_of_a_refused_forged_block_go_back_to_its_parent() {
+async fn a_refused_forged_block_is_never_seen() {
     let mut h = Harness::new(9).await;
     let parent = h.bootstrap(Era::Conway, 9).await;
-    let ch = open_channels(&mut h);
     pool_a_refused_block(&mut h).await;
-    let mut f = vec![
-        Follower::at(&h, &ch, parent).await,
-        Follower::at(&h, &ch, parent).await,
-    ];
+    let mut clients = Clients::at(&h, parent).await;
 
-    let refused = forge_a_refused_block(&mut h, parent, &mut f).await;
+    let refused = forge_a_refused_block(&mut h, parent, Some(&clients)).await;
     assert_eq!(store_tip(&h.node.chain_db).await, parent);
-    assert_eq!(f[0].reply().await, Reply::Back(wire(parent)));
     // Nor does a reopened store have it (its parent is volatile here).
     let reopened = dugite_storage::VolatileDB::open(
         &h.dir.path().join("db").join("volatile"),
@@ -247,291 +380,193 @@ async fn followers_of_a_refused_forged_block_go_back_to_its_parent() {
     .expect("reopen");
     assert!(reopened.has_block(&parent.1) && !reopened.has_block(&refused.1));
     drop(reopened);
+    clients.nobody_sees(&[refused], parent).await;
 
-    let n1 = h
+    let next = h
         .forge_first_block_in(refused.0 + 1, EPOCH_LENGTH - 1)
         .await
         .expect("the node forges on the parent");
-    h.forge_first_block_in(n1.0 + 1, EPOCH_LENGTH - 1)
-        .await
-        .expect("and on that block");
-    h.node.truncate_selected_chain(&point(n1)).await;
-    assert_eq!(f[1].next().await, Reply::Back(wire(parent)));
-    for f in &mut f {
-        assert_eq!(f.next().await, forward_to(n1));
-    }
+    clients.were_told(&forward(&[next])).await;
 }
 
 /// A peer's block whose stored copy is discarded (a wrong era tag the node's own checks let
-/// through): same for the followers it was served to, and they then get the honest copy.
+/// through). The honest copy of the same block is seen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn followers_of_a_discarded_copy_go_back_to_its_parent() {
+async fn a_discarded_copy_is_never_seen() {
     let mut h = Harness::new(10).await;
     let parent = h.bootstrap(Era::Conway, 10).await;
-    let ch = open_channels(&mut h);
     let (slot, honest) = h
         .honest_leader_block(Era::Conway, 10, parent.0 + 1, parent.0 + 100, 2, parent.1)
         .await;
     let block = (slot, *h.decode(&honest).unwrap().hash());
-    let mut f = vec![Follower::at(&h, &ch, parent).await];
+    let mut clients = Clients::at(&h, parent).await;
 
     h.node.skip_era_checks_for_test = true;
-    let ledger = h.node.ledger_state.clone();
-    let db = h.node.chain_db.clone();
-    let held = ledger.read().await;
-    let bad = retag(&honest, 6);
-    let mut deliver = Box::pin(h.deliver(&bad));
-    assert_eq!(
-        until_stored_on(&db, parent, &mut deliver).await,
-        Some(block),
-        "the verdict waits for the ledger"
-    );
-    be_served(&mut f, block).await;
-    drop(held);
-    deliver.await;
+    deliver_unseen(&mut h, &clients, &retag(&honest, 6), &[block], parent).await;
     h.node.skip_era_checks_for_test = false;
 
-    assert_eq!(store_tip(&db).await, parent);
-    assert_eq!(f[0].reply().await, Reply::Back(wire(parent)));
+    assert_eq!(store_tip(&h.node.chain_db).await, parent);
+    clients.nobody_sees(&[block], parent).await;
     h.deliver(&honest).await;
-    assert_eq!(f[0].next().await, forward_to(block));
+    clients.were_told(&forward(&[block])).await;
 }
 
-/// A peer's block with a wrong era tag that extends the tip never gets onto the chain followers
-/// are served from. Such a stay may be too short for a follower to notice, but leaving the chain
-/// is always announced: with the era checks off (the control) it is, with them on it is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_block_with_a_wrong_era_tag_is_never_on_the_chain_followers_see() {
-    for checks_off in [true, false] {
-        let mut h = Harness::new(10).await;
-        let parent = h.bootstrap(Era::Conway, 10).await;
-        let ch = open_channels(&mut h);
-        let mut cuts = ch.rollbacks.subscribe();
-        let (slot, honest) = h
-            .honest_leader_block(Era::Conway, 10, parent.0 + 1, parent.0 + 100, 2, parent.1)
-            .await;
-        let block = (slot, *h.decode(&honest).unwrap().hash());
-
-        h.node.skip_era_checks_for_test = checks_off;
-        h.deliver(&retag(&honest, 6)).await;
-        h.node.skip_era_checks_for_test = false;
-        assert_eq!(store_tip(&h.node.chain_db).await, parent);
-        let left: Vec<[u8; 32]> = cuts
-            .try_recv()
-            .map(|cut| cut.dropped.to_vec())
-            .unwrap_or_default();
-        if checks_off {
-            assert_eq!(left, [*block.1.as_bytes()], "control: it was on the chain");
-            continue;
-        }
-        assert!(left.is_empty(), "the wrongly tagged copy was on the chain");
-
-        let mut follower = Follower::at(&h, &ch, parent).await;
-        assert_eq!(follower.next().await, Reply::Await);
-        h.deliver(&honest).await;
-        assert_eq!(follower.reply().await, forward_to(block));
-    }
-}
-
-/// The node's block provider, which also says when a server is about to look its cursor up.
-struct Watched {
-    inner: ChainDBBlockProvider,
-    looking: tokio::sync::mpsc::UnboundedSender<()>,
-    /// While it is set, the look-up waits.
-    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl BlockProvider for Watched {
-    fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
-        self.inner.get_block(hash)
-    }
-    fn has_block(&self, hash: &[u8; 32]) -> bool {
-        self.inner.has_block(hash)
-    }
-    fn get_tip(&self) -> TipInfo {
-        self.inner.get_tip()
-    }
-    fn get_next_block_after_slot(
-        &self,
-        slot: u64,
-    ) -> Result<Option<ServedBlock>, BlockLookupError> {
-        self.inner.get_next_block_after_slot(slot)
-    }
-    fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
-        let _ = self.looking.send(());
-        while self.held.load(std::sync::atomic::Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        self.inner.is_on_chain(hash)
-    }
-    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
-        self.inner.canonical_point_slot(hash)
-    }
-    fn find_chain_ancestor(&self, hash: &[u8; 32]) -> Option<(u64, [u8; 32], u64)> {
-        self.inner.find_chain_ancestor(hash)
-    }
-}
-
-/// The follower asks for more while its block is being removed: the server has read its queue
-/// (empty) and waits for the store. When it gets the store the block is gone, with no ancestor
-/// to find, and the notice sent in between says where to go. Not Origin.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_that_asks_during_the_removal_goes_back_to_the_parent() {
-    let mut h = Harness::new(10).await;
-    let parent = h.bootstrap(Era::Conway, 10).await;
-    let ch = open_channels(&mut h);
-    let (looking, mut looks) = tokio::sync::mpsc::unbounded_channel();
-    let inner = ChainDBBlockProvider {
-        chain_db: h.node.chain_db.clone(),
-    };
-    let held = Default::default();
-    let watched = Watched {
-        inner,
-        looking,
-        held,
-    };
-    let mut f = Follower::of(watched, &ch, parent).await;
-    let block = extend(&mut h, parent.0 + 1, 2, parent.1).await;
-    assert_eq!(f.next().await, forward_to(block));
-
-    let db = h.node.chain_db.clone();
-    let held = db.write().await;
-    let parent_point = point(parent);
-    let mut removal = Box::pin(h.node.unstore_block(block.1, &parent_point));
-    tokio::select! {
-        biased;
-        _ = &mut removal => panic!("the store is held"),
-        _ = std::future::ready(()) => {} // the removal is now first in line for the store
-    }
-    while looks.try_recv().is_ok() {}
-    f.send(ChainSyncMessage::MsgRequestNext).await;
-    looks.recv().await.expect("the server looks its cursor up");
-    drop(held);
-    removal.await;
-
-    assert_eq!(f.reply().await, Reply::Back(wire(parent)));
-}
-
-/// The node takes more blocks off its chain than the queue of notices holds, while the server of
-/// a follower is busy. The notices that name the follower's block are lost; the one that is left
-/// names another. While the store has the follower's block it goes back to the last block it has
-/// that is still on the chain, and on from there. If the block was removed, nothing tells where
-/// that is, and the session ends: the follower is not sent to Origin.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_follower_whose_notices_were_lost_goes_back_to_the_chain() {
-    for removed in [false, true] {
-        lose_the_notices(removed).await;
-    }
-}
-
-async fn lose_the_notices(removed: bool) {
-    use std::sync::atomic::Ordering::SeqCst;
-    let mut h = Harness::new(10).await;
-    let parent = h.bootstrap(Era::Conway, 10).await;
-    let mut ch = open_channels(&mut h);
-    ch.rollbacks = broadcast::channel(1).0;
-    h.node.rollback_announcement_tx = Some(ch.rollbacks.clone());
-    let (looking, mut looks) = tokio::sync::mpsc::unbounded_channel();
-    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watched = Watched {
-        inner: ChainDBBlockProvider {
-            chain_db: h.node.chain_db.clone(),
-        },
-        looking,
-        held: held.clone(),
-    };
-    let mut f = Follower::of(watched, &ch, parent).await;
-    let b = extend(&mut h, parent.0 + 1, 2, parent.1).await;
-    assert_eq!(f.next().await, forward_to(b));
-    let c = extend(&mut h, b.0 + 1, 3, b.1).await;
-    assert_eq!(f.next().await, forward_to(c));
-
-    let mut cuts = ch.rollbacks.subscribe();
-    while looks.try_recv().is_ok() {}
-    held.store(true, SeqCst);
-    f.send(ChainSyncMessage::MsgRequestNext).await;
-    looks.recv().await.expect("the server looks its cursor up");
-    for (block, before) in [(c, b), (b, parent)] {
-        if removed {
-            h.node.unstore_block(block.1, &point(before)).await;
-        } else {
-            h.node.truncate_selected_chain(&point(before)).await;
-        }
-    }
-    // The ledger goes with the chain, as after a refused block.
-    assert!(h.node.handle_ledger_rollback(&point(parent)).await);
-    let d = extend(&mut h, c.0 + 1, 2, parent.1).await;
-    h.node.unstore_block(d.1, &point(parent)).await;
-    assert!(h.node.handle_ledger_rollback(&point(parent)).await);
-    let e = extend(&mut h, d.0 + 1, 2, parent.1).await;
-    assert!(
-        matches!(
-            cuts.try_recv(),
-            Err(broadcast::error::TryRecvError::Lagged(2))
-        ),
-        "control: notices were lost"
-    );
-    assert_eq!(
-        cuts.try_recv().unwrap().dropped.to_vec(),
-        [*d.1.as_bytes()],
-        "control: the last one names a block the follower never had"
-    );
-    held.store(false, SeqCst);
-
-    if removed {
-        let end = tokio::time::timeout(Duration::from_secs(5), f.1).await;
-        let end = end.expect("the session ends at once").expect("no panic");
-        assert!(
-            matches!(
-                end,
-                Err(dugite_network::error::ProtocolError::PositionLost { slot, .. }) if slot == c.0
-            ),
-            "{end:?}"
-        );
-        return;
-    }
-    assert_eq!(f.reply().await, Reply::Back(wire(parent)));
-    assert_eq!(f.next().await, forward_to(e));
-}
-
-/// A competing fork's first block is refused, and the node goes back to the chain it had. The
-/// followers on that chain never had a block that was dropped: they hear nothing of it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn followers_of_the_current_chain_hear_nothing_of_a_refused_fork() {
+async fn a_block_with_an_invalid_body_is_never_seen() {
     let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
-    let ch = open_channels(&mut h);
+    let parent = h.bootstrap(Era::Conway, 10).await;
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, 10, parent.0 + 1, parent.0 + 200, 2, parent.1)
+        .await;
+    let bad = forge_with(&mut h, slot, 2, parent.1, vec![missing_input_spend()]).await;
+    let block = (slot, *h.decode(&bad).unwrap().hash());
+    let mut clients = Clients::at(&h, parent).await;
+
+    deliver_unseen(&mut h, &clients, &bad, &[block], parent).await;
+    assert!(h.is_marked_invalid(&block.1).await, "control");
+    clients.nobody_sees(&[block], parent).await;
+    let next = extend(&mut h, slot + 1, 2, parent.1).await;
+    clients.were_told(&forward(&[next])).await;
+}
+
+/// A fork of three blocks against our one. Refused at its first, middle or last block, only what
+/// the node settles on is seen; taken whole, it is one roll back and then each block once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fork_is_seen_when_the_switch_has_settled() {
+    for refused in [Some(0), Some(1), Some(2), None] {
+        let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+        let a = h.bootstrap(Era::Conway, 10).await;
+        let ours = extend(&mut h, a.0 + 1, 2, a.1).await;
+        let mut clients = Clients::at(&h, ours).await;
+
+        let (mut from, mut parent) = (ours.0 + 20, a.1);
+        let (mut fork, mut last) = (vec![], vec![]);
+        for n in 0..3 {
+            let number = 2 + n as u64;
+            let (slot, good) = h
+                .honest_leader_block(Era::Conway, 10, from, from + 300, number, parent)
+                .await;
+            let cbor = match refused == Some(n) {
+                true => forge_with(&mut h, slot, number, parent, vec![missing_input_spend()]).await,
+                false => good,
+            };
+            let block = h.decode(&cbor).unwrap();
+            if n < 2 {
+                // Stored without a selection.
+                let (at, no) = (block.slot(), block.block_number());
+                let mut db = h.node.chain_db.write().await;
+                let add = db.add_block(*block.hash(), at, no, *block.prev_hash(), cbor.clone());
+                add.unwrap();
+            }
+            (from, parent, last) = (slot + 1, *block.hash(), cbor);
+            fork.push((slot, parent));
+        }
+        deliver_unseen(&mut h, &clients, &last, &fork, ours).await;
+
+        let back = Reply::Back(wire(a));
+        let (end, number) = match refused {
+            None => (fork[2], 5),
+            // The valid part of the fork is longer than our chain.
+            Some(2) => (fork[1], 4),
+            // Two blocks each, and ours was there first.
+            Some(_) => (ours, 3),
+        };
+        assert_eq!(h.ledger_tip_point().await, point(end), "{refused:?}");
+        if end == ours {
+            clients.nobody_sees(&fork, ours).await;
+        } else {
+            let to = fork.iter().position(|b| *b == end).unwrap();
+            let told = [vec![back], forward(&fork[..=to])].concat();
+            clients.were_told(&told).await;
+            clients.nobody_sees(&fork[to + 1..], end).await;
+        }
+        let next = extend(&mut h, fork[2].0 + 1, number, end.1).await;
+        clients.were_told(&forward(&[next])).await;
+    }
+}
+
+/// Deferred blocks are applied, and are seen once their scripts have run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_is_not_seen_before_its_scripts_have_run() {
+    let (mut h, a) = deferring_harness().await;
+    let mut clients = Clients::at(&h, a).await;
+    let b = deliver_deferred(&mut h, a, 2, None).await;
+    let b = (b.slot().0, *b.hash());
+    let c = deliver_deferred(&mut h, b, 3, Some(utxo(0x46))).await;
+    let c = (c.slot().0, *c.hash());
+    assert_eq!(h.ledger_tip_point().await, point(c), "control");
+    clients.nobody_sees(&[b, c], a).await;
+    poison(&mut h, 1);
+    h.node.flush_pending_phase2(false, None).await;
+    clients.were_told(&forward(&[b])).await;
+    clients.nobody_sees(&[c], b).await;
+}
+
+/// A visible block that is refused after all, as a script failure found late can do: whoever
+/// has it goes back to its parent, whoever has not hears nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn followers_of_a_block_that_is_taken_off_go_back_to_its_parent() {
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
     let a = h.bootstrap(Era::Conway, 10).await;
-    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
-    let mut f = Follower::at(&h, &ch, x).await;
-    assert_eq!(f.next().await, Reply::Await);
-    let mut cuts = ch.rollbacks.subscribe();
-
-    let (bad_slot, _) = h
-        .honest_leader_block(Era::Conway, 10, x.0 + 20, x.0 + 300, 2, a.1)
+    let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let c = extend(&mut h, b.0 + 1, 3, b.1).await;
+    let mut clients = Clients::at(&h, c).await;
+    let mut behind = Follower::at(&clients.chain_db, Wire::N2n, a).await;
+    let cause = dugite_storage::InvalidCause::Block;
+    h.node
+        .mark_block_invalid((SlotNo(b.0), b.1), "test", cause)
         .await;
-    let bad = forge_with(&mut h, bad_slot, 2, a.1, vec![missing_input_spend()]).await;
-    let bad = h.deliver(&bad).await;
-    let (_, better) = h
-        .honest_leader_block(
-            Era::Conway,
-            10,
-            bad_slot + 1,
-            bad_slot + 200,
-            3,
-            *bad.hash(),
-        )
-        .await;
-    h.deliver(&better).await;
-    assert!(h.is_marked_invalid(bad.hash()).await, "the fork was tried");
-    assert!(cuts.try_recv().is_ok(), "and cut off again");
-    assert_eq!(h.ledger_tip_point().await, point(x));
+    clients.were_told(&[Reply::Back(wire(a))]).await;
+    assert_eq!(behind.next().await, Reply::Await);
+}
 
-    let y = extend(&mut h, x.0 + 1, 3, x.1).await;
-    assert_eq!(f.reply().await, forward_to(y));
+/// The node takes one block after another off its chain while a follower asks for nothing. It has
+/// missed nothing afterwards: it goes back to the last block it has that is still on the chain,
+/// and on from there, also when its own blocks are not stored any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_that_was_busy_goes_back_to_the_chain() {
+    for removed in [false, true] {
+        let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+        let a = h.bootstrap(Era::Conway, 10).await;
+        let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+        let c = extend(&mut h, b.0 + 1, 3, b.1).await;
+        let chain_db = h.node.chain_db.clone();
+        let mut busy = [
+            Follower::at(&chain_db, Wire::N2n, c).await,
+            Follower::at(&chain_db, Wire::N2c, c).await,
+        ];
+        take_off(&h, removed, c, b).await;
+        take_off(&h, removed, b, a).await;
+        let d = extend(&mut h, c.0 + 1, 2, a.1).await;
+        take_off(&h, removed, d, a).await;
+        let e = extend(&mut h, d.0 + 1, 2, a.1).await;
+        assert_eq!(chain_db.read().await.has_block(&c.1), !removed, "control");
+        for follower in &mut busy {
+            assert_eq!(follower.next().await, Reply::Back(wire(a)));
+            assert_eq!(follower.next().await, forward(&[e])[0]);
+            assert_eq!(follower.next().await, Reply::Await);
+        }
+    }
+}
+
+/// The last block leaves the chain: it is refused, or it is `removed` from the store.
+async fn take_off(h: &Harness, removed: bool, block: At, before: At) {
+    if removed {
+        h.node.unstore_block(block.1, &point(before)).await;
+        assert!(h.node.handle_ledger_rollback(&point(before)).await);
+    } else {
+        let cause = dugite_storage::InvalidCause::Block;
+        let block = (SlotNo(block.0), block.1);
+        let before = point(before);
+        h.node
+            .abandon_failed_fork(block, "test", &before, cause)
+            .await;
+    }
+    assert_eq!(h.ledger_tip_point().await, point(before), "control");
 }
 
 /// Two blocks, both in the ImmutableDB. Returns the second.
-async fn bootstrap_immutable(h: &mut Harness) -> (u64, Hash32) {
+async fn bootstrap_immutable(h: &mut Harness) -> At {
     let first = h.bootstrap(Era::Conway, 9).await;
     let (slot, cbor) = h
         .honest_leader_block(Era::Conway, 9, first.0 + 1, first.0 + 200, 2, first.1)
@@ -545,24 +580,22 @@ async fn bootstrap_immutable(h: &mut Harness) -> (u64, Hash32) {
 }
 
 /// The refused block's parent is the immutable tip, so the volatile part of the chain is empty
-/// once the block is off it: the store's tip and the followers' rollback are still the parent.
+/// once the block is off it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_block_on_the_immutable_tip_leaves_the_chain_there() {
     let mut h = Harness::new(9).await;
-    let ch = open_channels(&mut h);
     let parent = bootstrap_immutable(&mut h).await;
     pool_a_refused_block(&mut h).await;
-    let mut f = vec![Follower::at(&h, &ch, parent).await];
+    let mut clients = Clients::at(&h, parent).await;
 
-    let refused = forge_a_refused_block(&mut h, parent, &mut f).await;
+    let refused = forge_a_refused_block(&mut h, parent, Some(&clients)).await;
     assert_eq!(store_tip(&h.node.chain_db).await, parent);
     assert_eq!(h.ledger_tip_point().await, point(parent));
-    assert_eq!(f[0].reply().await, Reply::Back(wire(parent)));
     let next = h
         .forge_first_block_in(refused.0 + 1, EPOCH_LENGTH - 1)
         .await
         .expect("the node forges on the immutable tip");
-    assert_eq!(f[0].next().await, forward_to(next));
+    clients.were_told(&forward(&[next])).await;
 }
 
 /// A refused block does not come back when the node restarts. (The parent is immutable, so that
@@ -575,7 +608,7 @@ async fn a_refused_block_is_not_on_the_chain_after_a_restart() {
     let parent = bootstrap_immutable(&mut h).await;
     h.node.save_ledger_snapshot().await;
     pool_a_refused_block(&mut h).await;
-    let refused = forge_a_refused_block(&mut h, parent, &mut []).await;
+    let refused = forge_a_refused_block(&mut h, parent, None).await;
 
     let (h, _) = restart(h, &storage).await;
     assert_eq!(store_tip(&h.node.chain_db).await, parent);
@@ -610,4 +643,32 @@ async fn a_block_with_a_wrong_certificate_is_not_on_the_chain_after_a_restart() 
     assert_eq!(store_tip(&h.node.chain_db).await, parent);
     assert_eq!(h.ledger_tip_point().await, point(parent));
     assert_eq!(h.node.chain_db.read().await.volatile_block_count(), 0);
+}
+
+/// From the adoption of a block to its header at a peer that waits for it, over a socket.
+/// `cargo test --release -- --ignored --nocapture the_time_to_a_waiting_peer`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement"]
+async fn the_time_to_a_waiting_peer() {
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let mut tip = h.bootstrap(Era::Conway, 10).await;
+    let mut peer = Follower::at(&h.node.chain_db, Wire::N2n, tip).await;
+    let mut times = vec![];
+    for number in 2..300 {
+        peer.send(ChainSyncMessage::MsgRequestNext).await;
+        assert_eq!(peer.reply().await, Reply::Await);
+        let waits = tokio::spawn(async move {
+            let reply = peer.reply().await;
+            (std::time::Instant::now(), reply, peer)
+        });
+        h.node.visible_chain.times.lock().clear();
+        tip = extend(&mut h, tip.0 + 1, number, tip.1).await;
+        let (got, reply, back) = waits.await.unwrap();
+        assert!(matches!(reply, Reply::Forward { .. }));
+        times.push(got - h.node.visible_chain.times.lock()[0].0);
+        peer = back;
+    }
+    times.sort();
+    let [median, late, worst] = [50, 95, 100].map(|part| times[(times.len() - 1) * part / 100]);
+    println!("adoption to header at a peer: median {median:?}, 95% {late:?}, worst {worst:?}");
 }

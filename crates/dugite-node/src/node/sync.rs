@@ -25,7 +25,6 @@ use dugite_network::protocol::chainsync::{
 };
 use dugite_network::protocol::SMALL_BYTE_LIMIT;
 use dugite_network::MuxChannel;
-use dugite_network::RollbackAnnouncement;
 use dugite_primitives::block::Point;
 
 use super::Node;
@@ -258,14 +257,6 @@ impl ChunkReplayHalt {
 
 // ─── Node impl: sync loop ─────────────────────────────────────────────────────
 
-/// (slot, hash) of `point` as ChainSync names it; Origin is slot 0 and zeros.
-fn wire_point(point: &Point) -> (u64, [u8; 32]) {
-    match (point.slot(), point.hash()) {
-        (Some(slot), Some(hash)) => (slot.0, *hash.as_bytes()),
-        _ => (0, [0; 32]),
-    }
-}
-
 /// Whether the chain that ends at `chain_tip` has a later slot than `ledger_tip`. The
 /// origin comes before slot 0, so a chain that is only a block in slot 0 goes on after it.
 fn chain_goes_on_after(ledger_tip: &Point, chain_tip: &Point) -> bool {
@@ -414,32 +405,6 @@ impl Node {
             .set_sync_progress(crate::metrics::compute_sync_progress(
                 tip_ms, genesis_ms, now_ms,
             ));
-    }
-
-    /// Tell the followers that the selected chain was cut back to `point`, and
-    /// which blocks left it. Call it with the store still locked for the cut: a
-    /// ChainSync server that finds its follower's block gone looks for the reason
-    /// in its queue.
-    ///
-    /// A block is on the selected chain, and so served, from its storage until
-    /// the ledger refuses it. A follower that was sent one must go back to the
-    /// intersection at once, as Haskell's does: `switchFork` (Follower.hs
-    /// L543-564, ouroboros-consensus 5.5.0.0) sets every follower on the old
-    /// suffix to `RollBackTo` the intersection point, in the transaction that
-    /// changes the chain (ChainSel.hs L957, and L1216-1223 for a tentative
-    /// header whose block is refused).
-    pub(super) fn announce_cut(&self, dropped: &[dugite_primitives::hash::Hash32], point: &Point) {
-        if dropped.is_empty() {
-            return;
-        }
-        if let Some(ref tx) = self.rollback_announcement_tx {
-            let (slot, hash) = wire_point(point);
-            let _ = tx.send(RollbackAnnouncement {
-                slot,
-                hash,
-                dropped: dropped.iter().map(|h| *h.as_bytes()).collect(),
-            });
-        }
     }
 
     /// Roll back LEDGER state to the rollback point.
@@ -1513,9 +1478,7 @@ impl Node {
         // ── Phase 3: Update chain fragment on rollback ───────────────────────
         //
         // Roll back the chain fragment to the rollback point so that the
-        // fragment stays in sync with the ChainDB.  Downstream ChainSync peers
-        // that follow our chain are told by the store's own cut
-        // (`announce_cut`), or by the next block of the chain switched to.
+        // fragment stays in sync with the ChainDB.
         {
             let mut fragment = self.chain_fragment.write().await;
             fragment.rollback_to(rollback_point);

@@ -8,21 +8,15 @@
 //! see `crate::protocol::chainsync::serve_core` for the state machine.  This
 //! server differs from N2N `ChainSyncServer` in exactly one respect: the
 //! `MsgRollForward` payload is the full `Serialised`-wrapped block
-//! ([`wrap_serialised`]) rather than an HFC-wrapped header.  Before this
-//! extraction the two servers had drifted — this server was missing the
-//! duplicate-serve dedup, the `biased` rollback-first `select!` ordering,
-//! the `StMustReply` retry loop (#869), `cursor_at_origin` genesis-EBB
-//! handling, and lagged-rollback safety (Bug J) that N2N already had (#868).
+//! ([`wrap_serialised`]) rather than an HFC-wrapped header.
 
 use std::time::Duration;
 
 use minicbor::Encoder;
-use tokio::sync::broadcast;
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
 use crate::protocol::chainsync::serve_core::ServeCore;
-use crate::protocol::chainsync::server::{BlockAnnouncement, RollbackAnnouncement};
 use crate::BlockProvider;
 
 #[cfg(test)]
@@ -51,8 +45,7 @@ fn n2c_payload_encoder(block_cbor: &[u8]) -> Result<Vec<u8>, ProtocolError> {
 /// LocalChainSync server that serves full blocks to N2C clients.
 ///
 /// A thin wrapper around the shared `ServeCore` (issue #881) — all protocol
-/// logic (cursor tracking, `MsgFindIntersect`/`MsgRequestNext` handling,
-/// rollback propagation, `StMustReply` retry loop) lives in the shared core.
+/// logic lives in the shared core.
 /// This type only supplies the N2C-specific payload encoder
 /// ([`n2c_payload_encoder`]: full `Serialised`-wrapped block, not just the
 /// header) and the `"LocalChainSync"` protocol label.
@@ -61,7 +54,7 @@ pub struct LocalChainSyncServer {
 }
 
 impl LocalChainSyncServer {
-    /// Create a new server with no cursor.
+    /// Create a new server.
     ///
     /// Draws a per-connection `StMustReply` timeout uniformly at random in
     /// `[601 s, 911 s]`, matching N2N ChainSync and Haskell's
@@ -92,20 +85,13 @@ impl LocalChainSyncServer {
         self.core.must_reply_timeout()
     }
 
-    /// Run the LocalChainSync server loop.
-    ///
-    /// Accepts a `rollback_rx` receiver to propagate chain rollbacks to N2C
-    /// clients via `MsgRollBackward`.
+    /// Run the LocalChainSync server loop with a new follower of `block_provider`'s chain.
     pub async fn run<B: BlockProvider>(
         &mut self,
         channel: &mut MuxChannel,
         block_provider: &B,
-        announcement_rx: broadcast::Receiver<BlockAnnouncement>,
-        rollback_rx: broadcast::Receiver<RollbackAnnouncement>,
     ) -> Result<(), ProtocolError> {
-        self.core
-            .run(channel, block_provider, announcement_rx, rollback_rx)
-            .await
+        self.core.run(channel, block_provider).await
     }
 }
 
@@ -118,19 +104,16 @@ impl Default for LocalChainSyncServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::chainsync::serve_core::test_support::{
-        expect_rollback, ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
-    };
-    use crate::protocol::chainsync::server::{BlockAnnouncement, RollbackAnnouncement};
+    use crate::protocol::chainsync::serve_core::test_support::{expect_rollback, TestChain};
     use crate::protocol::chainsync::{
         decode_message_n2c as decode_message, encode_message, ChainSyncMessage,
     };
-    use crate::{BlockLookupError, ServedBlock, TipInfo};
+    use crate::{BlockLookupError, ChainFollower, ServedBlock, TipInfo};
     use bytes::Bytes;
     use minicbor::Encoder;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
-    use tokio::sync::{broadcast, mpsc};
+    use tokio::sync::mpsc;
 
     // ─── Test infrastructure ─────────────────────────────────────────────────
 
@@ -146,11 +129,6 @@ mod tests {
         enc.bytes(payload).unwrap();
         buf
     }
-
-    // `MockBlockProvider` (flat, no-fork block store) is shared with the N2N
-    // ChainSync test suite via `serve_core::test_support` (issue #881) — both
-    // wirings exercise the exact same `BlockProvider` semantics against the
-    // shared `ServeCore`.
 
     /// Create a test MuxChannel with egress receiver and ingress sender.
     fn make_test_channel() -> (
@@ -175,12 +153,10 @@ mod tests {
     fn spawn_server(
         mut channel: MuxChannel,
         provider: impl BlockProvider + 'static,
-        ann_rx: broadcast::Receiver<BlockAnnouncement>,
-        rb_rx: broadcast::Receiver<RollbackAnnouncement>,
     ) -> tokio::task::JoinHandle<Result<(), ProtocolError>> {
         tokio::spawn(async move {
             let mut server = LocalChainSyncServer::new();
-            server.run(&mut channel, &provider, ann_rx, rb_rx).await
+            server.run(&mut channel, &provider).await
         })
     }
 
@@ -207,14 +183,10 @@ mod tests {
     async fn find_intersect_origin() {
         // Finding intersection at Origin should always succeed.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![(100, [0xAA; 32], make_block_cbor(&[0x01, 0x02]))],
-        };
+        let provider = TestChain::new(vec![(100, [0xAA; 32], make_block_cbor(&[0x01, 0x02]))]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         send_msg(
             &ingress_tx,
@@ -246,18 +218,14 @@ mod tests {
     async fn find_intersect_specific_block() {
         // Finding intersection at a known specific block.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0xAA])),
-                (20, [0x02; 32], make_block_cbor(&[0xBB])),
-                (30, [0x03; 32], make_block_cbor(&[0xCC])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0xAA])),
+            (20, [0x02; 32], make_block_cbor(&[0xBB])),
+            (30, [0x03; 32], make_block_cbor(&[0xCC])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // Request intersection at the second block.
         send_msg(
@@ -289,14 +257,10 @@ mod tests {
     async fn find_intersect_not_found() {
         // When no requested points exist, server responds with MsgIntersectNotFound.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))],
-        };
+        let provider = TestChain::new(vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // Request intersection at a nonexistent block.
         send_msg(
@@ -324,8 +288,11 @@ mod tests {
     /// have so ends the session.
     #[tokio::test]
     async fn a_client_gets_a_block_as_it_is_for_clients() {
-        struct Inlines(MockBlockProvider);
+        struct Inlines(TestChain);
         impl BlockProvider for Inlines {
+            fn new_follower(&self) -> Box<dyn ChainFollower> {
+                self.0.new_follower()
+            }
             fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
                 self.0.get_block(hash)
             }
@@ -338,6 +305,12 @@ mod tests {
             fn has_block(&self, hash: &[u8; 32]) -> bool {
                 self.0.has_block(hash)
             }
+            fn canonical_point_slot(
+                &self,
+                hash: &[u8; 32],
+            ) -> Result<Option<u64>, BlockLookupError> {
+                self.0.canonical_point_slot(hash)
+            }
             fn get_tip(&self) -> TipInfo {
                 self.0.get_tip()
             }
@@ -347,17 +320,21 @@ mod tests {
             ) -> Result<Option<ServedBlock>, BlockLookupError> {
                 self.0.get_next_block_after_slot(slot)
             }
+            /// Not asked for here.
+            fn range(
+                &self,
+                _: &Point,
+                _: &Point,
+            ) -> Result<Option<Box<dyn crate::BlockRange>>, BlockLookupError> {
+                Ok(None)
+            }
         }
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
-        let provider = Inlines(MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0xAA])),
-                (20, [0x02; 32], make_block_cbor(&[0xBB])),
-            ],
-        });
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let provider = Inlines(TestChain::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0xAA])),
+            (20, [0x02; 32], make_block_cbor(&[0xBB])),
+        ]));
+        let handle = spawn_server(channel, provider);
         for _ in 0..3 {
             send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         }
@@ -379,18 +356,14 @@ mod tests {
         // exists in the chain (matching Haskell findIntersect behavior — clients
         // send points in reverse order, so the first match is the best intersection).
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0xAA])),
-                (20, [0x02; 32], make_block_cbor(&[0xBB])),
-                (30, [0x03; 32], make_block_cbor(&[0xCC])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0xAA])),
+            (20, [0x02; 32], make_block_cbor(&[0xBB])),
+            (30, [0x03; 32], make_block_cbor(&[0xCC])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // Client sends points in reverse slot order (typical behavior).
         // First point (slot 30) exists, so it should be returned.
@@ -424,17 +397,13 @@ mod tests {
     async fn find_intersect_falls_through_to_later_point() {
         // When the first point doesn't exist but a later one does, use the later one.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0xAA])),
-                (20, [0x02; 32], make_block_cbor(&[0xBB])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0xAA])),
+            (20, [0x02; 32], make_block_cbor(&[0xBB])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // First point doesn't exist, second does.
         send_msg(
@@ -462,12 +431,10 @@ mod tests {
     async fn find_intersect_empty_chain() {
         // With an empty chain, only Origin should match.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider { blocks: vec![] };
+        let provider = TestChain::new(vec![]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // Specific point on empty chain → not found.
         send_msg(
@@ -491,19 +458,15 @@ mod tests {
         // After FindIntersect, RequestNext should serve the block AFTER the
         // intersection point (not the intersection block itself).
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
         let block_b_cbor = make_block_cbor(&[0xBB, 0xCC, 0xDD]);
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], vec![0xAA]),
-                (20, [0x02; 32], block_b_cbor.clone()),
-                (30, [0x03; 32], make_block_cbor(&[0xEE])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], vec![0xAA]),
+            (20, [0x02; 32], block_b_cbor.clone()),
+            (30, [0x03; 32], make_block_cbor(&[0xEE])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // Set intersection at slot 10.
         send_msg(
@@ -536,18 +499,14 @@ mod tests {
     async fn request_next_serves_sequential_blocks() {
         // After intersecting at Origin, RequestNext should serve blocks in order.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0x10])),
-                (20, [0x02; 32], make_block_cbor(&[0x20])),
-                (30, [0x03; 32], make_block_cbor(&[0x30])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0x10])),
+            (20, [0x02; 32], make_block_cbor(&[0x20])),
+            (30, [0x03; 32], make_block_cbor(&[0x30])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // Intersect at Origin.
         send_msg(
@@ -585,15 +544,11 @@ mod tests {
         // LocalChainSync (N2C) must send full block CBOR, not just the header.
         // This is the key difference from N2N ChainSync.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
         let full_block = make_block_cbor(&[0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE]);
-        let provider = MockBlockProvider {
-            blocks: vec![(10, [0x01; 32], full_block.clone())],
-        };
+        let provider = TestChain::new(vec![(10, [0x01; 32], full_block.clone())]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         send_msg(
             &ingress_tx,
@@ -625,17 +580,13 @@ mod tests {
     async fn request_next_tip_info_matches_provider() {
         // The tip info in MsgRollForward must match the provider's current tip.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0xAA])),
-                (20, [0x02; 32], make_block_cbor(&[0xBB])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0xAA])),
+            (20, [0x02; 32], make_block_cbor(&[0xBB])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         send_msg(
             &ingress_tx,
@@ -669,16 +620,13 @@ mod tests {
     #[tokio::test]
     async fn request_next_at_tip_sends_await_reply() {
         // When there are no more blocks to serve, the server sends MsgAwaitReply,
-        // then waits for a block announcement or rollback.
+        // then waits for the chain to change.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))],
-        };
+        let provider = TestChain::new(vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let chain = provider.clone();
+        let handle = spawn_server(channel, provider);
 
         send_msg(
             &ingress_tx,
@@ -701,25 +649,9 @@ mod tests {
             "expected MsgAwaitReply at tip, got {msg:?}"
         );
 
-        // Fire a SPURIOUS announcement — the provider does not actually have
-        // this block, so `try_serve_next_block` finds nothing to serve.
-        //
-        // #869 fix: this must NOT cause the server to return without a
-        // reply.  Per the Ouroboros ChainSync state machine, the client is
-        // in StMustReply and will never send another MsgRequestNext, so a
-        // silent return would wedge the connection.  Before the shared-core
-        // extraction, N2C's `select!` was NOT looped and returned
-        // immediately here — this test used to rely on that bug to
-        // terminate; now it asserts the fixed behaviour (no reply, no
-        // early return) and aborts the task to clean up rather than
-        // waiting on a `handle.await` that would never resolve.
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 20,
-                hash: [0x02; 32],
-                block_number: 2,
-            })
-            .unwrap();
+        // A SPURIOUS wake: nothing new is on the chain. The client is in StMustReply and will
+        // not ask again, so the server must neither answer nor return (#869).
+        chain.wake();
 
         assert!(
             tokio::time::timeout(Duration::from_millis(200), egress_rx.recv())
@@ -732,69 +664,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn request_next_announcement_serves_new_block() {
-        // When waiting at tip and a block announcement arrives for a block
-        // that the provider has, the server should send MsgRollForward.
+    async fn request_next_serves_a_block_that_comes_while_it_waits() {
+        // When waiting at the tip and the chain gets a block, the server sends
+        // MsgRollForward.
 
-        // Use a mutable provider so we can add a block after the server starts.
-        type BlockList = Vec<(u64, [u8; 32], Vec<u8>)>;
-        struct ArcBlockProvider {
-            blocks: Arc<std::sync::Mutex<BlockList>>,
-        }
-        impl BlockProvider for ArcBlockProvider {
-            fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
-                self.blocks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(_, h, _)| h == hash)
-                    .map(|(_, _, c)| c.clone())
-            }
-            fn has_block(&self, hash: &[u8; 32]) -> bool {
-                self.blocks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(_, h, _)| h == hash)
-            }
-            fn get_tip(&self) -> TipInfo {
-                let b = self.blocks.lock().unwrap();
-                b.last()
-                    .map(|(s, h, _)| TipInfo {
-                        slot: *s,
-                        hash: *h,
-                        block_number: b.len() as u64,
-                    })
-                    .unwrap_or(TipInfo {
-                        slot: 0,
-                        hash: [0; 32],
-                        block_number: 0,
-                    })
-            }
-            fn get_next_block_after_slot(
-                &self,
-                after_slot: u64,
-            ) -> Result<Option<ServedBlock>, BlockLookupError> {
-                Ok(self
-                    .blocks
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(s, _, _)| *s > after_slot)
-                    .cloned())
-            }
-        }
-
-        let blocks = Arc::new(std::sync::Mutex::new(vec![(
-            10u64,
-            [0x01u8; 32],
-            make_block_cbor(&[0xAA]),
-        )]));
-        let blocks_ref = blocks.clone();
-        let provider = ArcBlockProvider { blocks };
-
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))]);
+        let chain = provider.clone();
 
         let (egress_tx, mut egress_rx) = mpsc::channel(64);
         let (ingress_tx, ingress_rx) = mpsc::channel(64);
@@ -807,12 +682,9 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
 
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
-
         let handle = tokio::spawn(async move {
             let mut server = LocalChainSyncServer::new();
-            server.run(&mut channel, &provider, ann_rx, rb_rx).await
+            server.run(&mut channel, &provider).await
         });
 
         // Intersect at Origin.
@@ -834,19 +706,9 @@ mod tests {
         let msg = recv_msg(&mut egress_rx).await;
         assert!(matches!(msg, ChainSyncMessage::MsgAwaitReply));
 
-        // Add a new block and announce it.
+        // Add a new block.
         let new_block_cbor = make_block_cbor(&[0xBB, 0xCC]);
-        blocks_ref
-            .lock()
-            .unwrap()
-            .push((20, [0x02; 32], new_block_cbor.clone()));
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 20,
-                hash: [0x02; 32],
-                block_number: 2,
-            })
-            .unwrap();
+        chain.push((20, [0x02; 32], new_block_cbor.clone()));
 
         // Server should respond with MsgRollForward for the new block.
         let msg = recv_msg(&mut egress_rx).await;
@@ -868,17 +730,15 @@ mod tests {
         // When a rollback occurs to a point before the cursor, the server must
         // send MsgRollBackward and rewind its cursor.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MutableMockBlockProvider::new(vec![
+        let provider = TestChain::new(vec![
             (10, [0x01; 32], make_block_cbor(&[0x10])),
             (20, [0x02; 32], make_block_cbor(&[0x20])),
             (30, [0x03; 32], make_block_cbor(&[0x30])),
         ]);
-        let blocks = provider.blocks.clone();
+        let chain = provider.clone();
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         // Intersect at Origin and serve all 3 blocks.
         send_msg(
@@ -897,14 +757,7 @@ mod tests {
         }
 
         // Cursor is now at slot 30. Rollback to slot 10.
-        blocks.lock().unwrap().truncate(1);
-        rb_tx
-            .send(RollbackAnnouncement {
-                slot: 10,
-                hash: [0x01; 32],
-                dropped: [[0x02; 32], [0x03; 32]].into(),
-            })
-            .unwrap();
+        chain.switch(Point::Specific(10, [0x01; 32]), vec![]);
 
         // Next RequestNext should yield MsgRollBackward.
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
@@ -924,14 +777,11 @@ mod tests {
     async fn rollback_to_origin() {
         // Rollback to slot 0 with zero hash should produce MsgRollBackward(Origin).
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider =
-            MutableMockBlockProvider::new(vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))]);
-        let blocks = provider.blocks.clone();
+        let provider = TestChain::new(vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))]);
+        let chain = provider.clone();
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         send_msg(
             &ingress_tx,
@@ -947,14 +797,7 @@ mod tests {
         let _ = recv_msg(&mut egress_rx).await;
 
         // Rollback to origin.
-        blocks.lock().unwrap().clear();
-        rb_tx
-            .send(RollbackAnnouncement {
-                slot: 0,
-                hash: [0u8; 32],
-                dropped: [[0x01; 32]].into(),
-            })
-            .unwrap();
+        chain.switch(Point::Origin, vec![]);
 
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let msg = recv_msg(&mut egress_rx).await;
@@ -978,18 +821,15 @@ mod tests {
         // If the rollback point is ahead of the cursor, no MsgRollBackward should
         // be sent — the client hasn't seen the rolled-back blocks.
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0x10])),
-                (20, [0x02; 32], make_block_cbor(&[0x20])),
-                (30, [0x03; 32], make_block_cbor(&[0x30])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0x10])),
+            (20, [0x02; 32], make_block_cbor(&[0x20])),
+            (30, [0x03; 32], make_block_cbor(&[0x30])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let chain = provider.clone();
+        let handle = spawn_server(channel, provider);
 
         send_msg(
             &ingress_tx,
@@ -1005,13 +845,7 @@ mod tests {
         let _ = recv_msg(&mut egress_rx).await;
 
         // Rollback to slot 20 (ahead of cursor at slot 10).
-        rb_tx
-            .send(RollbackAnnouncement {
-                slot: 20,
-                hash: [0x02; 32],
-                dropped: [[0x03; 32]].into(),
-            })
-            .unwrap();
+        chain.switch(Point::Specific(20, [0x02; 32]), vec![]);
 
         // Should get MsgRollForward for block at slot 20, not MsgRollBackward.
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
@@ -1030,35 +864,14 @@ mod tests {
     #[tokio::test]
     async fn msg_done_terminates_server_cleanly() {
         let (channel, _egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider { blocks: vec![] };
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let provider = TestChain::new(vec![]);
+        let handle = spawn_server(channel, provider);
 
         send_msg(&ingress_tx, &ChainSyncMessage::MsgDone).await;
         let result = handle.await.unwrap();
         assert!(result.is_ok(), "MsgDone should terminate server cleanly");
     }
-
-    // ─── Default impl test ───────────────────────────────────────────────────
-
-    #[test]
-    fn default_creates_zero_cursor() {
-        let server = LocalChainSyncServer::default();
-        assert_eq!(server.core.cursor_slot, 0);
-        assert_eq!(server.core.cursor_hash, [0; 32]);
-    }
-
-    // ─── #868: N2C now exercises the shared ServeCore — parity with N2N ──────
-    //
-    // Before the shared-core extraction (#881), `LocalChainSyncServer` had its
-    // own hand-rolled `handle_request_next` that was missing several fixes
-    // already present in N2N `ChainSyncServer`: cursor revalidation after a
-    // fork switch (Bug J), `cursor_at_origin` genesis-EBB handling, and the
-    // `StMustReply` retry loop (#869) / timeout arm.  These tests drive the
-    // N2C wiring through the same scenarios as the N2N test suite in
-    // `chainsync::server` and assert identical protocol-level behaviour.
 
     /// #868 parity with N2N's `fork_switch_to_lower_slot_chain_sends_rollback_then_serves_new_blocks`
     /// (Bug J): after a fork switch displaces the follower cursor's block,
@@ -1067,36 +880,24 @@ mod tests {
     /// including blocks at slots at or below the old cursor slot.
     #[tokio::test]
     async fn fork_switch_sends_rollback_then_serves_new_blocks() {
-        let provider = ForkAwareMockProvider::new();
-        let genesis = [0u8; 32];
+        let provider = TestChain::new(vec![]);
         let a_hash = [0x0A; 32];
         let b_hash = [0x0B; 32];
         let c_hash = [0x0C; 32];
         let d_hash = [0x0D; 32];
 
         // Original chain: A@10 → B@20 → C@30 → D@40.
-        provider.push_on_chain(10, a_hash, genesis, 1, make_block_cbor(&[0xA1]));
-        provider.push_on_chain(20, b_hash, a_hash, 2, make_block_cbor(&[0xB1]));
-        provider.push_on_chain(30, c_hash, b_hash, 3, make_block_cbor(&[0xC1]));
-        provider.push_on_chain(40, d_hash, c_hash, 4, make_block_cbor(&[0xD1]));
+        provider.push((10, a_hash, make_block_cbor(&[0xA1])));
+        provider.push((20, b_hash, make_block_cbor(&[0xB1])));
+        provider.push((30, c_hash, make_block_cbor(&[0xC1])));
+        provider.push((40, d_hash, make_block_cbor(&[0xD1])));
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel::<BlockAnnouncement>(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
         let mut server = LocalChainSyncServer::new();
         let handle = {
-            let provider_handle = ForkAwareMockProvider {
-                chain: provider.chain.clone(),
-                store: provider.store.clone(),
-            };
-            tokio::spawn(async move {
-                server
-                    .run(&mut channel, &provider_handle, ann_rx, rb_rx)
-                    .await
-            })
+            let served = provider.clone();
+            tokio::spawn(async move { server.run(&mut channel, &served).await })
         };
 
         // Intersect at origin and serve A, B, C, D.
@@ -1121,19 +922,15 @@ mod tests {
         let y_hash = [0x2A; 32];
         let z_hash = [0x3A; 32];
         let w_hash = [0x4A; 32];
-        provider.put_fork(15, x_hash, a_hash, 2, make_block_cbor(&[0xAA]));
-        provider.put_fork(25, y_hash, x_hash, 3, make_block_cbor(&[0xBB]));
-        provider.put_fork(35, z_hash, y_hash, 4, make_block_cbor(&[0xCC]));
-        provider.put_fork(50, w_hash, z_hash, 5, make_block_cbor(&[0xDD]));
-        provider.replace_chain(vec![a_hash, x_hash, y_hash, z_hash, w_hash]);
-
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 50,
-                hash: w_hash,
-                block_number: 5,
-            })
-            .unwrap();
+        provider.switch(
+            Point::Specific(10, a_hash),
+            vec![
+                (15, x_hash, make_block_cbor(&[0xAA])),
+                (25, y_hash, make_block_cbor(&[0xBB])),
+                (35, z_hash, make_block_cbor(&[0xCC])),
+                (50, w_hash, make_block_cbor(&[0xDD])),
+            ],
+        );
 
         let msg = recv_msg_after(&ingress_tx, &mut egress_rx).await;
         match msg {
@@ -1170,18 +967,14 @@ mod tests {
     #[tokio::test]
     async fn genesis_block_at_slot_zero_served_from_origin() {
         let (channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
 
         let ebb_cbor = make_block_cbor(&[0xEB]);
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (0, [0xEB; 32], ebb_cbor.clone()),
-                (1, [0x01; 32], make_block_cbor(&[0x01])),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (0, [0xEB; 32], ebb_cbor.clone()),
+            (1, [0x01; 32], make_block_cbor(&[0x01])),
+        ]);
 
-        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        let handle = spawn_server(channel, provider);
 
         send_msg(
             &ingress_tx,
@@ -1224,7 +1017,7 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
-    /// #868 parity with N2N's `spurious_announcement_wake_does_not_return_agency_without_reply`
+    /// #868 parity with N2N's `spurious_wake_does_not_return_agency_without_reply`
     /// (#869): once `MsgAwaitReply` has been sent, a spurious wake with
     /// nothing new to serve must not cause the server to return without a
     /// reply — and the periodic `StMustReply` timeout re-poll (which N2C
@@ -1233,19 +1026,14 @@ mod tests {
     #[tokio::test]
     async fn idle_timeout_repolls_and_eventually_serves() {
         let block_a = make_block_cbor(&[0x0A]);
-        let provider = MutableMockBlockProvider::new(vec![(10, [0x01; 32], block_a)]);
-        let blocks_ref = provider.blocks.clone();
+        let provider = TestChain::new(vec![(10, [0x01; 32], block_a)]);
+        let chain = provider.clone();
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel::<BlockAnnouncement>(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
         // Pin a short StMustReply timeout so the timeout arm fires quickly.
         let mut server = LocalChainSyncServer::new_with_timeout(Duration::from_millis(100));
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         send_msg(
             &ingress_tx,
@@ -1274,10 +1062,9 @@ mod tests {
             "server must not send anything while there is still nothing new to serve"
         );
 
-        // Now push a genuine block — no announcement this time, proving the
-        // timeout re-poll (not just the announcement wake) picks it up.
+        // Now push a genuine block that wakes nobody: the timeout finds it.
         let block_b = make_block_cbor(&[0x0B]);
-        blocks_ref.lock().unwrap().push((20, [0x02; 32], block_b));
+        chain.push_unnoticed((20, [0x02; 32], block_b));
 
         let (_, _, resp) = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
             .await

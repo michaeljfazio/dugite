@@ -8,7 +8,9 @@
 //! This design matches Haskell cardano-node's storage architecture and
 //! eliminates the need for snapshot-based persistence of block data.
 
+mod range;
 mod visible;
+pub use range::VisibleRange;
 pub use visible::{ChainUpdate, StoredBlock};
 
 use dugite_primitives::block::{Point, Tip};

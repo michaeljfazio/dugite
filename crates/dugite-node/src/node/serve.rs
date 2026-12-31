@@ -9,88 +9,144 @@ use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
 use dugite_ledger::utxo_store::UtxoReadView;
 use dugite_ledger::LedgerState;
 use dugite_network::{
-    BlockLookupError, BlockProvider, MempoolCharge, ServedBlock, TipInfo, TxValidationError,
-    TxValidator, UtxoQueryProvider, UtxoSnapshot, UtxoViewPoint,
+    codec, BlockLookupError, BlockProvider, BlockRange, ChainFollower, ChainUpdate, Intersection,
+    MempoolCharge, ServedBlock, TipInfo, TxValidationError, TxValidator, UtxoQueryProvider,
+    UtxoSnapshot, UtxoViewPoint,
 };
+use dugite_primitives::block::Point;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
 use dugite_storage::chain_db::ChainDBError;
-use dugite_storage::SharedChainDb;
+use dugite_storage::{ChainDB, Follower, SharedChainDb, StoredBlock, VisibleRange};
 
 // ─── ChainDBBlockProvider ────────────────────────────────────────────────────
 
-/// Provides block data from ChainDB for the N2N server.
+/// The visible chain of a ChainDB, as peers and local clients are served it. A block that the
+/// ledger has not validated yet is not on it, nor is one on a fork.
 pub(crate) struct ChainDBBlockProvider {
     pub chain_db: Arc<SharedChainDb>,
 }
 
-/// The answer of a ChainDB lookup in the form the servers use.
-fn served_block(
-    found: Result<Option<(dugite_primitives::time::SlotNo, Hash32, Vec<u8>)>, ChainDBError>,
-) -> Result<Option<ServedBlock>, BlockLookupError> {
-    match found {
-        Ok(next) => Ok(next.map(|(slot, hash, cbor)| (slot.0, *hash.as_bytes(), cbor))),
-        Err(e) => Err(BlockLookupError(e.to_string())),
+fn unreadable(e: ChainDBError) -> BlockLookupError {
+    BlockLookupError(e.to_string())
+}
+
+fn served((slot, hash, cbor): StoredBlock) -> ServedBlock {
+    (slot.0, *hash.as_bytes(), cbor)
+}
+
+fn to_wire(point: &Point) -> codec::Point {
+    match point {
+        Point::Specific(slot, hash) if !point.denotes_origin() => {
+            codec::Point::Specific(slot.0, *hash.as_bytes())
+        }
+        _ => codec::Point::Origin,
+    }
+}
+
+fn from_wire(point: &codec::Point) -> Point {
+    match point {
+        codec::Point::Specific(slot, hash) => {
+            Point::Specific(SlotNo(*slot), Hash32::from_bytes(*hash))
+        }
+        codec::Point::Origin => Point::Origin,
+    }
+}
+
+fn wire_tip(db: &ChainDB) -> TipInfo {
+    let tip = db.visible_tip_info();
+    TipInfo {
+        slot: tip.point.slot().map_or(0, |slot| slot.0),
+        hash: tip.point.hash().map_or([0; 32], |hash| *hash.as_bytes()),
+        block_number: tip.block_number.0,
+    }
+}
+
+/// Read the ChainDB from a task of the runtime. The servers' traits are not async, and a read
+/// can go to the disk.
+fn reading<T>(chain_db: &SharedChainDb, read: impl FnOnce(&ChainDB) -> T) -> T {
+    tokio::task::block_in_place(|| read(&chain_db.blocking_read()))
+}
+
+/// A peer or client on the visible chain, see `ChainDB::instruction`.
+struct ServedFollower {
+    chain_db: Arc<SharedChainDb>,
+    at: Follower,
+}
+
+impl ChainFollower for ServedFollower {
+    fn instruction(&mut self) -> Result<Option<(ChainUpdate, TipInfo)>, BlockLookupError> {
+        reading(&self.chain_db, |db| {
+            let next = db.instruction(&mut self.at).map_err(unreadable)?;
+            Ok(next.map(|next| {
+                let update = match next {
+                    dugite_storage::ChainUpdate::RollBack(to) => {
+                        ChainUpdate::RollBack(to_wire(&to))
+                    }
+                    dugite_storage::ChainUpdate::AddBlock(block) => {
+                        ChainUpdate::AddBlock(served(block))
+                    }
+                };
+                (update, wire_tip(db))
+            }))
+        })
+    }
+
+    fn follow_from(&mut self, point: &codec::Point) -> Result<Intersection, BlockLookupError> {
+        let point = from_wire(point);
+        reading(&self.chain_db, |db| {
+            if db.follow_from(&mut self.at, &point).map_err(unreadable)? {
+                return Ok(Intersection::Found);
+            }
+            let block = match point.hash() {
+                Some(hash) => db.visible_slot_of(hash).map_err(unreadable)?,
+                None => None,
+            };
+            Ok(block.map_or(Intersection::NotOnChain, |slot| {
+                Intersection::InAnotherSlot(slot.0)
+            }))
+        })
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.at.changes()
     }
 }
 
 impl BlockProvider for ChainDBBlockProvider {
-    fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
-        let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            db.get_block(&block_hash).ok().flatten()
+    fn new_follower(&self) -> Box<dyn ChainFollower> {
+        Box::new(ServedFollower {
+            chain_db: self.chain_db.clone(),
+            at: reading(&self.chain_db, |db| db.followers().follow()),
         })
+    }
+
+    fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+        let hash = Hash32::from_bytes(*hash);
+        reading(&self.chain_db, |db| db.visible_block(&hash).ok().flatten())
     }
 
     fn for_clients(&self, block: Vec<u8>) -> Result<Vec<u8>, BlockLookupError> {
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            let block = db.for_clients(block);
-            block.map_err(|e| BlockLookupError(e.to_string()))
-        })
+        reading(&self.chain_db, |db| db.for_clients(block)).map_err(unreadable)
     }
 
     fn has_block(&self, hash: &[u8; 32]) -> bool {
-        let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            db.has_block(&block_hash)
-        })
+        let slot = self.canonical_point_slot(hash);
+        slot.is_ok_and(|slot| slot.is_some())
     }
 
     fn get_tip(&self) -> TipInfo {
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            let tip = db.get_tip();
-            let slot = tip.point.slot().map(|s| s.0).unwrap_or(0);
-            let hash = tip
-                .point
-                .hash()
-                .map(|h| {
-                    let bytes: &[u8] = h.as_ref();
-                    let mut arr = [0u8; 32];
-                    arr.copy_from_slice(bytes);
-                    arr
-                })
-                .unwrap_or([0u8; 32]);
-            let block_no = tip.block_number.0;
-            TipInfo {
-                slot,
-                hash,
-                block_number: block_no,
-            }
-        })
+        reading(&self.chain_db, wire_tip)
     }
 
     fn get_next_block_after_slot(
         &self,
         after_slot: u64,
     ) -> Result<Option<ServedBlock>, BlockLookupError> {
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            let slot = dugite_primitives::time::SlotNo(after_slot);
-            served_block(db.get_next_block_after_slot(slot))
-        })
+        match after_slot.checked_add(1) {
+            Some(slot) => self.get_block_at_or_after_slot(slot),
+            None => Ok(None),
+        }
     }
 
     fn get_next_block_after_point(
@@ -98,129 +154,53 @@ impl BlockProvider for ChainDBBlockProvider {
         slot: u64,
         hash: &[u8; 32],
     ) -> Result<Option<ServedBlock>, BlockLookupError> {
-        let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            served_block(
-                db.get_next_block_after_point(dugite_primitives::time::SlotNo(slot), &block_hash),
-            )
-        })
-    }
-
-    fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
-        let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            db.is_on_chain(&block_hash)
-        })
+        let at = Point::Specific(SlotNo(slot), Hash32::from_bytes(*hash));
+        let next = reading(&self.chain_db, |db| db.next_visible(&at));
+        Ok(next.map_err(unreadable)?.map(served))
     }
 
     fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
-        let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            match db.canonical_point_slot(&block_hash) {
-                Ok(slot) => Ok(slot.map(|s| s.0)),
-                Err(e) => Err(BlockLookupError(e.to_string())),
-            }
-        })
-    }
-
-    fn find_chain_ancestor(&self, start_hash: &[u8; 32]) -> Option<(u64, [u8; 32], u64)> {
-        let block_hash = dugite_primitives::hash::Hash32::from_bytes(*start_hash);
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            match db.find_chain_ancestor(&block_hash) {
-                Some((slot, h, bn)) => Some((slot.0, *h.as_bytes(), bn.0)),
-                // Nothing is immutable yet, so a stored branch that does not meet
-                // the chain at a block meets it at genesis.
-                None if db.get_immutable_tip_point().is_none() && db.has_block(&block_hash) => {
-                    Some((0, [0; 32], 0))
-                }
-                None => None,
-            }
-        })
+        let hash = Hash32::from_bytes(*hash);
+        let slot = reading(&self.chain_db, |db| db.visible_slot_of(&hash));
+        Ok(slot.map_err(unreadable)?.map(|slot| slot.0))
     }
 
     fn get_block_at_or_after_slot(
         &self,
         slot: u64,
     ) -> Result<Option<ServedBlock>, BlockLookupError> {
-        tokio::task::block_in_place(|| {
-            let db = self.chain_db.blocking_read();
-            let slot_no = dugite_primitives::time::SlotNo(slot);
-            served_block(db.get_block_at_or_after_slot(slot_no))
-        })
+        let next = reading(&self.chain_db, |db| db.visible_at_or_after(SlotNo(slot)));
+        Ok(next.map_err(unreadable)?.map(served))
     }
 
-    /// Collect blocks in [`from_slot`, `to_slot`] with chunked lock acquisition.
-    ///
-    /// # Why this override is critical
-    ///
-    /// The default trait implementation calls `get_next_block_after_slot()` in a
-    /// loop, each of which does `block_in_place(|| chain_db.blocking_read())`.
-    /// For a batch of N blocks that means N separate lock-acquire/release cycles —
-    /// each one parks the calling tokio worker thread until the lock is available.
-    /// When `ChainSelQueue` holds `chain_db.write()` during block storage, all N
-    /// parked threads stack up and starve the async worker pool, freezing the
-    /// metrics endpoint and slowing the main run loop.
-    ///
-    /// # Chunked locking strategy
-    ///
-    /// We do NOT hold the lock for the entire batch because
-    /// `ImmutableDB::get_next_block_after_slot()` performs synchronous disk I/O
-    /// (reads `.secondary` index + `.chunk` data files).  Holding the read lock
-    /// for 2000 sequential disk reads would block `ChainSelQueue.write()` for
-    /// seconds and stall the main sync loop.
-    ///
-    /// Instead, we acquire the read lock in chunks of `BATCH_CHUNK_SIZE` blocks.
-    /// This reduces lock overhead by ~50× compared to per-block locking while
-    /// keeping the critical section short enough (≈50 disk reads ≈ a few ms)
-    /// for the writer to make progress between chunks.
-    fn get_blocks_in_range(
+    fn range(
         &self,
-        from_slot: u64,
-        to_slot: u64,
-        limit: usize,
-    ) -> Result<Vec<ServedBlock>, BlockLookupError> {
-        /// Number of blocks to collect per lock acquisition.  Each block read
-        /// may hit disk (ImmutableDB), so keep this small enough that the
-        /// ChainSelQueue writer is never starved for more than a few ms.
-        const BATCH_CHUNK_SIZE: usize = 50;
+        from: &codec::Point,
+        to: &codec::Point,
+    ) -> Result<Option<Box<dyn BlockRange>>, BlockLookupError> {
+        let (from, to) = (from_wire(from), from_wire(to));
+        let range = reading(&self.chain_db, |db| db.visible_range(&from, &to));
+        Ok(range.map_err(unreadable)?.map(|left| {
+            let chain_db = self.chain_db.clone();
+            Box::new(ServedRange { chain_db, left }) as Box<dyn BlockRange>
+        }))
+    }
+}
 
-        tokio::task::block_in_place(|| {
-            let mut blocks = Vec::new();
-            // Point cursor (slot, hash) of the last collected block.  A Byron
-            // EBB shares its absolute slot with the first main block of the
-            // epoch, so iteration must step by point — a slot cursor would
-            // skip the same-slot main block after collecting the EBB.
-            let mut cursor: Option<(u64, [u8; 32])> = None;
+/// A range that a peer asked for, see `ChainDB::visible_range`.
+struct ServedRange {
+    chain_db: Arc<SharedChainDb>,
+    left: VisibleRange,
+}
 
-            while blocks.len() < limit {
-                // Acquire the read lock for a chunk of blocks.
-                let db = self.chain_db.blocking_read();
-                let chunk_limit = BATCH_CHUNK_SIZE.min(limit - blocks.len());
-
-                for _ in 0..chunk_limit {
-                    let result = match cursor {
-                        None => db
-                            .get_block_at_or_after_slot(dugite_primitives::time::SlotNo(from_slot)),
-                        Some((slot, hash)) => db.get_next_block_after_point(
-                            dugite_primitives::time::SlotNo(slot),
-                            &Hash32::from_bytes(hash),
-                        ),
-                    };
-                    match served_block(result)? {
-                        Some((slot, hash, cbor)) if slot <= to_slot => {
-                            cursor = Some((slot, hash));
-                            blocks.push((slot, hash, cbor));
-                        }
-                        _ => return Ok(blocks), // No more blocks — done
-                    }
-                }
-                // Read lock dropped here; ChainSelQueue writer can proceed.
-            }
-            Ok(blocks)
+impl BlockRange for ServedRange {
+    /// One lock for all of them: once per block would park this thread as often.
+    fn next_blocks(&mut self, limit: usize) -> Result<Vec<ServedBlock>, BlockLookupError> {
+        reading(&self.chain_db, |db| {
+            let next = std::iter::from_fn(|| db.next_in(&mut self.left).transpose());
+            next.take(limit)
+                .map(|block| block.map(served).map_err(unreadable))
+                .collect()
         })
     }
 }

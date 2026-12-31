@@ -16,6 +16,8 @@ pub mod loe_trim;
 mod praos_fixtures;
 pub mod progress;
 #[cfg(test)]
+mod range_tests;
+#[cfg(test)]
 mod read_only_tests;
 pub mod stop;
 #[cfg(test)]
@@ -31,6 +33,7 @@ mod write_failure_tests;
 
 pub use chain_db::{
     BlocksBack, CertifyingBlock, ChainDB, ChainUpdate, ChangingChainDb, SharedChainDb, StoredBlock,
+    VisibleRange,
 };
 pub use chain_sel_queue::{
     AddBlockResult, ChainSelHandle, ChainSelMessage, FailedSwitch, InvalidBlockCache, InvalidCause,

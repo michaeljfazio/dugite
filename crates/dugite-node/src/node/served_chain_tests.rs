@@ -16,7 +16,7 @@ use dugite_storage::config::ImmutableConfig;
 use dugite_storage::{ChainDB, SharedChainDb};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::bytes::Bytes;
 
 const BYRON_EPOCH_SLOTS: u64 = 21_600;
@@ -51,8 +51,6 @@ impl Peer {
 
 struct ChainSyncPeer {
     peer: Peer,
-    _announce: broadcast::Sender<dugite_network::BlockAnnouncement>,
-    _rollback: broadcast::Sender<dugite_network::RollbackAnnouncement>,
 }
 
 impl ChainSyncPeer {
@@ -61,18 +59,8 @@ impl ChainSyncPeer {
         let provider = ChainDBBlockProvider {
             chain_db: chain_db.clone(),
         };
-        let (_announce, announced) = broadcast::channel(4);
-        let (_rollback, rolled_back) = broadcast::channel(4);
-        tokio::spawn(async move {
-            ChainSyncServer::new()
-                .run(&mut ours, &provider, announced, rolled_back)
-                .await
-        });
-        Self {
-            peer,
-            _announce,
-            _rollback,
-        }
+        tokio::spawn(async move { ChainSyncServer::new().run(&mut ours, &provider).await });
+        Self { peer }
     }
 
     async fn ask(&mut self, message: ChainSyncMessage) -> ChainSyncMessage {
@@ -190,6 +178,7 @@ async fn a_peer_syncs_byron_from_us() {
             assert_eq!(db.shown().flush_to_immutable().unwrap(), 46 - K as u64);
             db.persist().unwrap();
         }
+        db.shown();
         let db = Arc::new(SharedChainDb::new(db));
         let case = format!("first slot {first_slot}, flushed {flushed}");
 
@@ -257,9 +246,8 @@ async fn a_chain_without_a_block_has_its_tip_at_the_origin() {
     for tip in [vec![0x82, 0x80, 0x00], block_0] {
         let with_block = tip.len() > 3;
         if with_block {
+            let mut db = db.write().await;
             assert!(db
-                .write()
-                .await
                 .add_block(
                     *block.hash(),
                     block.slot(),
@@ -268,6 +256,7 @@ async fn a_chain_without_a_block_has_its_tip_at_the_origin() {
                     ebb.clone(),
                 )
                 .unwrap());
+            db.shown();
         }
         let mut peer = ChainSyncPeer::new(&db);
         let elsewhere = ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(9, [9; 32])]);
@@ -351,6 +340,7 @@ async fn a_range_is_served_from_our_chain_only() {
             assert!(!add(&mut db, b), "a fork");
         }
         db.switch_to_fork(&new[3].hash(), false).expect("a switch");
+        db.shown();
         assert!(
             db.has_block(&old[9].hash()),
             "the old chain is still stored"

@@ -876,15 +876,14 @@ pub(crate) enum PeerFailureKind {
     Ended(ChainSyncClientResult),
 }
 
-use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
 
 use dugite_network::error::ProtocolError;
 use dugite_network::log_for_peer;
 use dugite_network::peer::governor::GovernorAction;
 use dugite_network::protocol::leios_fetch::client::Request as LeiosRequest;
-use dugite_network::RollbackAnnouncement;
-use dugite_network::{BlockAnnouncement, TxValidator};
+use dugite_network::TxValidator;
 
 use dugite_mempool::Mempool;
 use dugite_network::{TxIdAndSize, TxSource, TxWindow};
@@ -1697,9 +1696,6 @@ pub struct ConnectionLifecycleManager {
     /// Channel for BlockFetch tasks to send downloaded blocks to the main run loop.
     fetched_blocks_tx: mpsc::Sender<FetchedBlock>,
 
-    /// Broadcast channel for announcing new blocks to N2N ChainSync servers.
-    block_announcement_tx: broadcast::Sender<BlockAnnouncement>,
-
     /// Shared ChainDB — protocol tasks read chain state for intersection finding.
     chain_db: Arc<SharedChainDb>,
 
@@ -1883,9 +1879,6 @@ pub struct ConnectionLifecycleManager {
     /// Shared block provider for server protocols (ChainSync server, BlockFetch server).
     block_provider: Arc<ChainDBBlockProvider>,
 
-    /// Broadcast sender for rollback announcements to ChainSync servers.
-    rollback_announcement_tx: broadcast::Sender<RollbackAnnouncement>,
-
     /// Shared peer manager for PeerSharing server to query connected peers.
     peer_manager_for_servers: Arc<RwLock<NodePeerManager>>,
 
@@ -2009,7 +2002,6 @@ impl ConnectionLifecycleManager {
     /// * `connect_timeout` — TCP connect timeout for outbound connections
     /// * `candidate_chains` — Shared map for ChainSync -> BlockFetch coordination
     /// * `fetched_blocks_tx` — Channel for BlockFetch tasks to send blocks to the run loop
-    /// * `block_announcement_tx` — Broadcast channel for block announcements
     /// * `chain_db` — Shared ChainDB reference
     /// * `byron_epoch_length` — Byron epoch length in slots
     /// * `security_param` — Ouroboros k (rollback limit); 2160 mainnet, 432 preview
@@ -2020,7 +2012,6 @@ impl ConnectionLifecycleManager {
     /// * `keepalive_rtt_tx` — Channel for KeepAlive tasks to report per-pong RTT
     /// * `gsm_event_tx` — GSM event sender for ChainSync tasks
     /// * `block_provider` — Shared block provider for server protocols
-    /// * `rollback_announcement_tx` — Broadcast sender for rollback announcements
     /// * `peer_manager_for_servers` — Shared peer manager for PeerSharing server
     /// * `tx_validator` — Tx validator for N2N TxSubmission2 admission (Phase-1 + Phase-2)
     #[allow(clippy::too_many_arguments)]
@@ -2030,7 +2021,6 @@ impl ConnectionLifecycleManager {
         connect_timeout: Duration,
         candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
         fetched_blocks_tx: mpsc::Sender<FetchedBlock>,
-        block_announcement_tx: broadcast::Sender<BlockAnnouncement>,
         chain_db: Arc<SharedChainDb>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
         ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
@@ -2051,7 +2041,6 @@ impl ConnectionLifecycleManager {
         historicity_cutoff_secs: Option<u64>,
         csj: Option<Arc<crate::csj::CsjRegistry>>,
         block_provider: Arc<ChainDBBlockProvider>,
-        rollback_announcement_tx: broadcast::Sender<RollbackAnnouncement>,
         peer_manager_for_servers: Arc<RwLock<NodePeerManager>>,
         tx_validator: Arc<dyn TxValidator>,
         blockfetch_max_range: usize,
@@ -2064,7 +2053,6 @@ impl ConnectionLifecycleManager {
             connect_timeout,
             candidate_chains,
             fetched_blocks_tx,
-            block_announcement_tx,
             chain_db,
             ledger_can_reach_origin,
             ingestion_paused,
@@ -2102,7 +2090,6 @@ impl ConnectionLifecycleManager {
             historicity_cutoff_secs,
             csj,
             block_provider,
-            rollback_announcement_tx,
             peer_manager_for_servers,
             local_listen_addr: None,
             inbound: InboundConnections::default(),
@@ -5636,29 +5623,18 @@ impl ConnectionLifecycleManager {
 
     /// Create the ChainSync server task closure.
     ///
-    /// Subscribes to block announcements and rollback announcements, then runs
-    /// the ChainSync server loop — streaming blocks to downstream peers as
+    /// Runs the ChainSync server loop — streaming blocks to downstream peers as
     /// they are produced or relayed.
     fn make_chainsync_server_task(&self, addr: SocketAddr) -> ServerProtocolTaskFn {
         let block_provider = self.block_provider.clone();
-        // Capture the SENDERS, not receivers: each restart of the responder
-        // must subscribe afresh. Reusing a receiver held across a Hot->Warm
-        // demotion would replay every announcement buffered while the peer was
-        // not listening, and the first thing the re-armed server would do is
-        // serve blocks the peer has already seen.
-        let announcement_tx = self.block_announcement_tx.clone();
-        let rollback_tx = self.rollback_announcement_tx.clone();
-
         Arc::new(move |mut channel, cancel: CancellationToken| {
             let block_provider = block_provider.clone();
-            let announcement_rx = announcement_tx.subscribe();
-            let rollback_rx = rollback_tx.subscribe();
             Box::pin(async move {
                 let mut server =
                     dugite_network::protocol::chainsync::server::ChainSyncServer::new();
                 debug!(%addr, "chainsync server task spawned");
                 tokio::select! {
-                    result = server.run(&mut channel, block_provider.as_ref(), announcement_rx, rollback_rx) => {
+                    result = server.run(&mut channel, block_provider.as_ref()) => {
                         match result {
                             Ok(()) => {
                                 debug!(%addr, "chainsync server: client sent MsgDone");
@@ -6083,8 +6059,6 @@ impl ConnectionLifecycleManager {
     /// Must be called inside a tokio runtime context (e.g. `#[tokio::test]`).
     pub(crate) fn new_for_test() -> Self {
         let (fetched_blocks_tx, _rx) = mpsc::channel(1);
-        let (block_announcement_tx, _) = broadcast::channel(1);
-        let (rollback_announcement_tx, _) = broadcast::channel(1);
         let (peer_failure_tx, _) = mpsc::channel(1);
         let (keepalive_rtt_tx, _) = mpsc::channel(1);
         let (gsm_event_tx, _) = mpsc::channel(1);
@@ -6121,7 +6095,6 @@ impl ConnectionLifecycleManager {
             std::time::Duration::from_secs(10),
             Arc::new(RwLock::new(std::collections::HashMap::new())),
             fetched_blocks_tx,
-            block_announcement_tx,
             Arc::new(SharedChainDb::new(chain_db2)),
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
@@ -6151,7 +6124,6 @@ impl ConnectionLifecycleManager {
             None,
             None,
             block_provider,
-            rollback_announcement_tx,
             peer_manager_for_servers,
             Arc::new(NoOpTxValidator),
             BLOCKFETCH_MAX_RANGE,
@@ -6169,8 +6141,6 @@ impl ConnectionLifecycleManager {
     pub(crate) fn new_for_test_with_failure_rx(
     ) -> (Self, mpsc::Receiver<(SocketAddr, PeerFailureKind)>) {
         let (fetched_blocks_tx, _rx) = mpsc::channel(1);
-        let (block_announcement_tx, _) = broadcast::channel(1);
-        let (rollback_announcement_tx, _) = broadcast::channel(1);
         let (peer_failure_tx, peer_failure_rx) = mpsc::channel(8);
         let (keepalive_rtt_tx, _) = mpsc::channel(1);
         let (gsm_event_tx, _) = mpsc::channel(1);
@@ -6205,7 +6175,6 @@ impl ConnectionLifecycleManager {
             std::time::Duration::from_secs(10),
             Arc::new(RwLock::new(std::collections::HashMap::new())),
             fetched_blocks_tx,
-            block_announcement_tx,
             Arc::new(SharedChainDb::new(chain_db2)),
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
@@ -6235,7 +6204,6 @@ impl ConnectionLifecycleManager {
             None,
             None,
             block_provider,
-            rollback_announcement_tx,
             peer_manager_for_servers,
             Arc::new(NoOpTxValidator),
             BLOCKFETCH_MAX_RANGE,
@@ -9657,12 +9625,6 @@ pub(crate) mod tests {
         lc.active_slots_coeff = (1, 2);
         let (fetched_tx, fetched_rx) = mpsc::channel(64);
         lc.fetched_blocks_tx = fetched_tx;
-        let (announcements, _) = broadcast::channel(64);
-        node.block_announcement_tx = Some(announcements.clone());
-        lc.block_announcement_tx = announcements;
-        let (rollbacks, _) = broadcast::channel(64);
-        node.rollback_announcement_tx = Some(rollbacks.clone());
-        lc.rollback_announcement_tx = rollbacks;
         (lc, failure_rx, fetched_rx)
     }
 

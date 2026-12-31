@@ -30,9 +30,7 @@ use crate::error::RpcError;
 
 // ─── Lightweight carrier types ────────────────────────────────────────────
 
-/// Current chain tip — payload-shaped to match
-/// `node::tip_broadcast::TipApply` so the RPC adapter can forward without
-/// re-shaping.
+/// The tip of the node's visible chain, or a block that has become it.
 #[derive(Clone, Debug)]
 pub struct TipInfo {
     pub slot: u64,

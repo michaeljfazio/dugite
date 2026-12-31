@@ -148,15 +148,18 @@ fn an_idle_follower_keeps_its_place_through_any_number_of_cuts() {
     w.shown(old[2]);
     let mut follower = w.follower_at(old[2]);
     w.db.instruction(&mut follower).unwrap();
-    let mut left = old;
-    for n in 0..300 {
-        let new = w.chain_of(trunk[1], 4 + n, 5);
-        w.shown(new[3 + n]);
-        w.db.remove_volatile_blocks_durable(&left).unwrap();
-        left = new;
+    w.db.hide_blocks(&old[..1]);
+    w.db.remove_volatile_blocks_durable(&old).unwrap();
+    for _ in 0..300 {
+        let new = w.child(trunk[1], 5);
+        w.shown(new);
+        assert_eq!(w.db.hide_blocks(&[new]), Some(new));
+        w.db.remove_volatile_block(&new);
     }
+    let last = w.chain_of(trunk[1], 2, 5);
+    w.shown(last[1]);
     let mut told = vec![Back(w.point(trunk[1]))];
-    told.extend(blocks(&left));
+    told.extend(blocks(&last));
     assert_eq!(w.all(&mut follower), told);
 }
 
