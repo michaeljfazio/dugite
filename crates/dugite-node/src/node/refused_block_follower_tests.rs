@@ -58,8 +58,11 @@ enum Reply {
     Await,
 }
 
-/// A downstream peer that has intersected at the parent.
-struct Follower(MuxChannel);
+/// A downstream peer that has intersected at the parent, and the server it has at our node.
+struct Follower(
+    MuxChannel,
+    tokio::task::JoinHandle<Result<(), dugite_network::error::ProtocolError>>,
+);
 
 impl Follower {
     async fn at(h: &Harness, ch: &Channels, at: (u64, Hash32)) -> Self {
@@ -78,12 +81,12 @@ impl Follower {
         let (blocks, rollbacks) = (ch.blocks.subscribe(), ch.rollbacks.subscribe());
         tokio::spawn(async move { server_mux.run().await });
         tokio::spawn(async move { client_mux.run().await });
-        tokio::spawn(async move {
+        let server = tokio::spawn(async move {
             ChainSyncServer::new()
                 .run(&mut server_ch, &provider, blocks, rollbacks)
                 .await
         });
-        let mut follower = Follower(client_ch);
+        let mut follower = Follower(client_ch, server);
         let points = vec![wire(at)];
         follower
             .send(ChainSyncMessage::MsgFindIntersect(points))
@@ -334,6 +337,8 @@ async fn a_block_with_a_wrong_era_tag_is_never_on_the_chain_followers_see() {
 struct Watched {
     inner: ChainDBBlockProvider,
     looking: tokio::sync::mpsc::UnboundedSender<()>,
+    /// While it is set, the look-up waits.
+    held: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl BlockProvider for Watched {
@@ -354,6 +359,9 @@ impl BlockProvider for Watched {
     }
     fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
         let _ = self.looking.send(());
+        while self.held.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         self.inner.is_on_chain(hash)
     }
     fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
@@ -376,7 +384,13 @@ async fn a_follower_that_asks_during_the_removal_goes_back_to_the_parent() {
     let inner = ChainDBBlockProvider {
         chain_db: h.node.chain_db.clone(),
     };
-    let mut f = Follower::of(Watched { inner, looking }, &ch, parent).await;
+    let held = Default::default();
+    let watched = Watched {
+        inner,
+        looking,
+        held,
+    };
+    let mut f = Follower::of(watched, &ch, parent).await;
     let block = extend(&mut h, parent.0 + 1, 2, parent.1).await;
     assert_eq!(f.next().await, forward_to(block));
 
@@ -396,6 +410,88 @@ async fn a_follower_that_asks_during_the_removal_goes_back_to_the_parent() {
     removal.await;
 
     assert_eq!(f.reply().await, Reply::Back(wire(parent)));
+}
+
+/// The node takes more blocks off its chain than the queue of notices holds, while the server of
+/// a follower is busy. The notices that name the follower's block are lost; the one that is left
+/// names another. While the store has the follower's block it goes back to the last block it has
+/// that is still on the chain, and on from there. If the block was removed, nothing tells where
+/// that is, and the session ends: the follower is not sent to Origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_whose_notices_were_lost_goes_back_to_the_chain() {
+    for removed in [false, true] {
+        lose_the_notices(removed).await;
+    }
+}
+
+async fn lose_the_notices(removed: bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut h = Harness::new(10).await;
+    let parent = h.bootstrap(Era::Conway, 10).await;
+    let mut ch = open_channels(&mut h);
+    ch.rollbacks = broadcast::channel(1).0;
+    h.node.rollback_announcement_tx = Some(ch.rollbacks.clone());
+    let (looking, mut looks) = tokio::sync::mpsc::unbounded_channel();
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watched = Watched {
+        inner: ChainDBBlockProvider {
+            chain_db: h.node.chain_db.clone(),
+        },
+        looking,
+        held: held.clone(),
+    };
+    let mut f = Follower::of(watched, &ch, parent).await;
+    let b = extend(&mut h, parent.0 + 1, 2, parent.1).await;
+    assert_eq!(f.next().await, forward_to(b));
+    let c = extend(&mut h, b.0 + 1, 3, b.1).await;
+    assert_eq!(f.next().await, forward_to(c));
+
+    let mut cuts = ch.rollbacks.subscribe();
+    while looks.try_recv().is_ok() {}
+    held.store(true, SeqCst);
+    f.send(ChainSyncMessage::MsgRequestNext).await;
+    looks.recv().await.expect("the server looks its cursor up");
+    for (block, before) in [(c, b), (b, parent)] {
+        if removed {
+            h.node.unstore_block(block.1, &point(before)).await;
+        } else {
+            h.node.truncate_selected_chain(&point(before)).await;
+        }
+    }
+    // The ledger goes with the chain, as after a refused block.
+    assert!(h.node.handle_ledger_rollback(&point(parent)).await);
+    let d = extend(&mut h, c.0 + 1, 2, parent.1).await;
+    h.node.unstore_block(d.1, &point(parent)).await;
+    assert!(h.node.handle_ledger_rollback(&point(parent)).await);
+    let e = extend(&mut h, d.0 + 1, 2, parent.1).await;
+    assert!(
+        matches!(
+            cuts.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(2))
+        ),
+        "control: notices were lost"
+    );
+    assert_eq!(
+        cuts.try_recv().unwrap().dropped.to_vec(),
+        [*d.1.as_bytes()],
+        "control: the last one names a block the follower never had"
+    );
+    held.store(false, SeqCst);
+
+    if removed {
+        let end = tokio::time::timeout(Duration::from_secs(5), f.1).await;
+        let end = end.expect("the session ends at once").expect("no panic");
+        assert!(
+            matches!(
+                end,
+                Err(dugite_network::error::ProtocolError::PositionLost { slot, .. }) if slot == c.0
+            ),
+            "{end:?}"
+        );
+        return;
+    }
+    assert_eq!(f.reply().await, Reply::Back(wire(parent)));
+    assert_eq!(f.next().await, forward_to(e));
 }
 
 /// A competing fork's first block is refused, and the node goes back to the chain it had. The

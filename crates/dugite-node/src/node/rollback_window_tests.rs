@@ -1364,7 +1364,7 @@ impl OverASnapshot {
         let storage = lsm_storage();
         let mut h = Harness::new_with(PV, 2, storage.clone()).await;
         let mut tip = h.bootstrap(Era::Conway, PV).await;
-        fund(&h, &[0x51]).await;
+        fund(&h, &[0x51, 0x52]).await;
         let mut saved_no = 1;
         while h
             .node
@@ -1421,10 +1421,19 @@ impl OverASnapshot {
     /// Store a fork from the snapshot's block with these bodies, and switch to it.
     /// Returns its blocks.
     async fn switch_to(&mut self, bodies: Vec<Vec<Transaction>>) -> Vec<(u64, Hash32)> {
+        let fork = self
+            .store_fork(bodies.into_iter().map(|txs| (0, txs)).collect())
+            .await;
+        self.switch(&fork).await;
+        fork
+    }
+
+    /// The fork of [`Self::switch_to`], each block with the first slot it may have.
+    async fn store_fork(&mut self, bodies: Vec<(u64, Vec<Transaction>)>) -> Vec<(u64, Hash32)> {
         let (mut from, mut prev) = (self.tip.0 + 1, self.saved.1);
         let mut fork = Vec::new();
-        for (number, txs) in (self.saved_no + 1..).zip(bodies) {
-            let (slot, cbor) = block_on(&mut self.h, from, number, prev, txs).await;
+        for (number, (first, txs)) in (self.saved_no + 1..).zip(bodies) {
+            let (slot, cbor) = block_on(&mut self.h, from.max(first), number, prev, txs).await;
             let block = self.h.decode(&cbor).unwrap();
             let hash = *block.hash();
             let mut db = self.h.node.chain_db.write().await;
@@ -1433,13 +1442,16 @@ impl OverASnapshot {
             fork.push((slot, hash));
             (from, prev) = (slot + 1, hash);
         }
+        fork
+    }
+
+    async fn switch(&mut self, fork: &[(u64, Hash32)]) {
         let apply = fork.iter().map(|(_, hash)| *hash).collect();
         let (slot, hash) = self.saved;
         self.h
             .node
             .apply_fork_switch_plan(None, hash, SlotNo(slot), self.ours.clone(), apply)
             .await;
-        fork
     }
 }
 
@@ -1488,6 +1500,152 @@ async fn a_switch_that_fails_after_k_blocks_keeps_the_child_of_a_tx_on_both_fork
     assert!(node.h.is_marked_invalid(&fork[3].1).await, "control");
     assert_eq!(node.h.ledger_tip_point().await, at(fork[2]), "control");
     assert_eq!(node.h.node.mempool.tx_hashes_ordered(), vec![node.child]);
+}
+
+/// The fork goes on into the next epoch. The pool is judged once, at the new tip: the child of a
+/// tx on both forks stays, and a tx that could only be in a block of the old epoch leaves. The
+/// metrics are in the new epoch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_into_the_next_epoch_judges_the_pool_there() {
+    use super::announce_order_tests::input;
+    use super::era_tag_tests::EPOCH_LENGTH;
+    use super::forge_era_tests::signed_spend_with_ttl;
+    let mut node = OverASnapshot::new(2).await;
+    node.h.node.chain_sel_handle = None;
+    let epoch = node.h.ledger_epoch().await;
+    let boundary = (epoch + 1) * EPOCH_LENGTH;
+    // Its input is there at the intersection and after it.
+    let expiring = signed_spend_with_ttl(
+        &spender(),
+        input(0x52),
+        10_000_000,
+        Some(SlotNo(boundary - 1)),
+    );
+    let pool = node.h.node.mempool.clone();
+    let expiring_hash = expiring.hash;
+    pool.add_tx(expiring_hash, expiring, 600).expect("pooled");
+
+    let parent = node.parent.clone();
+    let fork = node
+        .store_fork(vec![(0, vec![parent]), (boundary, vec![])])
+        .await;
+    assert!(fork[0].0 < boundary && fork[1].0 >= boundary, "control");
+    node.switch(&fork).await;
+
+    assert_eq!(node.h.ledger_tip_point().await, at(fork[1]));
+    assert_eq!(node.h.ledger_epoch().await, epoch + 1);
+    let shown = &node.h.node.metrics.epoch_number;
+    let shown = shown.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(shown, epoch + 1);
+    let state = node.h.node.local_states.current().await.expect("a state");
+    assert_eq!((state.epoch.0, &state.tip.point), (epoch + 1, &at(fork[1])));
+    assert_eq!(pool.tx_hashes_ordered(), vec![node.child]);
+}
+
+/// The fork goes on into the next era. A pooled tx of the old era is read again in the new one
+/// and stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_into_the_next_era_takes_the_pool_along() {
+    use super::announce_order_tests::{fund, input};
+    use super::era_tag_tests::EPOCH_LENGTH;
+    let mut h = Harness::new_with(8, 40, in_memory()).await;
+    let a = h.bootstrap(Era::Babbage, 8).await;
+    h.schedule_hard_fork(9).await;
+    fund(&h, &[0x51]).await;
+    h.node
+        .reanchor_ledger_seq("the test has funded an address")
+        .await;
+    let x = h.forge_at(Era::Babbage, 8, a.0 + 1, 2, a.1).await;
+    let x = h.deliver(&x).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        at((x.slot().0, *x.hash())),
+        "control"
+    );
+
+    // Signed over the body as Babbage encodes it.
+    let babbage = Era::Babbage.to_era_index() as u16;
+    let as_babbage = |mut tx: Transaction| {
+        tx.era = Era::Babbage;
+        let bytes = dugite_serialization::encode_transaction(&tx);
+        let tx = dugite_serialization::decode_transaction(babbage, &bytes).expect("decodes");
+        (tx, bytes)
+    };
+    let (mut tx, _) = as_babbage(signed_spend(&spender(), input(0x51), 10_000_000));
+    tx.witness_set.vkey_witnesses[0].signature = spender().sign(tx.hash.as_bytes());
+    let (tx, bytes) = as_babbage(tx);
+    let hash = tx.hash;
+    let pool = h.node.mempool.clone();
+    pool.add_tx(hash, tx, bytes.len()).expect("pooled");
+
+    let mut fork = Vec::new();
+    let mut prev = a.1;
+    for (number, slot, era, major) in [
+        (2, x.slot().0 + 1, Era::Babbage, 8),
+        (3, EPOCH_LENGTH + 5, Era::Conway, 9),
+    ] {
+        let cbor = h.forge_at(era, major, slot, number, prev).await;
+        let block = h.decode(&cbor).unwrap();
+        let hash = *block.hash();
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(hash, block.slot(), block.block_number(), prev, cbor)
+            .expect("store the block");
+        fork.push(hash);
+        prev = hash;
+    }
+    h.node.chain_sel_handle = None;
+    h.node
+        .apply_fork_switch_plan(None, a.1, SlotNo(a.0), vec![*x.hash()], fork)
+        .await;
+
+    assert_eq!(h.ledger_tip_point().await, at((EPOCH_LENGTH + 5, prev)));
+    assert_eq!(h.ledger_era().await, Era::Conway);
+    let pooled = pool.get_tx(&hash).expect("it stays");
+    assert_eq!(pooled.era, Era::Conway, "read again in the new era");
+}
+
+/// The node halts after the first of three blocks of a fork was replayed. Nothing follows that
+/// ledger: the pool stays as it was. The next start is on the fork's last block.
+///
+/// The test takes the ledger each time the switch has given it back, so it sees it after each
+/// block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_halt_during_the_replay_leaves_the_pool_and_costs_no_later_start() {
+    let mut node = OverASnapshot::new(2).await;
+    // It does not confirm the parent: a pool that followed it would lose the child.
+    let fork = node
+        .store_fork(vec![(0, vec![]), (0, vec![]), (0, vec![])])
+        .await;
+    let ledger = node.h.node.ledger_state.clone();
+    let halt = node.h.node.ledger_halt.clone();
+    {
+        let mut held = ledger.write().await;
+        let mut switch = std::pin::pin!(node.switch(&fork));
+        while held.tip.point != at(fork[0]) {
+            // Until it waits for the ledger, or for a while: then nothing is missed either.
+            let wait = std::time::Duration::from_millis(20);
+            let waits = tokio::time::timeout(wait, &mut switch).await;
+            assert!(waits.is_err(), "a switch needs the ledger");
+            let mut next = std::pin::pin!(ledger.write());
+            assert!(futures::poll!(&mut next).is_pending(), "next in line");
+            drop(held);
+            held = tokio::select! {
+                biased;
+                held = &mut next => held,
+                () = &mut switch => panic!("the first block is replayed"),
+            };
+        }
+        super::halt_for_ledger(&halt, "the test stops the node.", "");
+        drop(held);
+        switch.await;
+    }
+    assert!(node.h.node.ledger_halted().is_some());
+    assert_eq!(node.h.node.mempool.tx_hashes_ordered(), vec![node.child]);
+
+    let (h, _) = restart(node.h, &lsm_storage()).await;
+    assert_eq!(h.node.ledger_halted(), None);
+    assert_eq!(h.ledger_tip_point().await, at(fork[2]));
+    assert_eq!(h.chain_db_tip_point().await, at(fork[2]));
 }
 
 /// F1: a slow-path fork switch must cost a submitter at most `MAX_STALE_BASIS_RETRIES`
