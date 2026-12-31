@@ -9,10 +9,10 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::transaction::{Certificate, PoolBlsKey};
 use dugite_serialization::{
-    decode_block, decode_block_minimal, decode_wire_wrapped_block_header,
+    decode_block, decode_block_minimal, decode_endorser_block, decode_wire_wrapped_block_header,
     decode_wrapped_block_header, dijkstra_header_hash, encode_block, encode_block_header,
     encode_dijkstra_block_body, encode_dijkstra_certificate, encode_dijkstra_header_body,
-    encode_header_body_for_kes, header_hash, header_size, split_block,
+    encode_endorser_block, encode_header_body_for_kes, header_hash, header_size, split_block,
 };
 
 struct Real {
@@ -812,4 +812,19 @@ fn a_damaged_block_is_an_error_or_another_block() {
             }
         }
     }
+}
+
+/// The first endorser block that preview certified: its hash is that of its bytes, and they are
+/// what we write for it.
+#[test]
+fn a_real_endorser_block_is_read_and_written() {
+    let body = fixture("endorser_block_132019278.cbor");
+    let hash = "b5b1a54f6352c02e87e5e12ced3ff3a3784f385d640e7e4275f3c5f1ce4e57e7";
+    assert_eq!(blake2b_256(&body).to_hex(), hash);
+    let references = decode_endorser_block(&body).unwrap();
+    assert_eq!(references.len(), 197);
+    // The bytes of the transactions that the node had stored with it.
+    let bytes: u64 = references.iter().map(|r| u64::from(r.size)).sum();
+    assert_eq!(bytes, 256_297);
+    assert_eq!(encode_endorser_block(&references), body);
 }
