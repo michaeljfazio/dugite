@@ -107,6 +107,8 @@ impl Us {
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
+        // A test makes up to 26 of these chains; nothing opens one again after a crash.
+        db.set_volatile_wal_sync_per_write(false);
         let hashes: Vec<_> = (1..=immutable).map(|n| (n, hash(0, n))).collect();
         let batch: Vec<_> = hashes
             .iter()
