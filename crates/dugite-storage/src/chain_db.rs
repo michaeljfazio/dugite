@@ -772,17 +772,13 @@ impl ChainDB {
     /// Select among the chains without a block that waits for its endorser block, as Haskell's
     /// initial chain selection does (`ignoreParkedCertRBSuc`, ouroboros-consensus 12.0.1
     /// `ChainDB/Impl/ChainSel.hs`). These blocks stay stored.
+    ///
+    /// The node has validated the selected chain, so what its blocks certify is certified. Of
+    /// another block that is not known: its header only claims it.
     fn wait_for_endorser_blocks(&mut self) -> Result<(), ChainDBError> {
-        let Some(leios) = &self.leios else {
+        let Some(leios) = self.leios.clone() else {
             return Ok(());
         };
-        for (_, block) in self.volatile.blocks() {
-            if block.leios.certifies {
-                if let Some(point) = self.announced_by(&block.prev_hash)? {
-                    leios.certify(point);
-                }
-            }
-        }
         let parked = self.parked();
         if let Some(first) = self.volatile.first_selected_of(&parked) {
             warn!(
@@ -791,6 +787,13 @@ impl ChainDB {
                  certifies has arrived"
             );
             self.volatile.reselect_without(&parked);
+        }
+        for (_, block) in self.volatile.selected_blocks() {
+            if let Some(block) = block.filter(|block| block.leios.certifies) {
+                if let Some(point) = self.announced_by(&block.prev_hash)? {
+                    leios.certify(point);
+                }
+            }
         }
         Ok(())
     }
@@ -863,27 +866,6 @@ impl ChainDB {
                 && !self.volatile.is_on_selected_chain(hash)
                 && !self.is_parked(&b.prev_hash, b.leios)
         })
-    }
-
-    /// Tell the store which endorser block is certified now that `hash` is stored: the one that it
-    /// certifies, or the one that it announces, if a block that came before it certifies that.
-    fn certify_with(&self, hash: &Hash32) -> Result<(), ChainDBError> {
-        let (Some(leios), Some(block)) = (&self.leios, self.volatile.get_block(hash)) else {
-            return Ok(());
-        };
-        if block.leios.certifies {
-            if let Some(point) = self.announced_by(&block.prev_hash)? {
-                leios.certify(point);
-            }
-        }
-        if let Some(point) = block.leios.announces {
-            let mut after = self.volatile.get_successors(hash).into_iter().flatten();
-            let block = |hash| self.volatile.get_block(hash);
-            if after.any(|hash| block(hash).is_some_and(|b| b.leios.certifies)) {
-                leios.certify(point);
-            }
-        }
-        Ok(())
     }
 
     /// The endorser block that the stored block `hash` announces.
@@ -977,7 +959,6 @@ impl ChainDB {
             None,
             allow_extend,
         )?;
-        self.certify_with(&hash)?;
         Ok(extends)
     }
 
@@ -1007,7 +988,6 @@ impl ChainDB {
             Some(view),
             allow_extend,
         )?;
-        self.certify_with(&hash)?;
         Ok(extends)
     }
 
@@ -1029,7 +1009,7 @@ impl ChainDB {
         self.stop.check()?;
         self.volatile
             .store_block(hash, slot.0, block_no.0, prev_hash, cbor, view, false)?;
-        self.certify_with(&hash)
+        Ok(())
     }
 
     /// See [`VolatileDB::fits_on_selection`].

@@ -549,7 +549,9 @@ async fn a_block_is_applied_as_soon_as_its_endorser_block_is_there() {
                 let hash = Announced::Payments.announcement().hash;
                 let slot = SlotNo(tip.0);
                 let store = h.node.endorser_blocks.as_ref().unwrap();
-                assert!(store.is_certified(LeiosPoint { slot, hash }), "{what}");
+                // On arrival the certificate is verified. A stored block only claims it.
+                let certified = store.is_certified(LeiosPoint { slot, hash });
+                assert_eq!(certified, path == "delivered", "{what}");
                 // Another one does not help.
                 h.endorser_block_arrives(tip.0 + 1, Announced::Payments)
                     .await;
@@ -559,6 +561,10 @@ async fn a_block_is_applied_as_soon_as_its_endorser_block_is_there() {
             let at = (block.slot().0, *block.hash());
             h.assert_at(at, true, &what).await;
             assert!(!h.is_waiting(&block).await, "{what}");
+            let hash = Announced::Payments.announcement().hash;
+            let slot = SlotNo(tip.0);
+            let store = h.node.endorser_blocks.as_ref().unwrap();
+            assert!(store.is_certified(LeiosPoint { slot, hash }), "{what}");
             assert!(h.peer_rx.try_recv().is_err(), "{what}: nobody is reported");
         }
     }
@@ -679,6 +685,12 @@ async fn a_waiting_block_that_is_invalid_is_refused_when_it_arrives() {
         assert!(h.is_waiting(&block).await, "control");
         assert!(h.is_marked_invalid(block.hash()).await);
         assert_eq!(h.ledger_tip_point().await, point(tip));
+        if slot == GAP {
+            let hash = Announced::Payments.announcement().hash;
+            let slot = SlotNo(tip.0);
+            let store = h.node.endorser_blocks.as_ref().unwrap();
+            assert!(!store.is_certified(LeiosPoint { slot, hash }));
+        }
     }
 }
 

@@ -344,8 +344,10 @@ impl LeiosDb {
         written
     }
 
-    /// A stored block certifies this endorser block, which may not be here yet. From now on it is
-    /// not deleted to make room. Not kept on disk: the ChainDB says it again when it opens.
+    /// A certificate of this endorser block, which may not be here yet, has been VERIFIED. That a
+    /// header or a block claims one is not enough (`cdbLeiosValidClaims`, ouroboros-consensus
+    /// 12.0.1 `ChainDB/Impl/ChainSel.hs`). From now on it is not deleted to make room. Not kept on
+    /// disk: the ChainDB says it again for the selected chain when it opens.
     pub fn certify(&self, point: LeiosPoint) {
         self.files.lock().volatile.certify(point);
     }
