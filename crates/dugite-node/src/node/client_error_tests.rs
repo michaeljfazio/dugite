@@ -350,7 +350,7 @@ async fn a_panic_in_a_responder_ends_the_connection() {
     let panics = || -> ServerProtocolTaskFn {
         std::sync::Arc::new(|_channel, _cancel| Box::pin(async { panic!("a test") }))
     };
-    ours.start_server_protocols(panics(), panics(), panics(), panics(), panics())
+    ours.start_server_protocols(panics(), panics(), panics(), panics(), panics(), None)
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(ours.is_alive() && ours.responders() == (0, 0), "test setup");
@@ -397,6 +397,7 @@ async fn an_unanswered_peer_sharing_request_is_given_60_seconds() {
             silent(),
             keepalive_server_task(addr),
             silent(),
+            None,
         )
         .unwrap();
     us.lc

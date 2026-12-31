@@ -64,12 +64,13 @@ use dugite_ledger::LedgerState;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::leios::EndorserBlockLimits;
 use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
 use dugite_storage::SharedChainDb;
 
 use super::header_check::{
-    extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, KnownProofs,
-    Prepared, Wait,
+    extra_entropy, prepare, prepare_announcement, slot_view, wrong_era, AnnouncementCheck, Arrived,
+    Chain, CryptoCheck, KnownProofs, Prepared, Wait,
 };
 use super::header_refusal::{class_of, Blame, Refusal, RefusedPeers};
 use super::header_wait::OWN_CHAIN_STALL;
@@ -300,6 +301,18 @@ struct Suspicion {
     judged: Option<Hash32>,
     refused: RefusedPeers,
     stalled: StalledSessions,
+}
+
+/// The verdict on the header of an announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Announcement {
+    Right,
+    /// The peer is at fault.
+    Wrong(String),
+    /// Nothing is known to be wrong with it, but we cannot use it: our chain is not far enough,
+    /// or knows a later operational certificate of the issuer.
+    NotJudged,
 }
 
 pub(crate) struct HeaderShadow {
@@ -792,6 +805,102 @@ impl HeaderShadow {
             entry.settle(&id, &self.shared.metrics);
         } else {
             self.shared.refused_early.lock().add(id);
+        }
+    }
+
+    /// Marked changed whenever our own chain has.
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// The slot of the oldest state of our header history: that of our last final block, or a
+    /// later one when the history began after it.
+    pub(crate) fn oldest_slot(&self) -> Option<SlotNo> {
+        let own = self.shared.own.load();
+        Some(own.as_ref()?.history.oldest()?.slot)
+    }
+
+    /// What an endorser block announced at `slot` is held to, by a forecast from the oldest state
+    /// of our header history. `None` past its range and before Dijkstra.
+    pub(crate) fn endorser_block_limits(&self, slot: SlotNo) -> Option<EndorserBlockLimits> {
+        let own = self.shared.own.load();
+        let own = own.as_ref()?;
+        let oldest = own.history.oldest()?.slot;
+        if slot.0 >= own.clock.forecast_end(Some(oldest), slot) {
+            return None;
+        }
+        self.own_endorser_block_limits(slot)
+    }
+
+    /// As [`Self::endorser_block_limits`], by our own chain as it is now: for a header that was
+    /// judged by the view of its epoch.
+    pub(crate) fn own_endorser_block_limits(&self, slot: SlotNo) -> Option<EndorserBlockLimits> {
+        let own = self.shared.own.load();
+        let own = own.as_ref()?;
+        let epoch = own.clock.epoch_of_slot(slot);
+        match own.views.lookup(epoch, epoch, epoch) {
+            ViewLookup::Known(view) => view.endorser_blocks,
+            _ => None,
+        }
+    }
+
+    /// Judges a header that announces an endorser block and came without its chain, but for the
+    /// time of its slot. No verdict of it is kept: what is wrong with it can be its place.
+    pub(crate) async fn judge_announcement(
+        &self,
+        consensus: &Arc<OuroborosPraos>,
+        arrived: &WireHeader,
+        cancel: &CancellationToken,
+        closed: impl Future<Output = ()>,
+    ) -> Announcement {
+        let AnnouncementCheck { check, stale } = {
+            let own = self.shared.own.load_full();
+            let (Some(own), Some(header)) = (own, &arrived.header) else {
+                return Announcement::NotJudged;
+            };
+            // The state after our last final block.
+            let mut last_final = own.history.clone();
+            let oldest = last_final.oldest();
+            if !oldest.is_some_and(|t| last_final.rewind(&Point::Specific(t.slot, t.hash))) {
+                return Announcement::NotJudged;
+            }
+            if oldest.is_some_and(|oldest| header.slot < oldest.slot) {
+                return Announcement::NotJudged;
+            }
+            let parent = last_final.current();
+            let chain = Chain {
+                intersection: self.shared.with_votes(parent.mark()),
+                parent,
+            };
+            let arrived = Arrived {
+                header,
+                era: arrived.era,
+                size: arrived.size,
+            };
+            match prepare_announcement(
+                &own.clock,
+                &own.views,
+                own.security_param,
+                consensus,
+                &chain,
+                &arrived,
+            ) {
+                Ok(Ok(check)) => check,
+                Ok(Err(e)) => return Announcement::Wrong(e.to_string()),
+                Err(Wait::ForecastRange) => {
+                    let why = "its slot is past the range of our forecast (OutsideHorizon)";
+                    return Announcement::Wrong(why.into());
+                }
+                Err(_) => return Announcement::NotJudged,
+            }
+        };
+        let (shared, consensus) = (Arc::clone(&self.shared), Arc::clone(consensus));
+        let run = move || check.run(&consensus, &shared.proofs);
+        match self.run(run, cancel, closed).await {
+            Ok(Ok(())) if stale => Announcement::NotJudged,
+            Ok(Ok(())) => Announcement::Right,
+            Ok(Err(e)) => Announcement::Wrong(e.to_string()),
+            Err(_) => Announcement::NotJudged,
         }
     }
 

@@ -33,7 +33,9 @@ use dugite_primitives::block::{BlockHeader, EbReferencesAnnouncement, Point, Tip
 use dugite_primitives::dijkstra_params::DijkstraPParams;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
-use dugite_primitives::leios::{Certifiable, LeiosHeaderLimits, WhyNotCertifiable};
+use dugite_primitives::leios::{
+    Certifiable, EndorserBlockLimits, LeiosHeaderLimits, WhyNotCertifiable,
+};
 use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 
@@ -814,6 +816,13 @@ impl LedgerState {
         })
     }
 
+    /// The limits for an endorser block that is announced at `slot`, as for
+    /// [`Self::leios_header_limits_at`].
+    pub fn endorser_block_limits_at(&self, slot: u64) -> Option<EndorserBlockLimits> {
+        let max_tx_size = self.ticked_protocol_params(slot).max_tx_size;
+        self.with_dijkstra_params_at(slot, |params| EndorserBlockLimits::new(params, max_tx_size))
+    }
+
     /// `f` of the Dijkstra parameters of a block at `slot` after this ledger's tip, `None` in an
     /// earlier era.
     pub(crate) fn with_dijkstra_params_at<T>(
@@ -972,6 +981,8 @@ pub struct EpochHeaderView {
     pub max_block_header_size: u64,
     /// `plvLeios`. `None` before Dijkstra, and in Dijkstra only without its genesis.
     pub leios: Option<LeiosHeaderLimits>,
+    /// What an endorser block announced in this epoch is held to. `None` as `leios`.
+    pub endorser_blocks: Option<EndorserBlockLimits>,
     pool_distribution: Arc<PoolDistribution>,
 }
 
@@ -1004,6 +1015,7 @@ impl EpochHeaderView {
             max_block_body_size: ledger.block_capacity_after_tick(slot).0,
             max_block_header_size: ledger.max_block_header_size_after_tick(slot),
             leios: ledger.leios_header_limits_at(slot),
+            endorser_blocks: ledger.endorser_block_limits_at(slot),
             pool_distribution,
         }
     }

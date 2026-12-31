@@ -39,14 +39,15 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::accept_limit::{Counts, InboundConnections, InboundSlot};
-use dugite_network::handshake::n2n::N2NVersionData;
+use dugite_network::handshake::n2n::{N2NVersionData, N2N_V16, N2N_VERSIONS};
 use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_server};
 use dugite_network::log_for_peer;
 use dugite_network::mux::channel::MuxChannel;
 use dugite_network::mux::segment::Direction;
 use dugite_network::mux::{Mux, MuxEnd, MuxHandle};
 use dugite_network::protocol::{
-    PROTOCOL_HANDSHAKE, PROTOCOL_N2N_BLOCKFETCH, PROTOCOL_N2N_CHAINSYNC, PROTOCOL_N2N_KEEPALIVE,
+    leios_fetch, leios_notify, PROTOCOL_HANDSHAKE, PROTOCOL_N2N_BLOCKFETCH, PROTOCOL_N2N_CHAINSYNC,
+    PROTOCOL_N2N_KEEPALIVE, PROTOCOL_N2N_LEIOSFETCH, PROTOCOL_N2N_LEIOSNOTIFY,
     PROTOCOL_N2N_PEERSHARING, PROTOCOL_N2N_TXSUBMISSION, SMALL_BYTE_LIMIT,
 };
 use dugite_network::{BearerError, MuxError, TcpBearer};
@@ -135,6 +136,16 @@ fn n2n_ingress_limit(protocol: u16, direction: Direction) -> usize {
         // Four segments of 1440 bytes, which is all a reply may be; one for a request.
         (PROTOCOL_N2N_PEERSHARING, Direction::InitiatorDir) => 4 * 1440,
         (PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir) => with_margin(1440),
+        // Haskell gives both directions this much.
+        (PROTOCOL_N2N_LEIOSNOTIFY, _) => with_margin(
+            leios_notify::MAX_OPEN_REQUESTS * framed_size(leios_notify::BUSY_BYTE_LIMIT),
+        ),
+        // All that the fetch logic lets a peer owe, and the reply that it began with. Haskell's
+        // 60 MB are for a budget that we do not give.
+        (PROTOCOL_N2N_LEIOSFETCH, Direction::InitiatorDir) => with_margin(framed_size(
+            leios_fetch::PEER_BYTES as usize + leios_fetch::BLOCK_BYTE_LIMIT,
+        )),
+        (PROTOCOL_N2N_LEIOSFETCH, Direction::ResponderDir) => with_margin(1_000_000),
         _ => HANDSHAKE_INGRESS_LIMIT,
     }
 }
@@ -144,6 +155,43 @@ fn n2n_ingress_limit(protocol: u16, direction: Direction) -> usize {
 fn chainsync_replies_limit(depth: usize) -> usize {
     let bytes = depth.max(300).saturating_mul(framed_size(1400));
     bytes.saturating_add(bytes / 10)
+}
+
+/// The channels of LeiosNotify and LeiosFetch on one connection.
+#[derive(Default)]
+pub(crate) struct LeiosChannels {
+    pub notify_client: Option<MuxChannel>,
+    pub fetch_client: Option<MuxChannel>,
+    notify_server: Option<MuxChannel>,
+    fetch_server: Option<MuxChannel>,
+}
+
+impl LeiosChannels {
+    /// Before the handshake, if we offer a version that has the two protocols.
+    fn subscribe(mux: &mut Mux<TcpBearer>, with_clients: bool) -> Self {
+        if !N2N_VERSIONS.contains(&N2N_V16) {
+            return Self::default();
+        }
+        let mut channel = |protocol, direction| Some(subscribe_n2n(mux, protocol, direction));
+        let mut channels = Self {
+            notify_server: channel(PROTOCOL_N2N_LEIOSNOTIFY, Direction::ResponderDir),
+            fetch_server: channel(PROTOCOL_N2N_LEIOSFETCH, Direction::ResponderDir),
+            ..Self::default()
+        };
+        if with_clients {
+            channels.notify_client = channel(PROTOCOL_N2N_LEIOSNOTIFY, Direction::InitiatorDir);
+            channels.fetch_client = channel(PROTOCOL_N2N_LEIOSFETCH, Direction::InitiatorDir);
+        }
+        channels
+    }
+}
+
+/// Below NodeToNodeV_16 a connection has neither of the two protocols.
+fn unsubscribe_leios(version: u16, mux: &MuxHandle) {
+    if version < N2N_V16 {
+        mux.unsubscribe(PROTOCOL_N2N_LEIOSNOTIFY);
+        mux.unsubscribe(PROTOCOL_N2N_LEIOSFETCH);
+    }
 }
 
 /// Subscribes a mini-protocol of an N2N connection with its ingress limit.
@@ -273,7 +321,7 @@ pub struct PeerConnection {
     /// only runs the responder bundle (servers).
     pub direction: PeerConnectionDirection,
 
-    /// Negotiated N2N protocol version (14 or 15).
+    /// Negotiated N2N protocol version (14 to 16).
     pub version: u16,
 
     /// Cardano network magic (e.g. 2 for preview, 764824073 for mainnet).
@@ -314,6 +362,7 @@ pub struct PeerConnection {
 
     /// TxSubmission2 client channel (protocol 4).
     pub(crate) txsubmission_client_channel: Option<MuxChannel>,
+    pub(crate) leios: LeiosChannels,
 
     /// KeepAlive client channel (protocol 8).
     pub(crate) keepalive_client_channel: Option<MuxChannel>,
@@ -825,6 +874,8 @@ impl PeerConnection {
         let ka_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_KEEPALIVE, Direction::ResponderDir);
         let ps_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir);
 
+        let leios = LeiosChannels::subscribe(&mut mux, true);
+
         // Take the re-subscription handle BEFORE consuming the mux into run().
         // This must happen after all subscribe() calls and before spawning run().
         let mux_resubscribe = mux.take_handle();
@@ -862,6 +913,7 @@ impl PeerConnection {
 
         let version = handshake_result.version;
         info!(%addr, version, "N2N handshake complete");
+        unsubscribe_leios(version, &mux_resubscribe);
         let mux_handle = mux_guard.disarm();
 
         Ok(Self {
@@ -878,6 +930,7 @@ impl PeerConnection {
             chainsync_client_channel: Some(chainsync_client_ch),
             blockfetch_client_channel: Some(blockfetch_client_ch),
             txsubmission_client_channel: Some(txsubmission_client_ch),
+            leios,
             keepalive_client_channel: Some(keepalive_client_ch),
             peersharing_client_channel: Some(peersharing_client_ch),
             chainsync_server_channel: Some(cs_srv),
@@ -972,6 +1025,7 @@ impl PeerConnection {
         } else {
             (None, None, None, None, None)
         };
+        let leios = LeiosChannels::subscribe(&mut mux, !initiator_only);
 
         // Take the re-subscription handle BEFORE consuming the mux into run().
         let mux_resubscribe = mux.take_handle();
@@ -1034,6 +1088,7 @@ impl PeerConnection {
         // traffic a peer may not be able to handle.
         let negotiated_duplex = !handshake_result.negotiated_initiator_only.unwrap_or(true);
         info!(%addr, version, negotiated_duplex, "N2N handshake complete (inbound)");
+        unsubscribe_leios(version, &mux_resubscribe);
         let mux_handle = mux_guard.disarm();
 
         Ok(Self {
@@ -1047,6 +1102,7 @@ impl PeerConnection {
             chainsync_client_channel: cs_cli,
             blockfetch_client_channel: bf_cli,
             txsubmission_client_channel: tx_cli,
+            leios,
             keepalive_client_channel: ka_cli,
             peersharing_client_channel: ps_cli,
             chainsync_server_channel: Some(chainsync_server_ch),
@@ -1260,6 +1316,30 @@ impl PeerConnection {
         Ok(())
     }
 
+    /// Whether LeiosNotify and LeiosFetch run on this connection.
+    pub(crate) fn has_leios(&self) -> bool {
+        self.version >= N2N_V16
+    }
+
+    /// Starts the clients of LeiosNotify and LeiosFetch, on a connection that
+    /// [has](Self::has_leios) them.
+    pub fn start_leios(
+        &mut self,
+        notify: ProtocolTaskFn,
+        fetch: ProtocolTaskFn,
+    ) -> Result<(), PeerConnectionError> {
+        for (name, task, channel) in [
+            ("leiosnotify", notify, self.leios.notify_client.take()),
+            ("leiosfetch", fetch, self.leios.fetch_client.take()),
+        ] {
+            let channel = channel.ok_or(PeerConnectionError::ChannelUnavailable(name))?;
+            let token = self.cancel.child_token();
+            let handle = self.spawn_client(name, task, channel, token.clone());
+            self.hot_tasks.push((name, handle, token));
+        }
+        Ok(())
+    }
+
     /// Stop hot-temperature protocol tasks.
     ///
     /// Cancels all hot protocol tasks via their individual cancellation tokens
@@ -1352,6 +1432,12 @@ impl PeerConnection {
             .mux_resubscribe
             .resubscribe(PROTOCOL_N2N_TXSUBMISSION, dir);
 
+        if self.has_leios() {
+            let again = |protocol| self.mux_resubscribe.resubscribe(protocol, dir);
+            self.leios.notify_client = again(PROTOCOL_N2N_LEIOSNOTIFY);
+            self.leios.fetch_client = again(PROTOCOL_N2N_LEIOSFETCH);
+        }
+
         match (cs_ch, bf_ch, tx_ch) {
             (Some(cs), Some(bf), Some(tx)) => {
                 self.chainsync_client_channel = Some(cs);
@@ -1436,8 +1522,10 @@ impl PeerConnection {
         txsubmission_server_fn: ServerProtocolTaskFn,
         keepalive_server_fn: ServerProtocolTaskFn,
         peersharing_server_fn: ServerProtocolTaskFn,
+        leios: Option<[ServerProtocolTaskFn; 2]>,
     ) -> Result<(), PeerConnectionError> {
-        let specs: [(&'static str, u16, ServerProtocolTaskFn, Option<MuxChannel>); 5] = [
+        type Server = (&'static str, u16, ServerProtocolTaskFn, Option<MuxChannel>);
+        let mut specs: Vec<Server> = vec![
             (
                 "chainsync",
                 PROTOCOL_N2N_CHAINSYNC,
@@ -1469,6 +1557,12 @@ impl PeerConnection {
                 self.peersharing_server_channel.take(),
             ),
         ];
+        if let Some([notify, fetch]) = leios {
+            let channel = self.leios.notify_server.take();
+            specs.push(("leiosnotify", PROTOCOL_N2N_LEIOSNOTIFY, notify, channel));
+            let channel = self.leios.fetch_server.take();
+            specs.push(("leiosfetch", PROTOCOL_N2N_LEIOSFETCH, fetch, channel));
+        }
 
         // The peer's idle time counts from when it can be served.
         InUse::change(&self.in_use, |now| {
@@ -1988,6 +2082,7 @@ impl PeerConnection {
             chainsync_client_channel: None,
             blockfetch_client_channel: None,
             txsubmission_client_channel: None,
+            leios: LeiosChannels::default(),
             keepalive_client_channel: None,
             peersharing_client_channel: None,
             chainsync_server_channel: None,
@@ -2062,6 +2157,7 @@ impl PeerConnection {
             chainsync_client_channel: Some(make_channel(PROTOCOL_N2N_CHAINSYNC)),
             blockfetch_client_channel: Some(make_channel(PROTOCOL_N2N_BLOCKFETCH)),
             txsubmission_client_channel: Some(make_channel(PROTOCOL_N2N_TXSUBMISSION)),
+            leios: LeiosChannels::default(),
             keepalive_client_channel: Some(make_channel(PROTOCOL_N2N_KEEPALIVE)),
             peersharing_client_channel: None,
             chainsync_server_channel: None,
@@ -2143,6 +2239,7 @@ impl PeerConnection {
             chainsync_client_channel: None,
             blockfetch_client_channel: None,
             txsubmission_client_channel: None,
+            leios: LeiosChannels::default(),
             keepalive_client_channel: None,
             peersharing_client_channel: None,
             chainsync_server_channel: Some(cs_ch),
@@ -2236,6 +2333,7 @@ impl PeerConnection {
             chainsync_client_channel: Some(cs_ch),
             blockfetch_client_channel: Some(bf_ch),
             txsubmission_client_channel: Some(tx_ch),
+            leios: LeiosChannels::default(),
             keepalive_client_channel: Some(ka_ch),
             peersharing_client_channel: None,
             chainsync_server_channel: None,
@@ -2383,7 +2481,8 @@ mod tests {
         let (peer, mut conn) = (peer.unwrap(), conn.unwrap());
         let counts: [Arc<std::sync::atomic::AtomicUsize>; 5] = Default::default();
         let [cs, bf, tx, ka, ps] = counts.each_ref().map(counting_responder);
-        conn.start_server_protocols(cs, bf, tx, ka, ps).unwrap();
+        conn.start_server_protocols(cs, bf, tx, ka, ps, None)
+            .unwrap();
         let starts = || {
             counts
                 .each_ref()
@@ -2500,7 +2599,7 @@ mod tests {
         });
         let panics: ServerProtocolTaskFn = Arc::new(|_, _| panic!("test: a responder's task"));
         let waits = counting_responder(&Arc::default());
-        conn.start_server_protocols(ends, panics, waits.clone(), waits.clone(), waits)
+        conn.start_server_protocols(ends, panics, waits.clone(), waits.clone(), waits, None)
             .unwrap();
 
         let chainsync = peer.chainsync_client_channel.as_ref().unwrap();

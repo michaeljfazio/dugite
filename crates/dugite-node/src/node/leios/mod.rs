@@ -1,0 +1,365 @@
+//! Endorser blocks over the network: LeiosNotify and LeiosFetch with every peer that runs
+//! NodeToNodeV_16 (CIP-0164; ouroboros-consensus 12.0.1 `MiniProtocol/LeiosNotify`,
+//! `MiniProtocol/LeiosFetch`).
+//!
+//! A peer announces an endorser block with the header that announces it, which is judged by our
+//! last final block ([`HeaderShadow::judge_announcement`]), and then offers its body and its
+//! transactions. A header of ChainSync that carries a certificate offers what its predecessor
+//! announced. [`fetch::Fetch`] decides what is fetched from whom, and what arrives is stored
+//! after it was checked. Chain selection hears of a complete one from the store.
+//!
+//! No lock is held over a wait or over file access.
+
+pub(crate) mod fetch;
+mod fetching;
+mod notified;
+mod serving;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use dugite_consensus::praos::OuroborosPraos;
+use dugite_mempool::Mempool;
+use dugite_network::error::ProtocolError;
+use dugite_network::protocol::leios_fetch::client::Request;
+use dugite_network::protocol::{leios_fetch, leios_notify};
+use dugite_primitives::block::BlockHeader;
+use dugite_primitives::hash::{blake2b_224, Hash32};
+use dugite_primitives::leios::{EndorserBlockLimits, LeiosPoint};
+use dugite_primitives::time::SlotNo;
+use dugite_storage::{EndorserBlocks, LeiosDb, SharedChainDb};
+use parking_lot::Mutex;
+use tokio::sync::{mpsc, Notify};
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+use super::header_shadow::HeaderShadow;
+use super::wire_header::WireHeader;
+use fetch::{Election, Fetch, Run};
+
+/// `interval` of the fetch logic: it decides at most this often.
+const DECIDE_EVERY: Duration = Duration::from_millis(20);
+
+/// How often what is older than our last final block is forgotten.
+const PRUNE_EVERY: Duration = Duration::from_secs(1);
+
+/// The requests of one peer that its client has not sent. The byte limits allow more only of tiny
+/// endorser blocks.
+const UNSENT_REQUESTS: usize = 1_000;
+
+/// A pool can announce two endorser blocks in one slot, and both are passed on as the proof of
+/// it. A third says nothing new.
+const ANNOUNCEMENTS_PER_ELECTION: usize = 2;
+
+/// What the runs of the two protocols share.
+pub(crate) struct LeiosNet {
+    store: Arc<LeiosDb>,
+    shadow: Arc<HeaderShadow>,
+    consensus: Arc<OuroborosPraos>,
+    chain_db: Arc<SharedChainDb>,
+    mempool: Arc<Mempool>,
+    fetch: Mutex<Fetch>,
+    log: serving::NotifyLog,
+    /// The headers that announced in each election and were passed on, two at most.
+    passed_on: Mutex<HashMap<Election, Vec<Hash32>>>,
+    /// Something changed that a decision of [`Fetch`] depends on.
+    changed: Notify,
+    /// The slot of our last final block, as [`Self::run`] last saw it. It can only be behind, so
+    /// no peer is blamed too early.
+    last_final: AtomicU64,
+    runs: AtomicU64,
+}
+
+impl LeiosNet {
+    pub(crate) fn new(
+        store: Arc<LeiosDb>,
+        shadow: Arc<HeaderShadow>,
+        consensus: Arc<OuroborosPraos>,
+        chain_db: Arc<SharedChainDb>,
+        mempool: Arc<Mempool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            shadow,
+            consensus,
+            chain_db,
+            mempool,
+            fetch: Mutex::new(Fetch::new()),
+            log: serving::NotifyLog::new(),
+            passed_on: Mutex::default(),
+            changed: Notify::new(),
+            last_final: AtomicU64::new(0),
+            runs: AtomicU64::new(1),
+        })
+    }
+
+    /// Decides what to fetch whenever something has changed. Never ends.
+    pub(crate) async fn run(self: Arc<Self>) {
+        let mut prune = tokio::time::interval(PRUNE_EVERY);
+        prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = prune.tick() => {
+                    self.log.prune(Utc::now());
+                    let tip = self.chain_db.read().await.get_immutable_tip_point();
+                    let slot = tip.and_then(|tip| tip.slot()).unwrap_or(SlotNo(0));
+                    if self.last_final.swap(slot.0, Ordering::Relaxed) == slot.0 {
+                        continue;
+                    }
+                    self.fetch.lock().prune(slot);
+                    self.passed_on.lock().retain(|election, _| election.slot >= slot);
+                }
+                () = self.changed.notified() => {}
+            }
+            let now = self.slot_of(Utc::now()).await;
+            let horizon = now.and_then(|now| self.limits_at(now)).map_or(0, |limits| {
+                // `3 * L_hdr + L_vote`, in slots of a second or longer.
+                (3 * limits.announcement_period_ms + limits.vote_period_ms).div_ceil(1_000)
+            });
+            let limits_at = |slot| self.limits_at(slot);
+            self.fetch.lock().decide(limits_at, now, horizon);
+            tokio::time::sleep(DECIDE_EVERY).await;
+        }
+    }
+
+    fn last_final(&self) -> SlotNo {
+        SlotNo(self.last_final.load(Ordering::Relaxed))
+    }
+
+    /// What an endorser block that is announced at `slot` is held to. `None` past the range of a
+    /// forecast from our last final block, and before Dijkstra.
+    fn limits_at(&self, slot: SlotNo) -> Option<EndorserBlockLimits> {
+        self.shadow.endorser_block_limits(slot)
+    }
+
+    async fn slot_of(&self, time: DateTime<Utc>) -> Option<SlotNo> {
+        let times = self.shadow.slot_times()?;
+        let summary = times.era_history.read().await;
+        let summary = summary.summary_at_tip(self.shadow.oldest_slot());
+        let at = summary.wallclock_to_slot(time, &times.system_start).ok()?;
+        Some(at.slot)
+    }
+
+    async fn onset_of(&self, slot: SlotNo) -> Option<DateTime<Utc>> {
+        let times = self.shadow.slot_times()?;
+        let summary = times.era_history.read().await;
+        let summary = summary.summary_at_tip(self.shadow.oldest_slot());
+        summary.slot_to_wallclock(slot, &times.system_start).ok()
+    }
+
+    /// Chain selection has a block with a valid certificate for this endorser block, and waits.
+    pub(crate) fn certified(&self, point: LeiosPoint) {
+        let complete = self.store.is_complete(point);
+        self.fetch.lock().certified(point, complete);
+        self.changed.notify_one();
+    }
+
+    /// A header that passed every check announces this endorser block.
+    fn announced(&self, announced: &Announced, header: &[u8], onset: DateTime<Utc>) {
+        if announced.election.slot >= self.last_final() {
+            let mut passed_on = self.passed_on.lock();
+            let headers = passed_on.entry(announced.election).or_default();
+            if headers.len() < ANNOUNCEMENTS_PER_ELECTION && !headers.contains(&announced.header) {
+                headers.push(announced.header);
+                self.log.announcement(announced.point(), header, onset);
+            }
+        }
+        let complete = self.store.is_complete(announced.point());
+        let mut fetch = self.fetch.lock();
+        fetch.announced(announced.election, announced.hash, complete);
+        drop(fetch);
+        self.changed.notify_one();
+    }
+
+    /// One run of the hot protocols with a peer. It ends when the last of its parts is dropped.
+    pub(crate) fn start_peer(self: &Arc<Self>) -> (Arc<LeiosPeer>, mpsc::Receiver<Request>) {
+        let run = self.runs.fetch_add(1, Ordering::Relaxed);
+        let (ask, requests) = mpsc::channel(UNSENT_REQUESTS);
+        self.fetch.lock().add_peer(run, ask);
+        let net = Arc::clone(self);
+        let certified = Mutex::default();
+        let peer = LeiosPeer {
+            net,
+            run,
+            certified,
+        };
+        (Arc::new(peer), requests)
+    }
+}
+
+/// One run of the hot protocols with a peer: its ChainSync, LeiosNotify and LeiosFetch clients.
+pub(crate) struct LeiosPeer {
+    net: Arc<LeiosNet>,
+    run: Run,
+    /// The endorser blocks that its ChainSync headers certified.
+    certified: Mutex<HashMap<Election, Hash32>>,
+}
+
+impl Drop for LeiosPeer {
+    fn drop(&mut self) {
+        self.net.fetch.lock().remove_peer(self.run);
+        self.net.changed.notify_one();
+    }
+}
+
+impl LeiosPeer {
+    /// The LeiosNotify client, until `stop`.
+    pub(crate) async fn run_notify(
+        self: &Arc<Self>,
+        channel: &mut dugite_network::MuxChannel,
+        stop: &CancellationToken,
+    ) -> Result<(), ProtocolError> {
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {}
+            () = channel.closed() => {}
+            () = self.net.reaches_the_present() => {}
+        }
+        let mut handler = notified::Notified::new(Arc::clone(self));
+        leios_notify::client::run(channel, &mut handler, stop).await
+    }
+
+    /// The LeiosFetch client, until `stop`.
+    pub(crate) async fn run_fetch(
+        self: &Arc<Self>,
+        channel: &mut dugite_network::MuxChannel,
+        requests: &mut mpsc::Receiver<Request>,
+        stop: &CancellationToken,
+    ) -> Result<(), ProtocolError> {
+        let mut handler = fetching::Fetching::new(Arc::clone(self));
+        leios_fetch::client::run(channel, requests, &mut handler, stop).await
+    }
+}
+
+impl LeiosNet {
+    /// Waits until a forecast from our last final block reaches the present: before that, no
+    /// announcement can be judged, and a peer would be blamed for it.
+    async fn reaches_the_present(&self) {
+        let mut changes = self.shadow.changes();
+        loop {
+            changes.borrow_and_update();
+            let now = self.slot_of(Utc::now()).await;
+            if now.is_some_and(|now| self.limits_at(now).is_some()) {
+                return;
+            }
+            debug!("LeiosNotify waits until our chain is near the present");
+            tokio::select! {
+                _ = changes.changed() => {}
+                () = tokio::time::sleep(Duration::from_secs(10)) => {}
+            }
+        }
+    }
+}
+
+/// The endorser block that the last header of a peer's chain announces, for the next one, which
+/// can certify it. One for each ChainSync client.
+#[derive(Default)]
+pub(crate) struct Predecessor {
+    at: Option<Hash32>,
+    announced: Option<Announced>,
+}
+
+struct Announced {
+    /// The hash of the header that announces it.
+    header: Hash32,
+    election: Election,
+    hash: Hash32,
+    size: u32,
+}
+
+impl Announced {
+    fn by(header: &BlockHeader) -> Option<Self> {
+        let announcement = header.leios.as_deref()?.eb_announcement?;
+        Some(Self {
+            header: header.header_hash,
+            election: Election {
+                slot: header.slot,
+                pool: blake2b_224(&header.issuer_vkey),
+            },
+            hash: announcement.hash,
+            size: announcement.size,
+        })
+    }
+
+    fn point(&self) -> LeiosPoint {
+        LeiosPoint {
+            slot: self.election.slot,
+            hash: self.hash,
+        }
+    }
+}
+
+impl LeiosNet {
+    /// A header that came by ChainSync has passed: `wrapped`, as it came. If it certifies the
+    /// endorser block that its predecessor announces, the peer has that one with all
+    /// transactions: it has the block, and no node has a block without them. `peer` is `None`
+    /// below NodeToNodeV_16. The error is what the peer did wrong.
+    pub(crate) async fn header_passed(
+        &self,
+        peer: Option<&LeiosPeer>,
+        before: &mut Predecessor,
+        arrived: &WireHeader,
+        wrapped: &[u8],
+    ) -> Result<(), String> {
+        let (Some(header), net) = (&arrived.header, self) else {
+            return Ok(());
+        };
+        let leios = header.leios.as_deref();
+        if leios.is_some_and(|leios| leios.contains_leios_cert) {
+            if before.at != Some(header.prev_hash) {
+                *before = net.predecessor(header.prev_hash).await;
+            }
+            if let (Some(certified), Some(peer)) = (&before.announced, peer) {
+                let point = certified.point();
+                {
+                    let mut known = peer.certified.lock();
+                    known.retain(|election, _| election.slot >= net.last_final());
+                    if *known.entry(certified.election).or_insert(point.hash) != point.hash {
+                        return Err(format!(
+                            "its headers certify two endorser blocks of one pool in slot {}",
+                            point.slot.0
+                        ));
+                    }
+                }
+                // By the view that the header was judged by: an endorser block is certified in
+                // the epoch of its announcement only.
+                let limits = net.shadow.own_endorser_block_limits(point.slot);
+                {
+                    let mut fetch = net.fetch.lock();
+                    fetch.offer_body(peer.run, point, certified.size, limits);
+                    fetch.offer_transactions(peer.run, point);
+                }
+                net.changed.notify_one();
+            }
+        }
+        before.at = Some(header.header_hash);
+        before.announced = Announced::by(header);
+        if let Some(announced) = &before.announced {
+            if let Some(onset) = net.onset_of(header.slot).await {
+                net.announced(announced, wrapped, onset);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl LeiosNet {
+    /// Of a block of ours, where a peer's chain begins for us.
+    async fn predecessor(&self, hash: Hash32) -> Predecessor {
+        let block = self.chain_db.read().await.get_block(&hash);
+        let announced = block.ok().flatten().and_then(|cbor| {
+            Announced::by(
+                &dugite_serialization::decode_block_minimal(&cbor)
+                    .ok()?
+                    .header,
+            )
+        });
+        Predecessor {
+            at: Some(hash),
+            announced,
+        }
+    }
+}

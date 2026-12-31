@@ -242,6 +242,35 @@ fn peersharing_not_agreed() -> ServerProtocolTaskFn {
     })
 }
 
+/// The LeiosNotify and LeiosFetch responders.
+fn leios_server_tasks(leios: &Arc<LeiosNet>) -> [ServerProtocolTaskFn; 2] {
+    let ended = |result: Result<(), ProtocolError>| match result {
+        Ok(()) => ServerProtocolOutcome::ClientDone,
+        Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
+    };
+    let (notify, fetch) = (Arc::clone(leios), Arc::clone(leios));
+    [
+        Arc::new(move |mut channel, cancel| {
+            let leios = Arc::clone(&notify);
+            Box::pin(async move {
+                tokio::select! {
+                    result = leios.serve_notify(&mut channel) => ended(result),
+                    () = cancel.cancelled() => ServerProtocolOutcome::Cancelled,
+                }
+            })
+        }),
+        Arc::new(move |mut channel, cancel| {
+            let leios = Arc::clone(&fetch);
+            Box::pin(async move {
+                tokio::select! {
+                    result = leios.serve_fetch(&mut channel) => ended(result),
+                    () = cancel.cancelled() => ServerProtocolOutcome::Cancelled,
+                }
+            })
+        }),
+    ]
+}
+
 /// The N2N KeepAlive responder.
 pub(crate) fn keepalive_server_task(addr: SocketAddr) -> ServerProtocolTaskFn {
     Arc::new(move |mut channel, cancel: CancellationToken| {
@@ -850,8 +879,10 @@ pub(crate) enum PeerFailureKind {
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
 
+use dugite_network::error::ProtocolError;
 use dugite_network::log_for_peer;
 use dugite_network::peer::governor::GovernorAction;
+use dugite_network::protocol::leios_fetch::client::Request as LeiosRequest;
 use dugite_network::RollbackAnnouncement;
 use dugite_network::{BlockAnnouncement, TxValidator};
 
@@ -862,6 +893,7 @@ use dugite_storage::SharedChainDb;
 
 use super::arrived_blocks::ArrivedBlocks;
 use super::fetched_hashes::{FetchedHashes, Followed, OnItsWay, OnTheWay};
+use super::leios::{LeiosNet, LeiosPeer};
 use super::networking::{ConnectionDirection, NextDial, NodePeerManager};
 use super::peer_connection::{
     catch_panic, ClientProtocolOutcome, ConnectionNumber, PeerConnection, PeerConnectionDirection,
@@ -1555,8 +1587,10 @@ struct CleanEnd {
     /// Asks the hot protocols to end, each at the next point its protocol
     /// allows: Haskell's `Terminate` control message.
     stop: CancellationToken,
-    /// How many of the three have sent their final message.
+    /// How many of them have sent their final message.
     done: Arc<std::sync::atomic::AtomicUsize>,
+    /// LeiosNotify and LeiosFetch run too.
+    with_leios: bool,
     /// How ChainSync ended.
     result: Arc<std::sync::OnceLock<ChainSyncClientResult>>,
     /// Asked for by the governor: no failure is counted if it does not work.
@@ -1573,7 +1607,7 @@ impl CleanEnd {
     }
 
     fn all_are_done(&self) -> bool {
-        self.done.load(std::sync::atomic::Ordering::Acquire) == 3
+        self.done.load(std::sync::atomic::Ordering::Acquire) == if self.with_leios { 5 } else { 3 }
     }
 
     /// How long the peer is not promoted again. The delay is ChainSync's, the
@@ -1772,6 +1806,8 @@ pub struct ConnectionLifecycleManager {
 
     /// Created with each run of the hot protocols, by `make_chainsync_task`.
     clean_ends: HashMap<SocketAddr, CleanEnd>,
+    /// `None` for a chain without Dijkstra.
+    leios: Option<Arc<LeiosNet>>,
 
     /// How the last ChainSync run on each connection ended, if it has. Kept after the
     /// protocols have stopped: see [`Self::delay_of_the_last_run`].
@@ -2043,6 +2079,7 @@ impl ConnectionLifecycleManager {
             fetch_turns: Default::default(),
             blocks_on_the_way: Default::default(),
             clean_ends: HashMap::new(),
+            leios: None,
             run_results: HashMap::new(),
             no_shared_chain: Default::default(),
             sync_trusted_clamp: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
@@ -2105,6 +2142,11 @@ impl ConnectionLifecycleManager {
     /// duplex-paired source-port binding. Call once after construction.
     pub fn set_local_listen_addr(&mut self, addr: SocketAddr) {
         self.local_listen_addr = Some(addr);
+    }
+
+    /// Before the first connection.
+    pub(crate) fn set_leios(&mut self, leios: Arc<LeiosNet>) {
+        self.leios = Some(leios);
     }
 
     /// Count the connections that we open with those that the server accepts.
@@ -2542,12 +2584,20 @@ impl ConnectionLifecycleManager {
         // Create task closures BEFORE taking the mutable borrow on connections,
         // since the factory methods borrow `self` immutably.
         let number = self.connections[&cid].number();
-        let chainsync_fn = self.make_chainsync_task(addr, number);
+        let leios = self.leios.as_ref();
+        let leios = leios.filter(|_| self.connections[&cid].has_leios());
+        let leios = leios.map(LeiosNet::start_peer);
+        let leios_peer = leios.as_ref().map(|(peer, _)| Arc::clone(peer));
+        let chainsync_fn = self.make_chainsync_task(addr, number, leios_peer);
         let blockfetch_fn = self.make_blockfetch_task(addr, number);
         let txsubmission_fn = self.make_txsubmission_task(addr);
+        let leios = leios.map(|(peer, requests)| self.make_leios_tasks(addr, &peer, requests));
 
         let conn = self.connections.get_mut(&cid).unwrap();
         conn.start_hot_protocols(chainsync_fn, blockfetch_fn, txsubmission_fn)?;
+        if let Some([notify, fetch]) = leios {
+            conn.start_leios(notify, fetch)?;
+        }
 
         // Update peer manager: warm -> hot, the failure count cleared 120 s
         // from now unless it fails first.
@@ -4040,8 +4090,13 @@ impl ConnectionLifecycleManager {
         &mut self,
         addr: SocketAddr,
         connection: ConnectionNumber,
+        leios_peer: Option<Arc<LeiosPeer>>,
     ) -> ProtocolTaskFn {
-        let clean_end = CleanEnd::default();
+        let leios = self.leios.clone();
+        let clean_end = CleanEnd {
+            with_leios: leios_peer.is_some(),
+            ..CleanEnd::default()
+        };
         self.clean_ends.insert(addr, clean_end.clone());
         self.run_results
             .insert(connection, clean_end.result.clone());
@@ -4113,6 +4168,7 @@ impl ConnectionLifecycleManager {
                         trustable,
                         connection,
                         peer_metrics,
+                        leios.map(|leios| (leios, leios_peer)),
                     )
                     .await;
                     // Before the drain, which can last until the peer's next
@@ -5528,6 +5584,49 @@ impl ConnectionLifecycleManager {
         })
     }
 
+    /// The LeiosNotify and LeiosFetch client tasks for a peer.
+    fn make_leios_tasks(
+        &self,
+        addr: SocketAddr,
+        peer: &Arc<LeiosPeer>,
+        mut requests: mpsc::Receiver<LeiosRequest>,
+    ) -> [ProtocolTaskFn; 2] {
+        let clean_end = self.clean_ends.get(&addr).cloned().unwrap_or_default();
+        let (notify, notify_end) = (Arc::clone(peer), clean_end.clone());
+        let (fetch, fetch_end) = (Arc::clone(peer), clean_end);
+        let ended = |clean_end: CleanEnd, result: Result<(), ProtocolError>| match result {
+            Ok(()) => {
+                clean_end.one_is_done();
+                ClientProtocolOutcome::Ended
+            }
+            Err(e) => ClientProtocolOutcome::Failed(e.to_string()),
+        };
+        [
+            Box::new(move |mut channel, cancel| {
+                Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => ClientProtocolOutcome::Ended,
+                        result = notify.run_notify(&mut channel, &notify_end.stop) => {
+                            ended(notify_end, result)
+                        }
+                    }
+                })
+            }),
+            Box::new(move |mut channel, cancel| {
+                Box::pin(async move {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => ClientProtocolOutcome::Ended,
+                        result = fetch.run_fetch(&mut channel, &mut requests, &fetch_end.stop) => {
+                            ended(fetch_end, result)
+                        }
+                    }
+                })
+            }),
+        ]
+    }
+
     // ─── Server Protocol Task Factories ─────────────────────────────────────
     //
     // These create responder-side protocol closures for duplex connections.
@@ -5693,7 +5792,8 @@ impl ConnectionLifecycleManager {
         } else {
             peersharing_not_agreed()
         };
-        conn.start_server_protocols(cs, bf, tx, ka, ps)
+        let leios = self.leios.as_ref().filter(|_| conn.has_leios());
+        conn.start_server_protocols(cs, bf, tx, ka, ps, leios.map(leios_server_tasks))
     }
 
     /// Register an inbound connection from the N2N listener background task.
@@ -7403,7 +7503,7 @@ pub(crate) mod tests {
         let (mut lc, mut peer_failure_rx) =
             ConnectionLifecycleManager::new_for_test_with_failure_rx();
         let addr: SocketAddr = "127.0.0.1:39499".parse().unwrap();
-        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE, None);
         let task = task(closed_ingress_channel(), CancellationToken::new());
         let outcome = tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -7421,7 +7521,7 @@ pub(crate) mod tests {
         let (mut lc, mut peer_failure_rx) =
             ConnectionLifecycleManager::new_for_test_with_failure_rx();
         let addr: SocketAddr = "127.0.0.1:39500".parse().unwrap();
-        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE, None);
         let channel = closed_ingress_channel();
         let cancel = CancellationToken::new();
         cancel.cancel(); // pre-cancel before the task runs
@@ -8807,7 +8907,7 @@ pub(crate) mod tests {
         );
 
         let cancel = CancellationToken::new();
-        let task_fn = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
+        let task_fn = lc.make_chainsync_task(addr, ConnectionNumber::NONE, None);
 
         // Spawn the task — it will:
         //   1. Select the points to offer (fast, no I/O)
@@ -8955,7 +9055,7 @@ pub(crate) mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE, None);
         let mut handle = tokio::spawn(task(channel, cancel.clone()));
 
         // MsgFindIntersect goes out; answer with an intersection at Origin.
@@ -9525,7 +9625,7 @@ pub(crate) mod tests {
         channel: dugite_network::MuxChannel,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<ClientProtocolOutcome> {
-        tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
+        tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE, None)(
             channel, cancel,
         ))
     }
@@ -9626,7 +9726,7 @@ pub(crate) mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE, None);
         let handle = tokio::spawn(task(channel, cancel.clone()));
 
         let (_, _, find) = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
@@ -11140,7 +11240,7 @@ mod forecast_horizon_intake_tests {
         );
         let served = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
+        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE, None)(
             channel,
             cancel.clone(),
         ));
@@ -11361,7 +11461,7 @@ mod byron_intake_tests {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
+        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE, None)(
             channel,
             cancel.clone(),
         ));
@@ -11482,7 +11582,7 @@ mod byron_intake_tests {
             64 * 1024,
             Arc::new(AtomicUsize::new(0)),
         );
-        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
+        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE, None)(
             channel,
             CancellationToken::new(),
         ));

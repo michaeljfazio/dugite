@@ -188,6 +188,52 @@ pub(crate) fn wrong_era(slot: SlotNo, due: Era, tagged: Era) -> ConsensusError {
     ))
 }
 
+/// What an announcement of an endorser block that did not come with its chain is judged by, once
+/// [`prepare_announcement`] found nothing wrong.
+pub(crate) struct AnnouncementCheck {
+    pub check: Box<CryptoCheck>,
+    /// The operational certificate is older than the last one of its issuer that we know of
+    /// (`StaleOCIN`). That can be for our lag, so it is no fault, but the header is not used.
+    pub stale: bool,
+}
+
+/// Judges a header by our last final block, `chain`, and not by its predecessor
+/// (`validateAnnouncementHeader`, ouroboros-consensus 12.0.1
+/// `MiniProtocol/LeiosNotify/Client/Announcements/Validation.hs`, and
+/// `validateLeiosAnnouncementPolyPraos`): without the checks against the predecessor, that on
+/// what it certifies among them, and with an operational certificate of any later number.
+pub(crate) fn prepare_announcement(
+    clock: &HeaderClock,
+    views: &HeaderViews,
+    security_param: u64,
+    consensus: &OuroborosPraos,
+    chain: &Chain<'_>,
+    arrived: &Arrived<'_>,
+) -> Result<Result<AnnouncementCheck, ConsensusError>, Wait> {
+    let mut check = match prepare_by(
+        clock,
+        views,
+        security_param,
+        consensus,
+        chain,
+        arrived,
+        false,
+    ) {
+        Prepared::Wait(why) => return Err(why),
+        Prepared::Bad(e) => return Ok(Err(e)),
+        Prepared::OlderEra => {
+            let what = "an announcement in an era without endorser blocks".into();
+            return Ok(Err(ConsensusError::WrongEra(what)));
+        }
+        Prepared::Check(check) => check,
+    };
+    let pool = blake2b_224(&arrived.header.issuer_vkey);
+    let number = arrived.header.operational_cert.sequence_number;
+    let stale = check.counters.get(&pool).is_some_and(|last| number < *last);
+    check.counters.insert(pool, number);
+    Ok(Ok(AnnouncementCheck { check, stale }))
+}
+
 pub(crate) fn prepare(
     clock: &HeaderClock,
     views: &HeaderViews,
@@ -195,6 +241,27 @@ pub(crate) fn prepare(
     consensus: &OuroborosPraos,
     chain: &Chain<'_>,
     arrived: &Arrived<'_>,
+) -> Prepared {
+    prepare_by(
+        clock,
+        views,
+        security_param,
+        consensus,
+        chain,
+        arrived,
+        true,
+    )
+}
+
+/// `extends`: the header is the next one after `chain.parent`.
+fn prepare_by(
+    clock: &HeaderClock,
+    views: &HeaderViews,
+    security_param: u64,
+    consensus: &OuroborosPraos,
+    chain: &Chain<'_>,
+    arrived: &Arrived<'_>,
+    extends: bool,
 ) -> Prepared {
     let parent = chain.parent;
     let header = arrived.header;
@@ -207,7 +274,7 @@ pub(crate) fn prepare(
     // `validateEnvelope`, in its order (`HeaderValidation.hs`).
     // Byron's is left out: an EBB shares its predecessor's number. A Byron tag on
     // a later era's slot is refused below.
-    if arrived.era != Era::Byron {
+    if extends && arrived.era != Era::Byron {
         if let Err(e) = envelope(consensus, parent, header) {
             return Prepared::Bad(e);
         }
@@ -231,11 +298,13 @@ pub(crate) fn prepare(
     }
 
     // The first of the protocol's own checks, before the KES and VRF ones.
-    if let Err(e) = dugite_consensus::check_leios_header(
-        header,
-        view.leios.as_ref(),
-        parent.certifiable_at(clock, slot),
-    ) {
+    let limits = view.leios.as_ref();
+    let leios = if extends {
+        dugite_consensus::check_leios_header(header, limits, parent.certifiable_at(clock, slot))
+    } else {
+        dugite_consensus::check_leios_announcement(header, limits)
+    };
+    if let Err(e) = leios {
         return Prepared::Bad(e);
     }
 

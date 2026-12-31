@@ -24,7 +24,7 @@ pub mod ingress;
 pub mod segment;
 
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
@@ -62,6 +62,8 @@ pub struct MuxHandle {
     senders: HashMap<(u16, Direction), (SwappableSender, usize, Arc<AtomicUsize>)>,
     /// Egress sender — cloned into fresh `MuxChannel` returned by `resubscribe()`.
     egress_tx: mpsc::Sender<(u16, Direction, Bytes)>,
+    /// The protocols that the connection does not have after all.
+    unsubscribed: Arc<Mutex<HashSet<u16>>>,
 }
 
 impl MuxHandle {
@@ -74,7 +76,15 @@ impl MuxHandle {
         Self {
             senders: HashMap::new(),
             egress_tx,
+            unsubscribed: Arc::default(),
         }
+    }
+
+    /// The negotiated version does not have this protocol: a frame of it ends the connection, as
+    /// one of any unknown protocol does. (Channels are made before the handshake, when the
+    /// version is not known.)
+    pub fn unsubscribe(&self, protocol_id: u16) {
+        self.unsubscribed.lock().insert(protocol_id);
     }
 
     /// Atomically install a fresh ingress receiver for the given
@@ -202,6 +212,8 @@ pub struct Mux<B: Bearer> {
     /// `MuxHandle::resubscribe()` can atomically swap the sender after hot
     /// protocol tasks exit.
     handle_senders: HashMap<(u16, Direction), (SwappableSender, usize, Arc<AtomicUsize>)>,
+    /// Shared with the [`MuxHandle`].
+    unsubscribed: Arc<Mutex<HashSet<u16>>>,
     /// See [`Mux::first_write`].
     first_write: CancellationToken,
     close: CancellationToken,
@@ -224,6 +236,7 @@ impl<B: Bearer> Mux<B> {
             egress_rx: Some(egress_rx),
             ingress_routes: HashMap::new(),
             handle_senders: HashMap::new(),
+            unsubscribed: Arc::default(),
             first_write: CancellationToken::new(),
             close: CancellationToken::new(),
             bearer_end: Arc::default(),
@@ -266,6 +279,7 @@ impl<B: Bearer> Mux<B> {
         MuxHandle {
             senders: std::mem::take(&mut self.handle_senders),
             egress_tx: self.egress_tx.clone(),
+            unsubscribed: Arc::clone(&self.unsubscribed),
         }
     }
 
@@ -468,7 +482,7 @@ impl<B: Bearer> Mux<B> {
         });
 
         // Ingress task: reads SDU frames via the read channel
-        let ingress_task = ingress::IngressTask::new(routes);
+        let ingress_task = ingress::IngressTask::new(routes).without(self.unsubscribed);
         let ingress_handle = tokio::spawn(async move {
             ingress_task
                 .run(move |n: usize| {

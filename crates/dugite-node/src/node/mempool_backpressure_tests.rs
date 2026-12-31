@@ -626,6 +626,7 @@ async fn a_parked_tx_handler_leaves_the_rest_of_the_connection_running() {
         ),
         super::connection_lifecycle::keepalive_server_task(listen_addr),
         idle_responder(),
+        None,
     )
     .expect("start server protocols");
 
@@ -1105,6 +1106,7 @@ async fn parked_peer(f: &Arc<Fixture>, tx: &[u8], outbound: bool) -> ParkedPeer 
         ),
         super::connection_lifecycle::keepalive_server_task(listen_addr),
         idle_responder(),
+        None,
     )
     .expect("start server protocols");
 

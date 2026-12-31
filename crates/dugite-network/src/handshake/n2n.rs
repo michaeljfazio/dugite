@@ -1,6 +1,7 @@
 //! N2N (node-to-node) handshake version data codec.
 //!
-//! Supports protocol versions V14 and V15, as cardano-node 11.2.4 does by default.
+//! Supports protocol versions V14 and V15, as cardano-node 11.2.4 does by default, and V16 of
+//! cardano-node 12.0.1 in a build that follows protocol version 12.
 //!
 //! Version data wire format (CBOR array):
 //! ```text
@@ -13,6 +14,7 @@
 //! - `peer_sharing`: AND(ours, theirs) — both must opt in
 //! - `query`: OR(ours, theirs) — either side can request query mode
 
+use dugite_serialization::supported::HIGHEST_PROTOCOL_VERSION;
 use minicbor::{Decoder, Encoder};
 
 use super::term;
@@ -20,15 +22,19 @@ use super::term;
 /// N2N protocol version numbers.
 pub const N2N_V14: u16 = 14;
 pub const N2N_V15: u16 = 15;
+/// LeiosNotify and LeiosFetch run from here on. The version data is that of V14.
+pub const N2N_V16: u16 = 16;
 
 /// All N2N versions we support, in preference order (highest first).
 ///
-/// cardano-node 11.2.4 also knows 16, which adds a `perasSupport` flag to the
-/// version data. It is experimental: `latestReleasedNodeVersion`
-/// (ouroboros-consensus 5.5.0.0 `Cardano/Node.hs`) is 15, and the node leaves
-/// higher ones out of its table unless `srnEnableInDevelopmentVersions` is set.
-/// dugite has no Peras, and so no use for 16.
-pub const N2N_VERSIONS: &[u16] = &[N2N_V15, N2N_V14];
+/// 16 goes with protocol version 12: endorser blocks are of no use to a node that cannot follow
+/// the chain that has them. What cardano-node 11.2.4 calls 16 is experimental there and never
+/// offered. 17 adds Peras, which dugite does not have.
+pub const N2N_VERSIONS: &[u16] = if HIGHEST_PROTOCOL_VERSION >= 12 {
+    &[N2N_V16, N2N_V15, N2N_V14]
+} else {
+    &[N2N_V15, N2N_V14]
+};
 
 /// N2N version data exchanged during handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,7 +51,7 @@ pub struct N2NVersionData {
 
 /// Haskell's `show` of the `NodeToNodeVersionData` (ouroboros-network f4bf3dd066
 /// `Cardano/Network/NodeToNode/Version.hs` L117-124), which cardano-node puts in its refusals.
-/// `perasSupport` is `PerasUnsupported` in every version before 16.
+/// `perasSupport` is `PerasUnsupported` in every version before 17.
 impl std::fmt::Display for N2NVersionData {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(

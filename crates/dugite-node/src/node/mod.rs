@@ -52,6 +52,7 @@ mod historicity;
 mod invalid_block_punishment;
 mod invalid_blocks;
 pub(crate) mod ledger_view;
+pub(crate) mod leios;
 pub(crate) mod linked_task;
 pub(crate) mod local_state;
 pub(crate) mod n2c_query;
@@ -1599,6 +1600,8 @@ pub struct Node {
     pub(crate) chain_db: Arc<SharedChainDb>,
     /// The endorser blocks of the ChainDB, which can be asked without its lock.
     pub(crate) endorser_blocks: Option<Arc<dugite_storage::LeiosDb>>,
+    /// The endorser blocks over the network, once it runs.
+    leios: Option<Arc<leios::LeiosNet>>,
     pub(crate) ledger_state: Arc<RwLock<LedgerState>>,
     /// Lock-free read-only view of stable ledger state, published by the
     /// apply path after each successful advance (issue #651 P2 / #652 P0).
@@ -4461,6 +4464,7 @@ impl Node {
             topology: args.topology,
             chain_db: Arc::clone(&chain_db),
             endorser_blocks,
+            leios: None,
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
@@ -7037,6 +7041,22 @@ impl Node {
                 .unwrap_or(Duration::ZERO),
         );
         lifecycle.set_inbound_connections(inbound_connections);
+        if let Some(store) = &self.endorser_blocks {
+            let leios = leios::LeiosNet::new(
+                Arc::clone(store),
+                self.header_shadow.clone(),
+                Arc::new(self.consensus.clone()),
+                self.chain_db.clone(),
+                self.mempool.clone(),
+            );
+            tasks.spawn(
+                "endorser block fetch",
+                &shutdown_rx,
+                Arc::clone(&leios).run(),
+            );
+            lifecycle.set_leios(Arc::clone(&leios));
+            self.leios = Some(leios);
+        }
         // Outbound connections share the listen address only when this node is
         // also a responder; an InitiatorOnly node has none to share.
         if let Some(local) = outbound_pairing_addr(self.config.diffusion_mode, self.listen_addr) {
