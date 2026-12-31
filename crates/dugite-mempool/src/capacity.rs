@@ -31,7 +31,9 @@
 //!   `mempoolCapacityOverride = NoMempoolCapacityBytesOverride`).
 
 use dugite_ledger::utxo::UtxoLookup;
-use dugite_ledger::validation::ValidationError;
+use dugite_ledger::validation::{
+    max_ref_script_size_per_block, max_ref_script_size_per_tx, ValidationError,
+};
 use dugite_primitives::era::Era;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::Transaction;
@@ -40,10 +42,6 @@ use dugite_primitives::transaction::Transaction;
 pub const FIXED_BLOCK_BODY_OVERHEAD: u64 = 1024;
 /// `perTxOverhead` (`Shelley/Ledger/Mempool.hs` L204-205).
 pub const PER_TX_OVERHEAD: u64 = 4;
-/// Conway `ppMaxRefScriptSizePerBlockG` (cardano-ledger `Conway/PParams.hs` L983).
-pub const CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK: u64 = 1024 * 1024;
-/// Conway `ppMaxRefScriptSizePerTxG` (cardano-ledger `Conway/PParams.hs` L982).
-pub const CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX: u64 = 200 * 1024;
 
 /// One point of Haskell's `TxMeasure`: what a transaction costs, or what the mempool holds.
 ///
@@ -134,34 +132,14 @@ pub fn compute_mempool_capacity(unit: TxMeasure, override_bytes: Option<u32>) ->
     unit.times(unit_count)
 }
 
-/// The per-block reference-script limit, for the eras that measure reference scripts.
+/// The ledger's per-block reference-script limit, for the eras that measure reference scripts.
 fn max_ref_scripts_per_block(pp: &ProtocolParameters, era: Era) -> Option<u64> {
-    match era {
-        Era::Conway => Some(CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK),
-        e if e > Era::Conway => Some(
-            pp.dijkstra
-                .as_ref()
-                .map_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK, |d| {
-                    u64::from(d.max_ref_script_size_per_block)
-                }),
-        ),
-        _ => None,
-    }
+    (era >= Era::Conway).then(|| max_ref_script_size_per_block(pp))
 }
 
-/// The per-transaction reference-script limit, for the eras that measure reference scripts.
+/// The ledger's per-transaction limit, for the same eras.
 fn max_ref_scripts_per_tx(pp: &ProtocolParameters, era: Era) -> Option<u64> {
-    match era {
-        Era::Conway => Some(CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX),
-        e if e > Era::Conway => Some(
-            pp.dijkstra
-                .as_ref()
-                .map_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX, |d| {
-                    u64::from(d.max_ref_script_size_per_tx)
-                }),
-        ),
-        _ => None,
-    }
+    (era >= Era::Conway).then(|| max_ref_script_size_per_tx(pp))
 }
 
 /// The summed `ExUnits` the transaction's redeemers declare (`getTotalExUnits`), as memory and
@@ -328,6 +306,26 @@ mod tests {
         assert_eq!(babbage.ex_steps, 40_000_000_000);
         let mary = compute_mempool_capacity(block_capacity(&pp, Era::Mary), None);
         assert_eq!((mary.ex_mem, mary.ex_steps), (u64::MAX, u64::MAX));
+    }
+
+    /// The limits on reference scripts are the ledger's, which reads Dijkstra's parameters 34 and
+    /// 35; Conway has constants, and no era before it has a limit.
+    #[test]
+    fn reference_script_limits_are_those_of_the_ledger() {
+        let mut pp = mainnet_like();
+        let of = |pp: &ProtocolParameters, era| {
+            let per_block = max_ref_scripts_per_block(pp, era);
+            (per_block, max_ref_scripts_per_tx(pp, era))
+        };
+        assert_eq!(of(&pp, Era::Babbage), (None, None));
+        assert_eq!(of(&pp, Era::Conway), (Some(1_048_576), Some(204_800)));
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let mut dijkstra = genesis.pparams;
+        dijkstra.max_ref_script_size_per_block = 7_000;
+        dijkstra.max_ref_script_size_per_tx = 3_000;
+        pp.dijkstra = Some(dijkstra);
+        assert_eq!(of(&pp, Era::Dijkstra), (Some(7_000), Some(3_000)));
+        assert_eq!(block_capacity(&pp, Era::Dijkstra).ref_scripts_bytes, 7_000);
     }
 
     #[test]
