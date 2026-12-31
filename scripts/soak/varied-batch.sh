@@ -70,8 +70,7 @@ SUBMITTED_TXIDS=()
 submit_signed() {
     local file="$1" label="$2"
     local txid
-    # dugite-cli emits "Transaction hash: <hash>\n<hash>" — take the bare hash on the last line.
-    txid=$("$CLI" transaction txid --tx-file "$file" 2>/dev/null \
+    txid=$("$CLI" transaction txid --tx-file "$file" --output-text 2>/dev/null \
         | awk '/^[0-9a-f]{64}$/ {print; exit}')
     [[ -z "$txid" ]] && txid="?"
     local out
@@ -226,7 +225,7 @@ EOF
                 --signing-key-file "$SKEY" \
                 --out-file "$SIGNED" >/dev/null 2>&1 \
                 || { emit "D chain $n: sign FAIL"; REJECTED=$((REJECTED+1)); break; }
-            next_txid=$("$CLI" transaction txid --tx-file "$SIGNED" 2>/dev/null \
+            next_txid=$("$CLI" transaction txid --tx-file "$SIGNED" --output-text 2>/dev/null \
                 | awk '/^[0-9a-f]{64}$/ {print; exit}')
             [[ -z "$next_txid" ]] && { emit "D chain $n: txid extract FAIL"; REJECTED=$((REJECTED+1)); break; }
             submit_signed "$SIGNED" "D chain   $n/3"

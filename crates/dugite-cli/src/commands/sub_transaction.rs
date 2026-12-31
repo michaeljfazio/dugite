@@ -33,7 +33,7 @@ use super::guards::{SubGuards, TopLevelGuards};
 use super::ledger_json::list;
 use super::min_fee::elements;
 use super::script_witnesses::Within;
-use super::transaction::{read_parameters, write_tagged_set, write_var_len_list, TxArgs};
+use super::transaction::{read_parameters, write_tagged_set, write_var_len_list, IdFormat, TxArgs};
 use super::tx_file::canonical;
 
 pub const UNSIGNED_TYPE: &str = "Unwitnessed SubTx DijkstraEra";
@@ -109,15 +109,8 @@ enum SubTransactionSubcommand {
         /// from standard input.
         #[arg(long = "signed-sub-tx-file", value_name = "FILEPATH")]
         signed_sub_tx_file: Option<PathBuf>,
-        /// Format output to JSON (default).
-        #[arg(long = "output-json", conflicts_with_all = ["output_text", "output_yaml"])]
-        output_json: bool,
-        /// Format output to TEXT.
-        #[arg(long = "output-text", conflicts_with = "output_yaml")]
-        output_text: bool,
-        /// Format output to YAML.
-        #[arg(long = "output-yaml")]
-        output_yaml: bool,
+        #[command(flatten)]
+        format: IdFormat,
     },
 }
 
@@ -153,9 +146,7 @@ impl SubTransactionCmd {
             SubTransactionSubcommand::Txid {
                 sub_tx_file,
                 signed_sub_tx_file,
-                output_text,
-                output_yaml,
-                ..
+                format,
             } => {
                 let (path, ty) = match (sub_tx_file, signed_sub_tx_file) {
                     (Some(p), None) => (p, UNSIGNED_TYPE),
@@ -163,18 +154,7 @@ impl SubTransactionCmd {
                     _ => bail!("Missing: (--sub-tx-file FILEPATH | --signed-sub-tx-file FILEPATH)"),
                 };
                 let tx = SubTx::parse(&read_envelope(&path, ty)?)?;
-                let id = hex::encode(tx.id());
-                let out = if output_text {
-                    format!("{id}\n")
-                } else {
-                    let v = serde_json::json!({ "txhash": id });
-                    if output_yaml {
-                        format!("{}\n", super::friendly::encode_yaml(&v))
-                    } else {
-                        format!("{}\n", super::friendly::encode_json(&v))
-                    }
-                };
-                print!("{out}");
+                println!("{}", format.text(&hex::encode(tx.id())));
                 Ok(())
             }
         }

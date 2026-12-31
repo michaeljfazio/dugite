@@ -111,9 +111,15 @@ fn build_sign_submit(
         &tx_signed,
     ]);
 
-    let txid = run_cli_ok(&["transaction", "txid", "--tx-file", &tx_signed])
-        .trim()
-        .to_string();
+    let txid = run_cli_ok(&[
+        "transaction",
+        "txid",
+        "--output-text",
+        "--tx-file",
+        &tx_signed,
+    ])
+    .trim()
+    .to_string();
 
     run_cli_ok(&[
         "transaction",
@@ -269,9 +275,15 @@ fn tier2_metadata_transaction() {
         &tx_signed,
     ]);
 
-    let txid = run_cli_ok(&["transaction", "txid", "--tx-file", &tx_signed])
-        .trim()
-        .to_string();
+    let txid = run_cli_ok(&[
+        "transaction",
+        "txid",
+        "--output-text",
+        "--tx-file",
+        &tx_signed,
+    ])
+    .trim()
+    .to_string();
 
     run_cli_ok(&[
         "transaction",

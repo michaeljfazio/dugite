@@ -116,7 +116,7 @@ for i in $(seq 1 "$TX_COUNT"); do
         --socket-path "$SOCKET" \
         --testnet-magic $MAGIC 2>&1) && RC=0 || RC=$?
 
-    TXID=$("$CLI" transaction txid --tx-file "$SIGNED" 2>/dev/null || echo "?")
+    TXID=$("$CLI" transaction txid --tx-file "$SIGNED" --output-text 2>/dev/null || echo "?")
     ((SUBMITTED++)) || true
 
     if [[ $RC -eq 0 ]]; then

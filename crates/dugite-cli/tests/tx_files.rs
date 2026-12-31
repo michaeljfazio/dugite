@@ -258,13 +258,39 @@ fn a_transaction_id_is_that_of_cardano_cli_or_an_error() {
             _ => case["txid"].as_str(),
         };
         for option in ["--tx-file", "--tx-body-file"] {
-            let output = dugite(dir.path(), &["transaction", "txid", option, "x"]);
+            let output = dugite(
+                dir.path(),
+                &["transaction", "txid", option, "x", "--output-text"],
+            );
             let printed = String::from_utf8(output.stdout).unwrap();
             let ours = output.status.success().then(|| printed.trim_end());
             assert_eq!(ours, expected, "{kind} {}", &cbor[..4]);
             assert!(ours.is_some() || printed.is_empty(), "{kind}: {printed}");
         }
     }
+}
+
+/// cardano-cli 12.0.0.0 and 11.7.0.0 print this for `transaction txid`, YAML with an empty line.
+#[test]
+fn a_transaction_id_is_printed_as_by_cardano_cli() {
+    let (dir, recorded) = recorded();
+    let case = &recorded["txids"][0];
+    let [kind, cbor, id] = ["type", "cborHex", "txid"].map(|field| case[field].as_str().unwrap());
+    write_file(dir.path(), kind, cbor);
+    let json = format!("{{\n    \"txhash\": \"{id}\"\n}}\n");
+    for (format, expected) in [
+        (&[][..], json.clone()),
+        (&["--output-json"], json),
+        (&["--output-text"], format!("{id}\n")),
+        (&["--output-yaml"], format!("txhash: {id}\n\n")),
+    ] {
+        let line = [&["transaction", "txid", "--tx-file", "x"], format].concat();
+        let output = dugite(dir.path(), &line);
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    }
+    let two = "transaction txid --tx-file x --output-text --output-yaml";
+    let two: Vec<&str> = two.split(' ').collect();
+    assert!(!dugite(dir.path(), &two).status.success());
 }
 
 /// All commands that read a transaction take the same files: `submit` used to send what was in
@@ -363,7 +389,13 @@ fn view_prints_what_is_in_the_transaction() {
     let printed = String::from_utf8(output.stdout).unwrap();
     let txid = dugite(
         dir.path(),
-        &["transaction", "txid", "--tx-file", "tx-script"],
+        &[
+            "transaction",
+            "txid",
+            "--tx-file",
+            "tx-script",
+            "--output-text",
+        ],
     );
     let txid = String::from_utf8(txid.stdout).unwrap();
     for line in [
