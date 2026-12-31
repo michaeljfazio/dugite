@@ -10,6 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
 use dugite_ledger::state::{LedgerStateSnapshot, ProposalState};
@@ -20,8 +21,10 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::GovActionId;
 use dugite_serialization::haskell_snapshot::types::{HaskellCertifiable, HaskellLedgerState};
 use dugite_storage::immutable_db::ImmutableDB;
+use dugite_storage::LeiosDb;
 use tracing::{info, warn};
 
+use super::endorser_blocks::Stored;
 use super::Node;
 use crate::genesis::ShelleyGenesis;
 use replies::Replies;
@@ -43,6 +46,9 @@ pub(crate) struct Check<'a> {
     pub target: &'a Path,
     /// A copy of a cardano-node database with the blocks between the two.
     pub chain: &'a Path,
+    /// A copy of a dugite database whose `leios` folder has the endorser blocks that the blocks
+    /// between the two certify.
+    pub endorser_blocks: Option<&'a Path>,
     /// For the native snapshots of the states.
     pub work_dir: &'a Path,
     /// Go on past a block that full validation refuses, by applying it without.
@@ -93,6 +99,18 @@ const NOT_IN_A_STATE_FILE: &[(&str, &str)] = &[
 pub(crate) fn run(check: &Check<'_>, network: &Network) -> Result<usize> {
     std::fs::create_dir_all(check.work_dir)?;
     let mut ledger = import(check.start, &check.work_dir.join("start.bin"), network)?;
+    let store = check.endorser_blocks.map(|db| {
+        // `10 * k` slots, as in the ImmutableDB.
+        let store = LeiosDb::open_copy(db, network.byron_epoch_length);
+        store.with_context(|| format!("opening the endorser blocks in {}", db.display()))
+    });
+    let store = store.transpose()?;
+    let with_store = |ledger: &mut LedgerState| {
+        if let Some(store) = &store {
+            ledger.set_endorser_blocks(Arc::new(Stored(Arc::clone(store))));
+        }
+    };
+    with_store(&mut ledger);
     let start = ledger.tip.point.clone();
     let wire = {
         let path = check.target.join("state");
@@ -123,6 +141,7 @@ pub(crate) fn run(check: &Check<'_>, network: &Network) -> Result<usize> {
         refused.insert(at);
         // The ledger may have a part of the block.
         ledger = loaded(&check.work_dir.join("start.bin"), network)?;
+        with_store(&mut ledger);
     }
     ensure!(
         ledger.tip.point == Point::Specific(wire.tip_slot, wire.tip_hash),

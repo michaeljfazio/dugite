@@ -132,6 +132,10 @@ struct CheckHaskellStatesArgs {
     #[arg(long)]
     chain: PathBuf,
 
+    /// A copy of a dugite database, for the endorser blocks that blocks on the way certify
+    #[arg(long)]
+    endorser_blocks: Option<PathBuf>,
+
     /// A folder for dugite's own snapshots of the states
     #[arg(long)]
     work_dir: PathBuf,
@@ -669,6 +673,7 @@ async fn run_check_haskell_states(args: CheckHaskellStatesArgs) -> Result<()> {
             start: &args.start,
             target: &args.target,
             chain: &args.chain,
+            endorser_blocks: args.endorser_blocks.as_deref(),
             work_dir: &args.work_dir,
             past_refused: args.past_refused,
             replies: &args.replies,
