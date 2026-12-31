@@ -37,7 +37,6 @@ use tracing::{debug, error, info, trace, warn};
 
 use dugite_consensus::SelectView;
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
-use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::{BlockNo, SlotNo};
 
 use crate::chain_db::{ChainDB, SharedChainDb};
@@ -190,9 +189,6 @@ pub enum InvalidCause {
     /// We could not judge or apply it. It is not selected, but no peer is held
     /// to it: other nodes can have it on their chain.
     Ours,
-    /// None. The block certifies this endorser block, and is not selected before
-    /// the node has all of it.
-    Waits(LeiosPoint),
 }
 
 /// An entry in the invalid-block cache.
@@ -242,12 +238,6 @@ pub struct InvalidBlockCache {
     /// Stored blocks whose slot has not come yet, with that slot. They are not
     /// invalid: chain selection passes over them until they are released.
     early: HashMap<BlockHeaderHash, SlotNo>,
-    /// Stored blocks with a valid certificate of an endorser block that is not
-    /// complete, with their slot and the endorser block. As in Haskell they count
-    /// as absent (`ignoreParkedCertRB`, ouroboros-consensus 12.0.1
-    /// `ChainDB/Impl/Leios.hs`). A quorum of the stake signs each certificate, so
-    /// nobody can fill this.
-    waiting: HashMap<BlockHeaderHash, (SlotNo, LeiosPoint)>,
     /// Marked changed by every insertion (the fingerprint of Haskell's
     /// `cdbInvalid`).
     changed: tokio::sync::watch::Sender<()>,
@@ -274,7 +264,6 @@ impl InvalidBlockCache {
             order: std::collections::VecDeque::new(),
             evicted: 0,
             early: HashMap::new(),
-            waiting: HashMap::new(),
             changed: tokio::sync::watch::Sender::new(()),
         }
     }
@@ -311,10 +300,6 @@ impl InvalidBlockCache {
         reason: String,
         cause: InvalidCause,
     ) {
-        if let InvalidCause::Waits(endorser_block) = cause {
-            self.waiting.insert(hash, (slot, endorser_block));
-            return;
-        }
         if cause == InvalidCause::Ours && self.refuted(&hash).is_some() {
             return;
         }
@@ -360,7 +345,6 @@ impl InvalidBlockCache {
     /// Forget the blocks from before `slot`, that of the immutable tip. Nobody is
     /// woken: this makes no block invalid (Haskell keeps the fingerprint).
     pub fn forget_before(&mut self, slot: SlotNo) {
-        self.waiting.retain(|_, (at, _)| *at >= slot);
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.slot >= slot);
         if self.entries.len() < before {
@@ -456,29 +440,14 @@ impl InvalidBlockCache {
         self.early.len() < before
     }
 
-    /// The blocks that wait for an endorser block, with their slot and that one.
-    pub fn waiting(&self) -> &HashMap<BlockHeaderHash, (SlotNo, LeiosPoint)> {
-        &self.waiting
-    }
-
-    /// Let chain selection have the blocks whose endorser block `is_complete`.
-    /// Returns whether there was one.
-    pub fn release_waiting(&mut self, is_complete: impl Fn(LeiosPoint) -> bool) -> bool {
-        let before = self.waiting.len();
-        self.waiting.retain(|_, (_, point)| !is_complete(*point));
-        self.waiting.len() < before
-    }
-
-    /// The blocks no candidate may contain now: the invalid ones, those held
-    /// until their slot comes and those that wait for an endorser block. `None`
-    /// when there are none.
+    /// The blocks no candidate may contain now: the invalid ones and those held
+    /// until their slot comes. `None` when there are none.
     pub fn excluded(&self) -> Option<HashSet<BlockHeaderHash>> {
-        if self.is_empty() && self.early.is_empty() && self.waiting.is_empty() {
+        if self.is_empty() && self.early.is_empty() {
             return None;
         }
         let mut excluded = self.hash_set();
         excluded.extend(self.early.keys());
-        excluded.extend(self.waiting.keys());
         Some(excluded)
     }
 }
@@ -675,6 +644,17 @@ fn run_selection_pass(
     if let Some(cause) = db.storage_failure().borrow().as_ref() {
         return Some(AddBlockResult::StorageFailed(cause.to_string()));
     }
+
+    // Before every selection the blocks that wait for an endorser block are
+    // absent, as invalid ones are (`ignoreParkedCertRBSuc`, ouroboros-consensus
+    // 12.0.1 `Impl/ChainSel.hs`).
+    let mut excluded = db.parked();
+    let invalid = if excluded.is_empty() {
+        invalid
+    } else {
+        excluded.extend(invalid.into_iter().flatten());
+        Some(&excluded)
+    };
 
     let current_tip_info = db.get_tip_info();
     let current_tip_block_no: u64 = current_tip_info
@@ -2445,33 +2425,6 @@ mod tests {
         }
         assert!(!cache.hold_early(hash(max), SlotNo(101), SlotNo(100)));
         assert_eq!(cache.excluded().unwrap().len(), max + 1);
-    }
-
-    #[test]
-    fn a_block_waits_until_its_endorser_block_is_complete() {
-        // Not for a time only, as one that we could not judge.
-        let mut cache = InvalidBlockCache::with_ttl(Duration::ZERO);
-        let point = |slot| LeiosPoint {
-            slot: SlotNo(slot),
-            hash: Hash32::from_bytes([0xeb; 32]),
-        };
-        let mut wait = |n: u8, slot, of| {
-            let cause = InvalidCause::Waits(point(of));
-            cache.insert_for(h(n), SlotNo(slot), "waits".into(), cause);
-        };
-        wait(1, 20, 5);
-        wait(2, 21, 5);
-        wait(3, 30, 6);
-        assert_eq!(cache.excluded().unwrap().len(), 3);
-        assert_eq!(cache.get(&h(1)), None);
-        assert_eq!(cache.refuted(&h(1)), None);
-        assert!(!cache.release_waiting(|p| p == point(7)));
-        assert!(cache.release_waiting(|p| p == point(5)));
-        assert_eq!(cache.excluded().unwrap(), HashSet::from([h(3)]));
-        cache.forget_before(SlotNo(30));
-        assert_eq!(cache.waiting()[&h(3)], (SlotNo(30), point(6)));
-        cache.forget_before(SlotNo(31));
-        assert_eq!(cache.excluded(), None);
     }
 
     #[test]

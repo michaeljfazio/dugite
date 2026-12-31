@@ -1,6 +1,7 @@
 //! The store beside the blocks of a chain that 12.0.1 nodes made, with the certificates and the
 //! endorser blocks of that chain.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use dugite_primitives::hash::Hash32;
@@ -324,11 +325,14 @@ fn a_block_without_its_endorser_block_does_not_become_final() {
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
-    put(&db, &CERTIFIED[..1]);
+    put(&db, &CERTIFIED);
     add(&mut db, &chain);
+    let store = db.endorser_blocks().unwrap().clone();
+    let lost = point(CERTIFIED[1]);
+    store.files.lock().volatile.delete(lost).unwrap();
     let error = copy(&mut db).unwrap_err().to_string();
     assert!(error.contains("is not complete"), "{error}");
-    assert_eq!(finals(&db)[1..], [false; 2]);
+    assert!(!finals(&db)[1]);
     assert!(final_slot(&db) < 71);
     let stopped = db.storage_failure().borrow().clone().unwrap().to_string();
     let hash = point(CERTIFIED[1]).hash.to_hex();
@@ -362,6 +366,43 @@ fn a_start_selects_the_stored_chain_up_to_the_first_block_that_waits() {
     assert_eq!(db.get_tip_info().unwrap().1, last);
     copy(&mut db).unwrap();
     assert_eq!(finals(&db), [true; 3]);
+}
+
+/// Also a block that extends the selected chain.
+#[test]
+fn a_block_that_waits_is_stored_and_not_selected() {
+    let _support = support_dijkstra();
+    let chain = chain();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path(), &chain);
+    let hashes = |slot| chain.iter().find(|b| b.slot.0 == slot).unwrap().hash;
+    let certifying = CERTIFIED.map(|eb| hashes(eb.1));
+    add(&mut db, &chain);
+    assert_eq!(db.parked(), HashSet::from(certifying));
+    assert_eq!(db.get_tip_info().unwrap().0 .0, 40);
+    assert!(!db.has_unselected_certifying_block());
+    put(&db, &CERTIFIED[..1]);
+    assert_eq!(db.parked(), HashSet::from([certifying[1], certifying[2]]));
+    assert!(db.has_unselected_certifying_block());
+    drop(db);
+    let db = open(dir.path(), &chain);
+    assert_eq!(db.get_tip_info().unwrap().0 .0, 64);
+    assert!(!db.has_unselected_certifying_block());
+}
+
+/// The announcement is not known without the predecessor.
+#[test]
+fn a_block_without_its_predecessor_waits() {
+    let _support = support_dijkstra();
+    let chain = chain();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path(), &chain);
+    put(&db, &CERTIFIED);
+    let at = |slot| chain.iter().position(|b| b.slot.0 == slot).unwrap();
+    add(&mut db, &chain[at(51)..=at(51)]);
+    assert_eq!(db.parked(), HashSet::from([chain[at(51)].hash]));
+    add(&mut db, &chain[..at(51)]);
+    assert_eq!(db.parked(), HashSet::new());
 }
 
 /// The node dies at each write of the copy in turn. A final block always has its endorser block,

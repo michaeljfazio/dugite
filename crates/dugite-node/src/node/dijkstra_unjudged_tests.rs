@@ -355,9 +355,8 @@ impl Harness {
     }
 
     async fn is_waiting(&self, block: &Block) -> bool {
-        let handle = self.node.chain_sel_handle.as_ref().expect("chain sel");
-        let cache = handle.invalid_cache.read().await;
-        cache.waiting().contains_key(block.hash())
+        let db = self.node.chain_db.read().await;
+        db.parked().contains(block.hash())
     }
 
     /// The endorser block that the block at `slot` announces arrives, and the run loop is told.
@@ -639,6 +638,47 @@ async fn a_node_switches_to_the_chain_with_the_endorser_block_and_away_from_it()
     h.assert_at(prev, true, "and back").await;
 }
 
+/// A longer chain that contains a block which waits does not take the node off its own chain, not
+/// for a moment either: nobody is served a block that the node cannot apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_longer_chain_with_a_block_that_waits_is_not_selected() {
+    let (mut h, tip) = harness().await;
+    let good = h.next(tip.0 + 1, 2, tip.1, PLAIN).await;
+    let good = h.deliver(&good).await;
+    let good = (good.slot().0, *good.hash());
+    h.assert_at(good, false, "control").await;
+    let certifying = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES).await;
+    let certifying = h.store(&certifying).await;
+    let after = h
+        .next(certifying.slot().0 + 1, 3, *certifying.hash(), PLAIN)
+        .await;
+    let after = h.store(&after).await;
+    let handle = h.node.chain_sel_handle.clone().expect("chain sel");
+    let selected = handle.reprocess_loe().await.expect("runs");
+    assert!(
+        matches!(selected, dugite_storage::AddBlockResult::StoredAsFork),
+        "{selected:?}"
+    );
+    h.assert_at(good, false, "stays").await;
+    h.endorser_block_arrives(tip.0, Announced::Payments).await;
+    let after = (after.slot().0, *after.hash());
+    h.assert_at(after, true, "the longer chain").await;
+}
+
+/// Without the endorser block, on arrival. The peer that sent it is held to it as if the block had
+/// been applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_block_that_is_invalid_is_refused_when_it_arrives() {
+    for (slot, content) in [(GAP, CERTIFIES_BADLY), (1, CERTIFIES)] {
+        let (mut h, tip) = harness().await;
+        let cbor = h.next(tip.0 + slot, 2, tip.1, content).await;
+        let block = h.deliver(&cbor).await;
+        assert!(h.is_waiting(&block).await, "control");
+        assert!(h.is_marked_invalid(block.hash()).await);
+        assert_eq!(h.ledger_tip_point().await, point(tip));
+    }
+}
+
 /// A shorter chain is not taken because its endorser block arrives.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_endorser_block_for_a_shorter_chain_changes_nothing() {
@@ -730,22 +770,27 @@ async fn a_certificate_in_a_chunk_file_asks_for_the_endorser_block() {
 }
 
 /// The chain goes on after `tip` with a block that announces an endorser block and one with
-/// `content`, and the node switches to it. Returns the two.
-async fn switch_to_a_fork_that_ends_in(h: &mut Harness, tip: At, content: Content) -> (At, Block) {
+/// `content`, which are stored and not selected. Returns the two.
+async fn store_a_fork_that_ends_in(h: &mut Harness, tip: At, content: Content) -> (At, Block) {
     let first = h.next(tip.0 + 1, 2, tip.1, ANNOUNCES).await;
     let first = h.store(&first).await;
     let first_at = (first.slot().0, *first.hash());
     let second = h.next(first_at.0 + GAP, 3, first_at.1, content).await;
     let second = h.store(&second).await;
-    {
-        let mut db = h.node.chain_db.write().await;
-        db.rollback_to_point(&point(tip)).expect("cut");
-    }
-    let blocks = vec![first_at.1, *second.hash()];
+    let mut db = h.node.chain_db.write().await;
+    db.rollback_to_point(&point(tip)).expect("cut");
+    drop(db);
+    (first_at, second)
+}
+
+/// [`store_a_fork_that_ends_in`], and the node switches to it.
+async fn switch_to_a_fork_that_ends_in(h: &mut Harness, tip: At, content: Content) -> (At, Block) {
+    let (first, second) = store_a_fork_that_ends_in(h, tip, content).await;
+    let blocks = vec![first.1, *second.hash()];
     h.node
         .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), blocks)
         .await;
-    (first_at, second)
+    (first, second)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -759,7 +804,8 @@ async fn a_fork_with_an_invalid_script_transaction_is_refused() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_to_a_fork_waits_before_a_valid_certificate() {
     let (mut h, tip) = harness().await;
-    let (first, second) = switch_to_a_fork_that_ends_in(&mut h, tip, CERTIFIES).await;
+    let (first, second) = store_a_fork_that_ends_in(&mut h, tip, CERTIFIES).await;
+    h.node.reprocess_stored_blocks().await;
     h.assert_waits_before(&second, first, "fork").await;
 }
 
@@ -788,6 +834,7 @@ async fn a_block_with_a_bad_certificate_is_invalid() {
 async fn a_stored_block_with_a_bad_certificate_is_invalid() {
     for path in ["gap bridge", "startup replay"] {
         let (mut h, tip) = harness().await;
+        h.endorser_block_arrives(tip.0, Announced::Payments).await;
         let bad = h.next(tip.0 + GAP, 2, tip.1, CERTIFIES_BADLY).await;
         let bad = h.store(&bad).await;
         if path == "gap bridge" {

@@ -79,8 +79,8 @@ const FINAL_WITHOUT_ITS_ENDORSER_BLOCK: &str =
 /// Say it if the chain ends before `block` because its certificate is valid and the node does not
 /// have the endorser block. Returns whether that is so.
 ///
-/// As in cardano-node the block counts as absent until the node has the endorser block, and nobody
-/// is to blame ([`dugite_storage::InvalidCause::Waits`]).
+/// Chain selection passes over such a block, so the endorser block was there when the block was
+/// selected. Nobody is to blame.
 pub(super) fn endorser_block_is_missing(error: &LedgerError, block: &Block) -> bool {
     if !matches!(error, LedgerError::EndorserBlockMissing { .. }) {
         return false;
@@ -88,8 +88,7 @@ pub(super) fn endorser_block_is_missing(error: &LedgerError, block: &Block) -> b
     warn!(
         block = block.block_number().0,
         hash = %block.hash().to_hex(),
-        "{error}. The block is not invalid. The node stays on the chain without it until it has \
-         them. This version cannot fetch endorser blocks from peers"
+        "{error}. The block is not invalid. The node stays on the chain without it for now"
     );
     true
 }

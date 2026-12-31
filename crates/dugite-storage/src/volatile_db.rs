@@ -2020,8 +2020,8 @@ impl VolatileDB {
     }
 
     /// Every stored block, in no order.
-    pub(crate) fn blocks(&self) -> impl Iterator<Item = &VolatileBlock> {
-        self.blocks.values()
+    pub(crate) fn blocks(&self) -> impl Iterator<Item = (&Hash32, &VolatileBlock)> {
+        self.blocks.iter()
     }
 
     /// Lose a block of the selected chain without taking it off the chain.
@@ -2647,6 +2647,18 @@ impl VolatileDB {
         self.rebuild_selected_chain();
     }
 
+    /// [`Self::reselect_selected_chain`] among the chains without a block of `skip`
+    /// (`ignoreInvalidSuc`, `ignoreParkedCertRBSuc`).
+    pub(crate) fn reselect_without(&mut self, skip: &HashSet<Hash32>) {
+        self.rebuild_selected_chain_without(skip);
+    }
+
+    /// The first block of the selected chain that is in `hashes`.
+    pub(crate) fn first_selected_of(&self, hashes: &HashSet<Hash32>) -> Option<Hash32> {
+        let mut selected = self.selected_chain.iter();
+        selected.find(|hash| hashes.contains(*hash)).copied()
+    }
+
     /// Re-select the chain exactly as Haskell's initial chain selection does
     /// (ouroboros-consensus 5.5.0.0, `Storage/ChainDB/Impl/ChainSel.hs`
     /// `initialChainSelection`, L130-181, `sortCandidates`, L1148, and
@@ -2669,6 +2681,10 @@ impl VolatileDB {
     /// hold, the head of Haskell's `sortBy` can be another candidate than the
     /// one this scan keeps. Not reproduced here.
     fn rebuild_selected_chain(&mut self) {
+        self.rebuild_selected_chain_without(&HashSet::new());
+    }
+
+    fn rebuild_selected_chain_without(&mut self, skip: &HashSet<Hash32>) {
         let mut roots: Vec<Hash32> = self
             .blocks
             .iter()
@@ -2678,6 +2694,7 @@ impl VolatileDB {
                 SelectionAnchor::AnyRoot => !self.blocks.contains_key(&b.prev_hash),
             })
             .map(|(h, _)| *h)
+            .filter(|h| !skip.contains(h))
             .collect();
         roots.sort();
         let mut best_chain: Vec<Hash32> = Vec::new();
@@ -2701,7 +2718,7 @@ impl VolatileDB {
                 .get(&next)
                 .map(|s| {
                     s.iter()
-                        .filter(|c| self.blocks.contains_key(*c))
+                        .filter(|c| self.blocks.contains_key(*c) && !skip.contains(*c))
                         .copied()
                         .collect()
                 })

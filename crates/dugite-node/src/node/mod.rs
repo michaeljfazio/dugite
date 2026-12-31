@@ -9316,9 +9316,6 @@ impl Node {
         reason: &str,
         cause: InvalidCause,
     ) {
-        if let (InvalidCause::Waits(point), Some(store)) = (cause, &self.endorser_blocks) {
-            store.certify(point);
-        }
         if let Some(ref handle) = self.chain_sel_handle {
             handle.invalid_cache.write().await.insert_for(
                 bad_hash,
@@ -10993,6 +10990,14 @@ impl Node {
                     hash = %block_hash.to_hex(),
                     "StoredAsFork — block on side fork / out-of-order; skipping ledger apply"
                 );
+                if let Some(source) = origin.peer().filter(|_| body_bound_to_header) {
+                    if let Some(why) = self.refuse_a_waiting_block(block, source).await {
+                        return BlockOutcome::Refused {
+                            why,
+                            blames_transactions: true,
+                        };
+                    }
+                }
                 return BlockOutcome::NotSelected;
             }
             Some(dugite_storage::AddBlockResult::AlreadyKnown) => {

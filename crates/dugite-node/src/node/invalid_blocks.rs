@@ -43,10 +43,10 @@ pub(super) fn cause_of_header(error: &ConsensusError) -> InvalidCause {
 /// the peer's chain contains such a block. Who delivered it is held to it all the same
 /// (`Node::punish_for_the_block`).
 pub(super) fn cause_of_ledger(error: &LedgerError) -> InvalidCause {
-    if let LedgerError::EndorserBlockMissing { endorser_block, .. } = error {
-        return InvalidCause::Waits(*endorser_block);
-    }
-    let ours = matches!(error, LedgerError::Phase2CollectErrors { .. });
+    let ours = matches!(
+        error,
+        LedgerError::Phase2CollectErrors { .. } | LedgerError::EndorserBlockMissing { .. }
+    );
     cause(!ours && refused::by_the_ledger(error))
 }
 

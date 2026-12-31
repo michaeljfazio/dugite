@@ -1603,6 +1603,16 @@ impl LedgerState {
         Ok(phase2_work_items)
     }
 
+    /// Judge the Leios certificate of `block`, if it has one. The state is that after the
+    /// predecessor. The endorser block is not needed for it.
+    pub fn check_leios_certificate(&self, block: &Block) -> Result<(), LedgerError> {
+        let certs = block.dijkstra.as_ref();
+        let Some(cert) = certs.and_then(|certs| certs.leios.as_ref()) else {
+            return Ok(());
+        };
+        crate::eras::leios_cert::check(self, block, cert, BlockValidationMode::ValidateAll)
+    }
+
     /// Judge the Leios certificate of `block`, if it has one, and apply the endorser block that
     /// it certifies.
     fn apply_certified(
