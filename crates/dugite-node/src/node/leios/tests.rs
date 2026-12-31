@@ -203,7 +203,7 @@ async fn each_part_of_an_endorser_block_is_offered_once() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vote_is_judged_and_passed_on() {
     let (h, net) = net(100).await;
-    let (header, _, announcing) = announcement(&h, 90, Announced::Payments).await;
+    let (header, point, announcing) = announcement(&h, 90, Announced::Payments).await;
     let vote = |seat, signed: Hash32| LeiosVote {
         announcing_block: announcing,
         seat,
@@ -229,7 +229,12 @@ async fn a_vote_is_judged_and_passed_on() {
     let nobody = vote(1, announcing);
     refused(peers[1].notified(votes(nobody)).await, "does not exist");
     assert_eq!(told(&net).await.len(), 1);
+    assert_eq!(net.votes.certificate(&announcing), None);
     peers[2].notified(votes(good.clone())).await.unwrap();
+    // The only seat has all of the stake.
+    let certificate = net.votes.certificate(&announcing).unwrap();
+    let judge = net.shadow.certificate_judge(point.slot).unwrap();
+    assert_eq!(judge(&announcing, &certificate), Ok(()));
     assert_eq!(told(&net).await[1..], [votes(good.clone())]);
     refused(peers[2].notified(votes(good.clone())).await, "second vote");
     peers[3].notified(votes(good)).await.unwrap();

@@ -143,11 +143,7 @@ pub fn verify_certificate(
     if !without_key.is_empty() {
         return Err(CertificateError::SignersWithoutKey(without_key));
     }
-    // signed / total < numerator / denominator, exactly. The right side cannot overflow, and a
-    // left side that would is the greater one. Without any stake each weight is 0.
-    let weight = signed.saturating_mul(u128::from(quorum.denominator));
-    let required = u128::from(quorum.numerator) * u128::from(total_stake.max(1));
-    if weight < required {
+    if !is_quorum(signed, total_stake, quorum) {
         return Err(CertificateError::InsufficientWeight {
             signed,
             total: total_stake,
@@ -163,6 +159,15 @@ pub fn verify_certificate(
     } else {
         Err(CertificateError::InvalidSignature)
     }
+}
+
+/// Whether seats with a stake of `signed` in all reach the quorum.
+pub fn is_quorum(signed: u128, total_stake: u64, quorum: &Rational) -> bool {
+    // signed / total >= numerator / denominator, exactly. The right side cannot overflow, and a
+    // left side that would is the greater one. Without any stake each weight is 0.
+    let weight = signed.saturating_mul(u128::from(quorum.denominator));
+    let required = u128::from(quorum.numerator) * u128::from(total_stake.max(1));
+    weight >= required
 }
 
 /// `uncheckedAggregateVerKeysDSIGN`: the plain sum of one or more uncompressed keys. That it is
