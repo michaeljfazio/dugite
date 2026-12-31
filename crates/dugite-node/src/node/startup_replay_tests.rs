@@ -663,7 +663,9 @@ async fn the_ledger_is_brought_up_from_the_origin_over_the_block_in_slot_0() {
         let (h, points) = stored_from_slot_0(blocks).await;
         {
             let mut db = h.node.chain_db.write().await;
-            db.flush_to_immutable_batch_retain(0, u64::MAX).unwrap();
+            db.shown()
+                .flush_to_immutable_batch_retain(0, u64::MAX)
+                .unwrap();
             let immutable = db.get_immutable_tip().point;
             assert_eq!(immutable, *points.last().unwrap(), "control");
         }

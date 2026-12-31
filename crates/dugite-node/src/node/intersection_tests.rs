@@ -191,7 +191,9 @@ impl Us {
     /// Our blocks up to number `n` of 100 are copied to the ImmutableDB.
     pub(super) async fn make_immutable(&self, n: u64) {
         let mut db = self.db.write().await;
-        db.flush_to_immutable_batch_retain(100 - n, 1_000).unwrap();
+        db.shown()
+            .flush_to_immutable_batch_retain(100 - n, 1_000)
+            .unwrap();
         assert_eq!(db.get_immutable_tip_point(), Some(point((n, hash(0, n)))));
     }
 
@@ -1295,7 +1297,8 @@ fn five_peers_roll_back(name: &'static str, immutable: usize, then: u64, back_to
             meet.wait().await;
             {
                 let mut db = chain_db.write().await;
-                db.flush_to_immutable_batch_retain(BLOCKS - then, BLOCKS)
+                db.shown()
+                    .flush_to_immutable_batch_retain(BLOCKS - then, BLOCKS)
                     .unwrap();
                 assert_eq!(db.get_immutable_tip_point(), Some(new_immutable));
             }

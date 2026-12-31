@@ -195,7 +195,7 @@ async fn a_fork_from_genesis_is_selected_once_the_ledger_can_go_back_there() {
 async fn a_loe_fragment_behind_the_immutable_tip_is_read_as_empty_there() {
     let c = Chain::open(2);
     c.add_line(6).await;
-    c.db.write().await.flush_to_immutable().unwrap();
+    c.db.write().await.shown().flush_to_immutable().unwrap();
     assert_eq!(
         c.db.read().await.get_immutable_tip().block_number,
         BlockNo(4),
@@ -236,7 +236,7 @@ async fn a_flush_changes_how_the_same_loe_fragment_is_read() {
     })
     .await;
     c.add_line(6).await;
-    c.db.write().await.flush_to_immutable().unwrap();
+    c.db.write().await.shown().flush_to_immutable().unwrap();
     assert_eq!(
         c.db.read().await.get_immutable_tip().block_number,
         BlockNo(4),

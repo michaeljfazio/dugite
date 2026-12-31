@@ -292,7 +292,7 @@ fn a_volatile_db_that_cannot_be_opened_or_pruned_ends_the_start() {
     for n in 1..=5u8 {
         add(&mut db, n).unwrap();
     }
-    assert_eq!(db.flush_to_immutable().unwrap(), 3);
+    assert_eq!(db.shown().flush_to_immutable().unwrap(), 3);
     db.persist().unwrap();
     drop(db);
     let reopen = || ChainDB::open_with_config(dir.path(), &Default::default(), 2);
@@ -383,23 +383,23 @@ fn a_write_cut_by_a_full_disk_is_undone_or_leaves_no_clean_marker() {
     };
     let copy: Fail = |db| {
         fault::arm(Step::ImmutableAppend, libc::ENOSPC);
-        assert!(db.flush_to_immutable().is_err());
+        assert!(db.shown().flush_to_immutable().is_err());
         fault::disarm();
     };
     // The chunk is cut when it is persisted, or it is not.
     let copy_cut_late: Fail = |db| {
         fault::arm(Step::ImmutableAppend, libc::ENOSPC);
         fault::arm_cut();
-        assert!(db.flush_to_immutable().is_err());
+        assert!(db.shown().flush_to_immutable().is_err());
         fault::disarm();
     };
     let copy_uncut: Fail = |db| {
         fault::arm(Step::ImmutableAppend, libc::ENOSPC);
         fault::arm_cut();
-        assert!(db.flush_to_immutable().is_err());
+        assert!(db.shown().flush_to_immutable().is_err());
     };
     let sync: Fail = |db| {
-        assert_eq!(db.flush_to_immutable().unwrap(), 3);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 3);
         fault::arm(Step::ImmutableSync, libc::ENOSPC);
         db.compact_volatile_wal();
         fault::disarm();
@@ -421,7 +421,7 @@ fn a_write_cut_by_a_full_disk_is_undone_or_leaves_no_clean_marker() {
         let dir = tempfile::tempdir().unwrap();
         let immutable = dir.path().join("immutable");
         let mut db = chain_db(dir.path(), 5);
-        assert_eq!(db.flush_to_immutable().unwrap(), 3, "{what}");
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 3, "{what}");
         db.persist().unwrap();
         std::fs::remove_file(immutable.join("clean")).unwrap();
         for n in 6..=8 {
@@ -471,7 +471,7 @@ fn a_write_cut_by_a_full_disk_is_undone_or_leaves_no_clean_marker() {
             );
         }
         assert_eq!(db.get_tip_info().unwrap().1, block(8).hash, "{what}");
-        db.flush_to_immutable().unwrap();
+        db.shown().flush_to_immutable().unwrap();
         db.persist().unwrap();
         assert!(immutable.join("clean").exists(), "{what}");
     }
@@ -500,7 +500,10 @@ fn a_failed_copy_to_the_immutable_db_loses_no_block_and_is_the_last_write() {
             let log = dir.path().join("volatile/volatile-wal.bin");
             let before = std::fs::read(&log).unwrap();
             fault::arm_after(Step::ImmutableAppend, errno, moved.into());
-            let e = db.flush_to_immutable_batch(50).expect_err("it fails");
+            let e = db
+                .shown()
+                .flush_to_immutable_batch(50)
+                .expect_err("it fails");
             fault::disarm();
             assert_eq!(
                 matches!(e, ChainDBError::PartlyFlushed { moved: 2, .. }),
@@ -530,8 +533,8 @@ fn a_failed_copy_to_the_immutable_db_loses_no_block_and_is_the_last_write() {
             );
 
             // The cause has passed, and still nothing is written.
-            assert!(db.flush_to_immutable().is_err());
-            assert!(db.flush_to_immutable_batch(50).is_err());
+            assert!(db.shown().flush_to_immutable().is_err());
+            assert!(db.shown().flush_to_immutable_batch(50).is_err());
             assert!(add(&mut db, 9).is_err());
             db.compact_volatile_wal();
             db.gc_volatile();
@@ -544,7 +547,10 @@ fn a_failed_copy_to_the_immutable_db_loses_no_block_and_is_the_last_write() {
 
             let mut db = ChainDB::open_with_config(dir.path(), &Default::default(), 2).unwrap();
             check(&db);
-            assert_eq!(db.flush_to_immutable().unwrap(), u64::from(6 - moved));
+            assert_eq!(
+                db.shown().flush_to_immutable().unwrap(),
+                u64::from(6 - moved)
+            );
             add(&mut db, 9).unwrap();
             db.persist().unwrap();
             drop(db);
@@ -563,12 +569,12 @@ fn a_kill_after_a_failed_copy_loses_no_block() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = chain_db(dir.path(), 8);
     fault::arm_after(Step::ImmutableAppend, libc::EIO, 2);
-    assert!(db.flush_to_immutable().is_err());
+    assert!(db.shown().flush_to_immutable().is_err());
     fault::disarm();
     drop(db);
     let mut db = ChainDB::open_with_config(dir.path(), &Default::default(), 2).unwrap();
     assert_eq!(db.get_tip_info().unwrap().1, block(8).hash);
-    assert_eq!(db.flush_to_immutable().unwrap(), 4);
+    assert_eq!(db.shown().flush_to_immutable().unwrap(), 4);
 }
 
 /// Every file below `dir`, but the clean marker.
@@ -611,7 +617,7 @@ async fn whatever_stops_the_chain_db_nothing_changes_it_afterwards() {
     };
     let copy: Cause = |db, _| {
         fault::arm(Step::ImmutableAppend, libc::EIO);
-        assert!(db.flush_to_immutable().is_err());
+        assert!(db.shown().flush_to_immutable().is_err());
     };
     let import: Cause = |db, _| {
         fault::arm(Step::ImmutableAppend, libc::EIO);
@@ -620,7 +626,7 @@ async fn whatever_stops_the_chain_db_nothing_changes_it_afterwards() {
         assert!(db.put_blocks_batch(&[block]).is_err());
     };
     let flush: Cause = |db, dir| {
-        assert_eq!(db.flush_to_immutable_batch(1).unwrap(), 1);
+        assert_eq!(db.shown().flush_to_immutable_batch(1).unwrap(), 1);
         let meta = dir.join("immutable/tip.meta");
         let was = std::fs::read(&meta).unwrap();
         std::fs::remove_file(&meta).unwrap();
@@ -654,7 +660,7 @@ async fn whatever_stops_the_chain_db_nothing_changes_it_afterwards() {
         let dir = tempfile::tempdir().unwrap();
         // 1 to 3 are copied, 4 to 8 and the longer fork 7, 19, 20 are not.
         let mut db = chain_db(dir.path(), 5);
-        assert_eq!(db.flush_to_immutable().unwrap(), 3);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 3);
         db.persist().unwrap();
         drop(db);
         let mut db = chain_db(dir.path(), 0);
@@ -713,8 +719,8 @@ async fn whatever_stops_the_chain_db_nothing_changes_it_afterwards() {
             "remove_volatile_blocks_durable",
             db.remove_volatile_blocks_durable(&[block(20).hash]).err(),
         );
-        refused("flush_to_immutable", db.flush_to_immutable().err());
-        let result = db.flush_to_immutable_batch(50);
+        refused("flush_to_immutable", db.shown().flush_to_immutable().err());
+        let result = db.shown().flush_to_immutable_batch(50);
         refused("flush_to_immutable_batch", result.err());
         refused("persist", db.persist().err());
         assert!(db.sync_volatile_wal().is_err(), "{what}");
@@ -746,7 +752,10 @@ async fn whatever_stops_the_chain_db_nothing_changes_it_afterwards() {
                 "{what} {n}"
             );
         }
-        assert!(db.flush_to_immutable().unwrap() > 0, "{what}: it goes on");
+        assert!(
+            db.shown().flush_to_immutable().unwrap() > 0,
+            "{what}: it goes on"
+        );
         db.persist().unwrap();
     }
 }
@@ -960,7 +969,7 @@ fn a_chain_db_that_is_not_stopped_takes_the_same_changes() {
     db.remove_volatile_blocks_durable(&[block(20).hash])
         .unwrap();
     assert!(!db.has_block(&block(20).hash));
-    assert!(db.flush_to_immutable().unwrap() > 0);
+    assert!(db.shown().flush_to_immutable().unwrap() > 0);
     db.persist().unwrap();
     assert!(dir.path().join("immutable/clean").exists());
 }
@@ -975,7 +984,7 @@ fn three_chunks(dir: &Path) -> (ChainDB, Vec<Fixture>) {
         chain.push(numbered_at(n, n * 5, parent));
         put(&mut db, &chain[chain.len() - 1]).unwrap();
     }
-    assert_eq!(db.flush_to_immutable().unwrap(), 10);
+    assert_eq!(db.shown().flush_to_immutable().unwrap(), 10);
     (db, chain)
 }
 
@@ -1031,7 +1040,7 @@ async fn a_kill_after_a_cause_leaves_a_marker_only_where_it_is_true() {
             if appended {
                 chain.push(numbered_at(13, 65, chain[11].hash));
                 put(&mut db, &chain[12]).unwrap();
-                assert_eq!(db.flush_to_immutable().unwrap(), 1);
+                assert_eq!(db.shown().flush_to_immutable().unwrap(), 1);
             }
             let db = Arc::new(SharedChainDb::new(db));
             if let Some(cause) = cause {

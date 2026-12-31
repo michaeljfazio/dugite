@@ -1747,7 +1747,12 @@ async fn killed_over_five_epochs(storage: &dugite_storage::StorageConfig) -> tem
     super::utxo_pairing_tests::flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
-        assert!(db.flush_to_immutable_batch_retain(2, u64::MAX).unwrap() >= 12);
+        assert!(
+            db.shown()
+                .flush_to_immutable_batch_retain(2, u64::MAX)
+                .unwrap()
+                >= 12
+        );
         db.persist().expect("persist");
         db.sync_volatile_wal().expect("sync");
     }

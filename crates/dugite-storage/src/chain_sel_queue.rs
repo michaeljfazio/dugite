@@ -1268,7 +1268,7 @@ mod tests {
                     assert_eq!(db.get_tip_info(), before);
                     assert_eq!(db.volatile_selected_chain_count(), 0);
                     // Nothing to copy is not an error that halts the node.
-                    assert_eq!(db.flush_to_immutable().unwrap(), 0);
+                    assert_eq!(db.shown().flush_to_immutable().unwrap(), 0);
                     drop(db);
                     let r = submit(&handle, 4, parent).await;
                     assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
@@ -1312,7 +1312,7 @@ mod tests {
             assert_eq!(r, expected);
             let mut db = chain_db.write().await;
             assert_eq!(db.volatile_selected_chain_count(), 6);
-            assert_eq!(db.flush_to_immutable().unwrap(), 4);
+            assert_eq!(db.shown().flush_to_immutable().unwrap(), 4);
             assert_eq!(db.get_immutable_tip().block_number, BlockNo(7));
         }
     }
@@ -1352,7 +1352,7 @@ mod tests {
                 db.add_block(b.hash, slot, number, parent, b.cbor.clone())
                     .unwrap();
             }
-            assert_eq!(db.flush_to_immutable_batch(50).unwrap(), 7);
+            assert_eq!(db.shown().flush_to_immutable_batch(50).unwrap(), 7);
             db.persist().unwrap();
             db.remove_volatile_blocks_durable(&[chain[lost]]).unwrap();
             drop(db);

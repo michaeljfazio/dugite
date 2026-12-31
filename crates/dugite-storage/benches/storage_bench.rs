@@ -306,7 +306,7 @@ fn bench_chaindb_flush_to_immutable(c: &mut Criterion) {
                     (dir, db)
                 },
                 |(_dir, mut db)| {
-                    let flushed = db.flush_to_immutable().unwrap();
+                    let flushed = db.shown().flush_to_immutable().unwrap();
                     black_box(flushed);
                 },
                 BatchSize::PerIteration,

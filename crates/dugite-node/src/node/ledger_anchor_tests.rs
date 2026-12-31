@@ -353,6 +353,7 @@ async fn a_ledger_that_cannot_reach_the_immutable_tip_halts_the_node() {
         .chain_db
         .write()
         .await
+        .shown()
         .flush_to_immutable_batch_retain(2, u64::MAX)
         .expect("flush");
     assert!(h
@@ -424,6 +425,7 @@ async fn run_returns_the_halt_error_when_the_ledger_cannot_reach_the_immutable_t
         .chain_db
         .write()
         .await
+        .shown()
         .flush_to_immutable_batch_retain(2, u64::MAX)
         .expect("flush");
 

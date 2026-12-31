@@ -102,6 +102,8 @@ pub(super) async fn started(mut node: super::Node, image: tempfile::TempDir) -> 
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     node.replay_ledger_from_storage(stopped).await;
     assert_eq!(node.ledger_halted(), None);
+    node.show_applied_chain(super::visible_chain::Step::Settled)
+        .await;
     Harness {
         node,
         creds: super::era_tag_tests::pool_credentials().0,
@@ -242,7 +244,7 @@ async fn a_failed_copy_to_the_immutable_db_stops_the_node() {
     for (_, hash) in &blocks {
         assert!(db.has_block(hash));
     }
-    assert!(db.flush_to_immutable().expect("copies now") > 0);
+    assert!(db.shown().flush_to_immutable().expect("copies now") > 0);
 }
 
 /// Outside the block paths, here a rewrite of the log, `run` returns the reason.

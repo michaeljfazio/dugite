@@ -131,7 +131,7 @@ fn final_slot(db: &ChainDB) -> u64 {
 }
 
 fn copy(db: &mut ChainDB) -> Result<(), ChainDBError> {
-    while db.flush_to_immutable_batch(3)? > 0 {}
+    while db.shown().flush_to_immutable_batch(3)? > 0 {}
     Ok(())
 }
 

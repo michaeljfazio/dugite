@@ -72,7 +72,10 @@ fn a_lookup_needs_one_descriptor_at_a_time_and_none_left_is_a_storage_failure() 
             db.add_block(hash(n), SlotNo(n * 5), BlockNo(n), hash(n - 1), cbor)
                 .unwrap();
         }
-        assert_eq!(db.flush_to_immutable_batch_retain(10, 100).unwrap(), 80);
+        assert_eq!(
+            db.shown().flush_to_immutable_batch_retain(10, 100).unwrap(),
+            80
+        );
 
         // The lowest free descriptor: the next file opened gets it.
         let free = File::open(dir.path()).unwrap().as_raw_fd() as libc::rlim_t;

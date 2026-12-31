@@ -243,9 +243,11 @@ fn the_visible_chain_starts_after_the_immutable_tip() {
     for _ in 0..9 {
         chain.push(w.child(chain[chain.len() - 1], 1));
     }
+    assert_eq!(w.show(chain[9]), Shown::Moved);
     assert_eq!(w.copy(4), 6);
+    assert_eq!(w.db.hide_blocks(&[chain[6]]), Some(chain[6]));
     let tip = w.point(chain[5]);
-    assert_eq!(w.db.visible_tip(), tip, "nothing volatile was visible");
+    assert_eq!(w.db.visible_tip(), tip, "no volatile block is visible");
     assert_eq!(w.show(chain[5]), Shown::NothingToDo);
     assert_eq!(w.show(chain[2]), Shown::NotBetter, "below the tip");
     assert_eq!(w.db.show_chain_to(&Point::Origin), Shown::NotBetter);
@@ -289,33 +291,76 @@ fn a_copied_block_leaves_the_visible_chain_at_its_start() {
     assert_eq!(w.copy(4), 6);
     assert_eq!(w.visible(), chain[6..]);
     assert_eq!(w.db.visible_tip(), w.point(chain[9]));
-    // All of what is visible, and more.
+    // The selected chain goes on, and is not copied before it is visible.
     let more: Vec<_> = (0..10).fold(vec![chain[9]], |mut more, _| {
         more.push(w.child(more[more.len() - 1], 1));
         more
     });
-    assert_eq!(w.copy(4), 10);
-    assert_eq!(w.visible(), []);
-    assert_eq!(w.db.visible_tip(), w.point(more[6]));
+    assert_eq!(w.db.get_tip().point, w.point(more[10]), "control");
+    assert_eq!(w.copy(4), 0);
+    // `retain` counts from the end of what is visible.
+    assert_eq!(w.show(more[2]), Shown::Moved);
+    assert_eq!(w.copy(4), 2);
+    assert_eq!(w.show(more[10]), Shown::Moved);
+    assert_eq!(w.copy(4), 8);
+    assert_eq!(w.visible(), more[7..]);
 }
 
-/// A copied chain that is not the visible one: nothing visible follows the immutable tip.
+/// The selection has switched and the ledger has not followed yet, or it was cut: only blocks
+/// that are on both chains are copied.
 #[test]
-fn copying_another_chain_leaves_nothing_visible() {
+fn only_what_is_visible_and_selected_is_copied() {
     let mut w = World::new();
     let one = w.child(Hash32::ZERO, 1);
-    let seen = w.child(one, 9);
-    assert_eq!(w.show(seen), Shown::Moved);
-    w.db.rollback_to_point(&w.point(one)).unwrap();
-    let mut other = w.child(one, 1);
+    let two = w.child(one, 1);
+    let mut seen = vec![w.child(two, 9)];
+    let mut other = vec![w.child(two, 1)];
     for _ in 0..6 {
-        other = w.child(other, 1);
+        seen.push(w.child(seen[seen.len() - 1], 9));
+        other.push(w.child(other[other.len() - 1], 1));
     }
-    assert!(w.db.switch_to_fork(&other, true).is_some() || w.db.get_tip().point == w.point(other));
+    assert_eq!(w.show(seen[6]), Shown::Moved);
+    assert!(w.db.switch_to_fork(&other[1], true).is_none(), "shorter");
+    w.db.rollback_to_point(&w.point(one)).unwrap();
+    assert_eq!(w.copy(0), 1, "the selection ends there");
+    let plan = w.db.switch_to_fork(&other[6], true);
+    assert_eq!(plan.unwrap().apply.len(), 8);
+    assert_eq!(w.copy(0), 1, "`two`, and nothing after it");
+    assert_eq!(w.copy(0), 0);
+    assert_eq!(w.visible(), seen);
+    let last = w.child(other[6], 1);
+    assert_eq!(w.show(last), Shown::Moved);
     assert_eq!(w.copy(4), 4);
+}
+
+/// Nothing copies such a chain; the visible one would have a hole.
+#[test]
+fn an_import_of_another_chain_leaves_nothing_visible() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    assert_eq!(w.show(one), Shown::Moved);
+    let (slot, at, number) = (SlotNo(9), hash(77), BlockNo(1));
+    let bytes = at.as_bytes().to_vec();
+    w.db.put_blocks_batch(&[(slot, &at, number, &bytes, false)])
+        .unwrap();
     assert_eq!(w.visible(), []);
     assert_eq!(w.db.visible_tip(), w.db.get_immutable_tip().point);
-    assert_eq!(w.show(other), Shown::Moved);
+}
+
+#[test]
+fn a_visible_block_is_never_collected() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    let two = w.child(one, 5);
+    let fork = w.child(one, 6);
+    let three = w.child(two, 1);
+    assert_eq!(w.show(three), Shown::Moved);
+    w.db.schedule_gc_for_test(SlotNo(3));
+    w.db.expire_gc_schedule_for_test();
+    assert_eq!(w.db.gc_volatile(), 1, "only the fork");
+    assert!(!w.db.has_block(&fork));
+    assert_eq!(w.visible(), [one, two, three]);
+    assert!(w.db.has_block(&one) && w.db.has_block(&two));
 }
 
 /// An epoch boundary block has the slot and the number of a block next to it.
@@ -551,7 +596,11 @@ fn the_visible_chain_is_sound_whatever_happens() {
             match op {
                 // A block, mostly near the best tip; now and then a boundary block.
                 0..=44 => {
+                    // A selected chain that is refused or cut off from the immutable tip takes
+                    // no more blocks: the chain goes on from the immutable tip.
                     let best = w.db.get_tip().point.hash().copied();
+                    let best = best.filter(|at| tips.contains(at));
+                    let best = best.or(w.db.get_immutable_tip().point.hash().copied());
                     let parent = match random.below(4) {
                         0 => random.of(&tips).or(best),
                         // Next to the visible chain's last blocks.
@@ -631,6 +680,18 @@ fn the_visible_chain_is_sound_whatever_happens() {
                 }
                 84..=93 => {
                     let retain = K as u64 + random.below(3) as u64;
+                    // Mostly the selection has settled on the longest chain, and the ledger has
+                    // caught up with it.
+                    let longest = tips.iter().max_by_key(|at| w.blocks[*at].number);
+                    if let Some(longest) = longest.filter(|_| random.below(4) > 0) {
+                        w.db.switch_to_fork(longest, true);
+                    }
+                    let tip = w.db.get_tip().point.hash().copied();
+                    if let Some(tip) = tip.filter(|tip| tips.contains(tip)) {
+                        if random.below(4) > 0 {
+                            w.checked_show(tip, &mut seen);
+                        }
+                    }
                     // The selection may hold a chain with a gap, which is not copied.
                     if let Ok(n) = w.db.flush_to_immutable_batch_retain(retain, 3) {
                         seen.copied += n;

@@ -8924,13 +8924,15 @@ impl Node {
         });
     }
 
-    /// How many blocks the ImmutableDB flush must retain so that nothing the
-    /// ledger has not applied is finalised, with k blocks of rollback room under
-    /// the applied tip: `(ChainDB tip block - ledger tip block) + k`.
+    /// How many visible blocks stay in the VolatileDB, so that k blocks of rollback room are
+    /// under the ledger's tip: k, and more while the ledger is behind the visible chain, on its
+    /// way to another one. The ChainDB copies visible blocks only, which the ledger has applied.
     pub(crate) async fn flush_lag_retain(&self) -> u64 {
         let ledger_block_no = self.ledger_state.read().await.tip.block_number.0;
-        let chain_block_no = self.chain_db.read().await.get_tip().block_number.0;
-        chain_block_no
+        let visible = self.chain_db.read().await.visible_tip_info();
+        visible
+            .block_number
+            .0
             .saturating_sub(ledger_block_no)
             .saturating_add(self.consensus.security_param)
     }

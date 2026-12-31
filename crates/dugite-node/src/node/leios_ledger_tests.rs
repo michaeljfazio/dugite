@@ -507,7 +507,7 @@ fn the_ledger_follows_the_chain_with_the_stored_endorser_blocks() {
         )
         .unwrap();
         apply(&mut ledger, cbor).unwrap();
-        while db.flush_to_immutable_batch(100).unwrap() > 0 {}
+        while db.shown().flush_to_immutable_batch(100).unwrap() > 0 {}
         db.gc_volatile();
     }
     let expected = import(to);

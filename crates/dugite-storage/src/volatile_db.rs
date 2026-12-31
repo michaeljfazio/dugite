@@ -2834,16 +2834,24 @@ impl VolatileDB {
         let Some(before) = before else {
             return 0;
         };
-        let old: Vec<Hash32> = self
+        let mut old: Vec<Hash32> = self
             .slot_index
             .range(..before)
             .flat_map(|(_, hashes)| hashes.iter().copied())
             .collect();
+        // Never what is served. A visible block descends from the ImmutableDB's tip, so its
+        // slot is not before: this only matters if some other rule is broken.
+        let is_old = |hash: &&Hash32| self.blocks.get(*hash).is_some_and(|b| b.slot < before);
+        let served: HashSet<Hash32> = self.visible_blocks().take_while(is_old).copied().collect();
+        if !served.is_empty() {
+            let blocks = served.len();
+            error!(
+                blocks,
+                before, "Visible chain: blocks of it were to be garbage-collected"
+            );
+            old.retain(|hash| !served.contains(hash));
+        }
         if !old.is_empty() {
-            // A visible block descends from the ImmutableDB's tip, so its slot is not before.
-            if let Some(block) = self.hide_blocks(&old.iter().copied().collect()) {
-                error!(%block, before, "Visible chain: a block of it is garbage-collected");
-            }
             self.remove_blocks_in_memory(&old);
             debug!(removed = old.len(), before, "VolatileDB: garbage collected");
         }

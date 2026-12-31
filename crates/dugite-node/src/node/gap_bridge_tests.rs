@@ -425,6 +425,10 @@ async fn a_backlog_is_copied_in_passes_and_the_rest_at_the_shutdown() {
     *h.node.chain_db.write().await = other(1).expect("open");
     *h.node.chain_db.write().await = open();
     assert_eq!(h.chain_db_tip_point().await, point(last));
+    // As a start does, once the replay has the ledger there.
+    h.node
+        .show_applied_chain(super::visible_chain::Step::Settled)
+        .await;
     h.node.flush_chain_db_for_shutdown().await;
     assert_eq!(immutable_slot(&h).await, Some(blocks[10].0), "k deep");
     *h.node.chain_db.write().await = other(2).expect("open");

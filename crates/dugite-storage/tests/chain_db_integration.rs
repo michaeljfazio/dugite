@@ -43,7 +43,7 @@ fn test_write_flush_read_lifecycle() {
     assert_eq!(db.get_tip().block_number, BlockNo(total));
 
     // Flush finalized blocks (those deeper than k from tip)
-    let flushed = db.flush_to_immutable().unwrap();
+    let flushed = db.shown().flush_to_immutable().unwrap();
     assert_eq!(flushed, 100); // total - k = 100 blocks finalized
 
     // All blocks should still be readable (from either volatile or immutable)
@@ -71,7 +71,7 @@ fn test_rollback_after_flush() {
     build_chain(&mut db, total);
 
     // Flush 200 blocks to immutable
-    let flushed = db.flush_to_immutable().unwrap();
+    let flushed = db.shown().flush_to_immutable().unwrap();
     assert_eq!(flushed, 200);
 
     // Rollback to block (total - 50), removing 50 volatile blocks
@@ -120,7 +120,7 @@ fn test_crash_recovery_reopen() {
         let total = DEFAULT_SECURITY_PARAM_K as u64 + 50;
         build_chain(&mut db, total);
 
-        let flushed = db.flush_to_immutable().unwrap();
+        let flushed = db.shown().flush_to_immutable().unwrap();
         assert_eq!(flushed, 50);
 
         // Persist to ensure immutable data is on disk
