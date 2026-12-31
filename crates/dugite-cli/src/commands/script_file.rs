@@ -9,6 +9,7 @@
 //! inside (`removePlutusScriptDoubleEncoding`).
 
 use super::transaction::{parse_json_native_script, PlutusVersion};
+use super::tx_file::TxEra;
 use super::tx_metadata::{parse_json, with_nesting_stack, Json};
 use anyhow::{bail, Context, Result};
 use dugite_primitives::hash::{blake2b_224_tagged, Hash28};
@@ -17,9 +18,18 @@ use dugite_uplc::eval_redeemer::validate_script_well_formed;
 use dugite_uplc::redeemer_resolve::ScriptLanguage;
 use std::path::Path;
 
-/// The protocol version whose builtins a script may use. cardano-cli 11.7 takes every builtin that
-/// Plutus knows, in all three languages.
-const PROTOCOL_VERSION: u32 = 11;
+/// The protocol version whose builtins a script of a transaction may use, in every language: the
+/// last one of the era. cardano-cli 12.0.0.0 took 0 to 100 in Conway and 0 to 105 in Dijkstra.
+pub(super) const fn era_version(era: TxEra) -> u32 {
+    match era {
+        TxEra::Conway => 11,
+        TxEra::Dijkstra => 12,
+    }
+}
+
+/// The same for the commands that only take a hash. cardano-cli 12.0.0.0 has one answer for them in
+/// both eras.
+pub(super) const NEWEST_VERSION: u32 = era_version(TxEra::Dijkstra);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Script {
@@ -38,11 +48,11 @@ impl Script {
         Self::parse(&text).with_context(|| format!("no script in '{}'", path.display()))
     }
 
-    /// Read `path` and refuse a Plutus script that does not decode.
-    pub(crate) fn read_checked(path: &Path) -> Result<Self> {
+    /// Read `path` and refuse a Plutus script that does not decode at `protocol_version`.
+    pub(crate) fn read_checked(path: &Path, protocol_version: u32) -> Result<Self> {
         let script = Self::read(path)?;
         script
-            .check()
+            .check(protocol_version)
             .with_context(|| format!("no script in '{}'", path.display()))?;
         Ok(script)
     }
@@ -65,6 +75,7 @@ impl Script {
             "PlutusScriptV1" => PlutusVersion::V1,
             "PlutusScriptV2" => PlutusVersion::V2,
             "PlutusScriptV3" => PlutusVersion::V3,
+            "PlutusScriptV4" => PlutusVersion::V4,
             "SimpleScript" => {
                 let script = dugite_serialization::decode_native_script_cbor(&bytes)
                     .map_err(|e| anyhow::anyhow!("not a native script: {e}"))?;
@@ -77,13 +88,13 @@ impl Script {
             }
             other => bail!(
                 "unsupported script type '{other}', expected PlutusScriptV1, PlutusScriptV2, \
-                 PlutusScriptV3 or SimpleScript"
+                 PlutusScriptV3, PlutusScriptV4 or SimpleScript"
             ),
         };
         Ok(Self::Plutus(version, without_double_encoding(bytes)))
     }
 
-    fn check(&self) -> Result<()> {
+    fn check(&self, protocol_version: u32) -> Result<()> {
         let Self::Plutus(version, bytes) = self else {
             return Ok(());
         };
@@ -91,8 +102,9 @@ impl Script {
             PlutusVersion::V1 => ScriptLanguage::PlutusV1,
             PlutusVersion::V2 => ScriptLanguage::PlutusV2,
             PlutusVersion::V3 => ScriptLanguage::PlutusV3,
+            PlutusVersion::V4 => ScriptLanguage::PlutusV4,
         };
-        validate_script_well_formed(bytes, language, PROTOCOL_VERSION)
+        validate_script_well_formed(bytes, language, protocol_version)
             .map_err(|e| anyhow::anyhow!("the Plutus script does not decode: {e}"))
     }
 
@@ -179,15 +191,23 @@ mod tests {
         Script::Plutus(version, bytes)
     }
 
-    /// cardano-cli 11.7.0.0 took the builtins 0 to 100 and refused 101 to 127, for each language.
+    /// cardano-cli 12.0.0.0 took the builtins 0 to 100 in a Conway transaction and 0 to 105 in a
+    /// Dijkstra one, for each language, and PlutusV4 only in Dijkstra.
     #[test]
     fn every_builtin_of_plutus_is_taken_in_every_language() {
-        for version in [PlutusVersion::V1, PlutusVersion::V2, PlutusVersion::V3] {
-            for minor in [0, 1] {
-                for builtin in 0..128 {
-                    let script = plutus(version, minor, &format!("0111{builtin:07b}"));
-                    let taken = script.check().is_ok();
-                    assert_eq!(taken, builtin <= 100, "{version:?} 1.{minor} {builtin}");
+        for (era, last) in [(TxEra::Conway, 100), (TxEra::Dijkstra, 105)] {
+            for version in PlutusVersion::ALL {
+                for minor in [0, 1] {
+                    for builtin in 0..128 {
+                        let script = plutus(version, minor, &format!("0111{builtin:07b}"));
+                        let taken = script.check(era_version(era)).is_ok();
+                        let has = version != PlutusVersion::V4 || era == TxEra::Dijkstra;
+                        assert_eq!(
+                            taken,
+                            has && builtin <= last,
+                            "{era:?} {version:?} 1.{minor} {builtin}"
+                        );
+                    }
                 }
             }
         }

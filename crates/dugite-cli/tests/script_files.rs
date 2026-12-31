@@ -10,12 +10,8 @@ use std::process::Command;
 
 const TX_OUT: &str = "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000";
 
-/// Types that cardano-cli takes in `hash script` only, or for a later era. dugite-cli refuses them.
-const NOT_SUPPORTED: [&str; 3] = [
-    "type-PlutusScriptV4",
-    "env-SimpleScriptV1",
-    "env-SimpleScriptV2",
-];
+/// Types that cardano-cli takes in `hash script` only. dugite-cli refuses them.
+const NOT_SUPPORTED: [&str; 2] = ["env-SimpleScriptV1", "env-SimpleScriptV2"];
 
 fn recorded() -> serde_json::Map<String, Value> {
     let all: Value =
@@ -24,7 +20,7 @@ fn recorded() -> serde_json::Map<String, Value> {
     scripts.retain(|name, _| !NOT_SUPPORTED.contains(&name.as_str()));
     // cardano-cli gives this one two hashes, so dugite-cli refuses it.
     scripts.remove("env-SimpleScript-long-header").unwrap();
-    assert_eq!(scripts.len(), 195);
+    assert_eq!(scripts.len(), 196);
     scripts
 }
 
@@ -54,7 +50,7 @@ fn compare(field: &str, accepted: usize, ours: impl Fn(&Path) -> Option<String>)
 #[test]
 fn a_script_hash_and_a_policy_id_are_those_of_cardano_cli() {
     for command in [["hash", "script"], ["transaction", "policyid"]] {
-        compare("hash", 80, |dir| {
+        compare("hash", 81, |dir| {
             run(dir, &[command[0], command[1], "--script-file", "script"])
         });
     }
@@ -62,7 +58,7 @@ fn a_script_hash_and_a_policy_id_are_those_of_cardano_cli() {
 
 #[test]
 fn a_script_credential_is_that_of_cardano_cli() {
-    compare("credential", 139, |dir| {
+    compare("credential", 140, |dir| {
         let pool = "11".repeat(28);
         let args = format!(
             "stake-address registration-and-delegation-certificate --stake-script-file script \

@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Records the transactions that `cardano-cli conway transaction build-raw` writes.
+"""Records the transactions that `build-raw` of cardano-cli writes, without an era those of Conway.
 
     python3 gen.py <cardano-cli 11.7.0.0> ../script_witnesses/cases.txt > ../script_witnesses/cardano-cli-11.7.json
     python3 gen.py <cardano-cli 11.7.0.0> ../tx_fields/cases.txt > ../tx_fields/cardano-cli-11.7.json
+    python3 gen.py <cardano-cli 12.0.0.0> ../dijkstra_scripts/transaction.txt dijkstra transaction \
+        > ../dijkstra_scripts/transaction.json
+    python3 gen.py <cardano-cli 12.0.0.0> ../dijkstra_scripts/sub-transaction.txt dijkstra \
+        sub-transaction > ../dijkstra_scripts/sub-transaction.json
 
 No node is needed. A line of `cases.txt` is a command line in the shorthand that `../README.md`
 explains, and becomes the `name` of its case. The scripts, certificates, votes, proposals and keys
@@ -20,8 +24,11 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 PARAMS = HERE.parent.parent / "golden/tx-set-encoding/pp.json"
 KEY_TYPES = HERE.parent / "key_types/cardano-cli-11.7.json"
+DIJKSTRA = HERE.parent / "dijkstra_transaction/cardano-cli-12.json"
+COMMAND = sys.argv[3:] or ["conway", "transaction"]
+IS_SUB = COMMAND[1] == "sub-transaction"
 # What a case has behind its options if it has no `@@`.
-INPUTS = "--tx-in Ia#0 --tx-in-collateral I0#0"
+INPUTS = "--tx-in Ia#0" + ("" if IS_SUB else " --tx-in-collateral I0#0")
 
 # --- The files of the cases ---
 
@@ -40,7 +47,7 @@ def script_hash(language, script):
 
 HASHES = {}
 for language, (name, script) in enumerate(
-    (("s0", "46010000222499"), ("s1", "46010000222499"), ("s2", "450101002499")), 1
+    (("s0", "46010000222499"), ("s1", "46010000222499"), ("s2", "450101002499"), ("s3", "450101002499")), 1
 ):
     HASHES[name] = script_hash(language, script)
     envelope(name, f"PlutusScriptV{language}", f"{0x40 + len(script) // 2:02x}{script}")
@@ -65,7 +72,7 @@ def certificate(name, cbor):
     envelope(name, "Certificate", cbor)
 
 
-for who in ("s1", "s2", "n1", "k"):
+for who in ("s1", "s2", "s3", "n1", "k"):
     certificate(f"reg-{who}", "8307" + credential(who) + "1a001e8480")
     certificate(f"unreg-{who}", "8308" + credential(who) + "1a001e8480")
     certificate(f"oldreg-{who}", "8200" + credential(who))
@@ -84,7 +91,7 @@ def votes(name, *voters):
     envelope(name, "Governance voting procedures", cbor)
 
 
-for who in ("s2", "s1", "n1"):
+for who in ("s3", "s2", "s1", "n1"):
     votes(f"vd-{who}", (DREP_SCRIPT, HASHES[who], 1, 1))
     votes(f"vd0-{who}", (DREP_SCRIPT, HASHES[who], 0, 1))
     votes(f"vc-{who}", (COMMITTEE, HASHES[who], 1, 0))
@@ -101,12 +108,13 @@ def proposal(name, action):
 
 
 proposal("pi", "8106")
-for who in ("s2", "s1", "n1"):
+for who in ("s3", "s2", "s1", "n1"):
     proposal(f"pt-{who}", "8302a1" + ACCOUNT + "05581c" + HASHES[who])
 proposal("pt0", "8302a1" + ACCOUNT + "05f6")
 envelope("skey", "PaymentSigningKeyShelley_ed25519", "5820" + "42" * 32)
 envelope("vkey", "PaymentVerificationKeyShelley_ed25519", "5820" + "42" * 32)
 FILES["m1"] = '{"1": 5}'
+FILES["m2"] = '{"1": {"bb": 1, "c": 2}}'
 # One certificate of each kind, by its tag. That of tag 4 has no credential.
 for tag, cbor in {
     1: "8201" + S2,
@@ -157,6 +165,7 @@ for who, hashed in [*HASHES.items(), ("k", KEY)]:
     SHORT[f"R:{who}"] = bech32("stake_test", bytes.fromhex(("e0" if by_key else "f0") + hashed))
     SHORT[f"A:{who}"] = bech32("addr_test", bytes.fromhex(("60" if by_key else "70") + hashed))
 SHORT.update({f"I{digit}#": digit * 64 + "#" for digit in "abcdef0"})
+SHORT.update({f"K:{digit}": digit * 56 for digit in "0123456789abcdef"})
 SHORT.update({"~": " ", "|t": "\t", "|n": "\n"})
 
 
@@ -164,7 +173,7 @@ def expand(line):
     """The arguments, and whether the command gets the protocol parameters."""
     with_params = "##" not in line
     options, separator, inputs = line.replace("##", "").partition("@@")
-    fee = "" if "--fee" in options else " --fee 5"
+    fee = "" if IS_SUB or "--fee" in options else " --fee 5"
     args = f"{options} {inputs if separator else INPUTS}{fee}".split()
     for short, long in SHORT.items():
         args = [arg.replace(short, long) for arg in args]
@@ -187,7 +196,7 @@ def reason(stderr):
 
 def record(cardano_cli, folder, line):
     args, with_params = expand(line)
-    command = [cardano_cli, "conway", "transaction", "build-raw", *args]
+    command = [cardano_cli, *COMMAND, "build-raw", *args]
     if with_params:
         command += ["--protocol-params-file", "params"]
     out = folder / "tx"
@@ -202,7 +211,41 @@ def record(cardano_cli, folder, line):
         assert str(folder) not in case["error"], case
     if not with_params:
         case["without_params"] = True
+    follow_up(cardano_cli, folder, case)
     return case
+
+
+def hashed(path):
+    """The hash of the CBOR in a file, or None if cardano-cli refused to write it."""
+    if not path.exists():
+        return None
+    cbor = json.loads(path.read_text())["cborHex"]
+    path.unlink()
+    return hashlib.blake2b(bytes.fromhex(cbor), digest_size=32).hexdigest()
+
+
+def follow_up(cardano_cli, folder, case):
+    """What cardano-cli makes of the transaction that it has written."""
+    if case["tx"] is None or COMMAND[0] != "dijkstra":
+        return
+
+    def run(*args):
+        command = [cardano_cli, *args]
+        return subprocess.run(command, cwd=folder, capture_output=True, text=True).stdout.strip()
+
+    if not IS_SUB:
+        fee = "--protocol-params-file params --witness-count 1 --output-text".split()
+        printed = run(*COMMAND, "calculate-min-fee", "--tx-body-file", "tx", *fee)
+        case["fee"] = int(printed.removesuffix(" Lovelace"))
+        return
+    sign = "--sub-tx-file tx --signing-key-file skey --out-file signed".split()
+    run(*COMMAND, "sign", *sign)
+    outer = f"--tx-in {'f' * 64}#0 --fee 5 --signed-sub-tx-file signed --out-file".split()
+    outer = ["dijkstra", "transaction", "build-raw", *outer]
+    run(*outer, "outer")
+    run(*outer, "canonical", "--out-canonical-cbor")
+    for name in ("signed", "outer", "canonical"):
+        case[name] = hashed(folder / name)
 
 
 def main():
@@ -210,7 +253,10 @@ def main():
     lines = pathlib.Path(sys.argv[2]).read_text().splitlines()
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name).resolve()
-        (folder / "params").write_bytes(PARAMS.read_bytes())
+        params = PARAMS.read_text()
+        if COMMAND[0] == "dijkstra":
+            params = json.dumps(json.loads(DIJKSTRA.read_text())["files"]["pp.json"])
+        (folder / "params").write_text(params)
         for name, text in FILES.items():
             (folder / name).write_text(text)
         for name, data in BINARY.items():
@@ -218,6 +264,8 @@ def main():
         version = subprocess.run([cardano_cli, "--version"], capture_output=True, text=True, check=True)
         cases = [record(cardano_cli, folder, line) for line in lines]
     used = {arg for case in cases for arg in case["args"]}
+    if IS_SUB:
+        used.add("skey")
     files = {name: text for name, text in FILES.items() if name in used}
     binary = {name: data for name, data in BINARY.items() if name in used}
     print('{\n "cardano_cli": ' + json.dumps(" ".join(version.stdout.split())) + ",")

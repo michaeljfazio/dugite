@@ -165,7 +165,8 @@ impl HashCmd {
                 script_file,
                 out_file,
             } => {
-                let hash = Script::read_checked(&script_file)?.hash();
+                let hash =
+                    Script::read_checked(&script_file, super::script_file::NEWEST_VERSION)?.hash();
                 let hex_str = hash.to_hex();
                 match out_file {
                     Some(p) => std::fs::write(&p, &hex_str)

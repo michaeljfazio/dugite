@@ -1,7 +1,7 @@
 //! `dijkstra sub-transaction {build-raw, sign, witness, assemble, txid}`.
 //!
 //! Sources:
-//! - cardano-cli 11.7.0.0 `EraBased/Transaction/SubTransaction/{Option,Run}.hs`
+//! - cardano-cli 12.0.0.0 `EraBased/Transaction/SubTransaction/{Option,Run}.hs`
 //!   (`runSubTransactionBuildRawCmd`, `constructSubTx`,
 //!   `runSubTransactionSignCmd`, `runSubTransactionWitnessCmd`,
 //!   `runSubTransactionAssembleCmd`, `runSubTransactionTxIdCmd`).
@@ -18,28 +18,23 @@
 //!   0, 2, 1, 3, 6, 7, 8, 4, 5; `WitVKey` sets ordered by key hash, then by
 //!   signature hash, `Keys/WitVKey.hs` L71-81).
 //!
-//! # What `build-raw` implements
-//!
-//! Key-witnessed spending inputs, read-only reference inputs, outputs (ada,
-//! multi-assets, `--tx-out-datum-hash`), validity bounds, certificates and
-//! withdrawals without script witnesses, the treasury fields, key guards, and
-//! `--out-canonical-cbor`. Every other cardano-cli 11.7 option (script
-//! witnesses, datums other than a raw hash, minting, metadata, votes,
-//! proposals, direct deposits, balance intervals, script and top-level
-//! guards) is accepted by the parser and then REFUSED with an error naming
-//! it: dugite-cli writes nothing rather than an output that could differ from
-//! cardano-cli's.
+//! `build-raw` shares its options and its body with `transaction build-raw`
+//! ([`TxArgs`]): what differs is that there is no fee and no collateral, that
+//! only PlutusV4 scripts run, and the guards ([`super::guards`]).
 
-use super::key_file::{self, bech32_strict};
-use anyhow::{anyhow, bail, Context, Result};
+use super::key_file;
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use minicbor::data::Type;
 use minicbor::{Decoder, Encoder};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::cert_view::{decode_pool_registration, view_certificate, CertEra, PoolParams};
+use super::guards::{SubGuards, TopLevelGuards};
 use super::ledger_json::list;
-use super::transaction::{write_tagged_set, write_var_len_list, write_var_len_map};
+use super::min_fee::elements;
+use super::script_witnesses::Within;
+use super::transaction::{read_parameters, write_tagged_set, write_var_len_list, TxArgs};
+use super::tx_file::canonical;
 
 pub const UNSIGNED_TYPE: &str = "Unwitnessed SubTx DijkstraEra";
 pub const SIGNED_TYPE: &str = "Witnessed SubTx DijkstraEra";
@@ -56,19 +51,10 @@ pub struct SubTransactionCmd {
 #[derive(clap::Subcommand, Debug)]
 enum SubTransactionSubcommand {
     /// Build an unsigned sub-transaction (low-level, inconvenient)
-    #[command(disable_help_flag = false)]
-    BuildRaw {
-        /// The cardano-cli 11.7.0.0 `sub-transaction build-raw` options, in
-        /// order (the order matters: datum options attach to the output
-        /// being built, guards keep their order).
-        #[arg(
-            num_args = 0..,
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "OPTIONS"
-        )]
-        args: Vec<String>,
-    },
+    ///
+    /// The options are those of `transaction build-raw`, without the fee and the collateral. Its
+    /// Plutus scripts must be of PlutusV4.
+    BuildRaw(Box<BuildRawArgs>),
     /// Sign a sub-transaction
     Sign {
         /// Input filepath of the JSON unsigned sub-transaction. Use `-` to
@@ -135,10 +121,20 @@ enum SubTransactionSubcommand {
     },
 }
 
+#[derive(clap::Args, Debug)]
+struct BuildRawArgs {
+    #[command(flatten)]
+    tx: TxArgs,
+    #[command(flatten)]
+    guards: SubGuards,
+    #[command(flatten)]
+    top_level_guards: TopLevelGuards,
+}
+
 impl SubTransactionCmd {
     pub fn run(self) -> Result<()> {
         match self.command {
-            SubTransactionSubcommand::BuildRaw { args } => build_raw(&args),
+            SubTransactionSubcommand::BuildRaw(args) => build_raw(&args),
             SubTransactionSubcommand::Sign {
                 sub_tx_file,
                 signing_key_file,
@@ -268,6 +264,29 @@ impl SubTx {
         let mut out = [0u8; 32];
         out.copy_from_slice(h.as_bytes());
         out
+    }
+
+    /// Canonical CBOR must not change what a hash is over: that in the body, or that of a datum or
+    /// a script on chain (`validateCanonicalSubTx`). Plutus scripts are byte strings.
+    fn check_canonical(&self) -> Result<()> {
+        let mut parts = vec![("auxiliary data", &self.aux[..])];
+        for (key, value) in &self.wits {
+            match key {
+                1 => parts.extend(elements(value)?.into_iter().map(|s| ("native script", s))),
+                4 => parts.push(("datums", value)),
+                5 => parts.push(("redeemers", value)),
+                _ => {}
+            }
+        }
+        for (what, bytes) in parts {
+            ensure!(
+                canonical(bytes)? == bytes,
+                "Cannot write --out-canonical-cbor: canonicalisation would change {what} bytes in \
+                 sub-transaction {} and invalidate an existing hash.",
+                hex::encode(self.id())
+            );
+        }
+        Ok(())
     }
 
     /// Existing vkey witnesses.
@@ -400,6 +419,19 @@ pub(super) fn read_signed(path: &Path) -> Result<([u8; 32], Vec<u8>)> {
     Ok((tx.id(), cbor))
 }
 
+/// Whether the signed sub-transaction `cbor` stays the same in a transaction in canonical CBOR
+/// (`validateCanonicalSubTransactions`).
+pub(super) fn check_canonical(cbor: &[u8]) -> Result<()> {
+    let tx = SubTx::parse(cbor)?;
+    ensure!(
+        canonical(&tx.body)? == tx.body,
+        "the sub-transaction {} is not canonical CBOR, and --out-canonical-cbor would change what \
+         is signed. Build it with --out-canonical-cbor too",
+        hex::encode(tx.id())
+    );
+    tx.check_canonical()
+}
+
 fn sign(sub_tx: &Path, keys: &[PathBuf], out: &Path) -> Result<()> {
     // `runSubTransactionSignCmd`: every key is read, and a Byron key
     // refused, before the sub-transaction file is read.
@@ -464,372 +496,7 @@ fn assemble(sub_tx: &Path, witness_files: &[PathBuf], out: &Path) -> Result<()> 
     write_envelope(out, SIGNED_TYPE, LEDGER_DESCR, &tx.signed(&wits)?)
 }
 
-// ─── build-raw ───────────────────────────────────────────────────────────────
-
-/// Options of cardano-cli 11.7 `sub-transaction build-raw` that dugite-cli
-/// recognises but does not implement. `true` = takes a value.
-const UNSUPPORTED: &[(&str, bool)] = &[
-    ("--spending-tx-in-reference", true),
-    ("--spending-plutus-script-v4", false),
-    ("--spending-reference-tx-in-datum-cbor-file", true),
-    ("--spending-reference-tx-in-datum-file", true),
-    ("--spending-reference-tx-in-datum-value", true),
-    ("--spending-reference-tx-in-inline-datum-present", false),
-    ("--spending-reference-tx-in-redeemer-cbor-file", true),
-    ("--spending-reference-tx-in-redeemer-file", true),
-    ("--spending-reference-tx-in-redeemer-value", true),
-    ("--spending-reference-tx-in-execution-units", true),
-    ("--simple-script-tx-in-reference", true),
-    ("--tx-in-script-file", true),
-    ("--tx-in-datum-cbor-file", true),
-    ("--tx-in-datum-file", true),
-    ("--tx-in-datum-value", true),
-    ("--tx-in-inline-datum-present", false),
-    ("--tx-in-redeemer-cbor-file", true),
-    ("--tx-in-redeemer-file", true),
-    ("--tx-in-redeemer-value", true),
-    ("--tx-in-execution-units", true),
-    ("--tx-out-datum-hash-cbor-file", true),
-    ("--tx-out-datum-hash-file", true),
-    ("--tx-out-datum-hash-value", true),
-    ("--tx-out-datum-embed-cbor-file", true),
-    ("--tx-out-datum-embed-file", true),
-    ("--tx-out-datum-embed-value", true),
-    ("--tx-out-inline-datum-cbor-file", true),
-    ("--tx-out-inline-datum-file", true),
-    ("--tx-out-inline-datum-value", true),
-    ("--tx-out-reference-script-file", true),
-    ("--mint", true),
-    ("--mint-script-file", true),
-    ("--mint-redeemer-cbor-file", true),
-    ("--mint-redeemer-file", true),
-    ("--mint-redeemer-value", true),
-    ("--mint-execution-units", true),
-    ("--simple-minting-script-tx-in-reference", true),
-    ("--policy-id", true),
-    ("--mint-tx-in-reference", true),
-    ("--mint-plutus-script-v4", false),
-    ("--mint-reference-tx-in-redeemer-cbor-file", true),
-    ("--mint-reference-tx-in-redeemer-file", true),
-    ("--mint-reference-tx-in-redeemer-value", true),
-    ("--mint-reference-tx-in-execution-units", true),
-    ("--certificate-script-file", true),
-    ("--certificate-redeemer-cbor-file", true),
-    ("--certificate-redeemer-file", true),
-    ("--certificate-redeemer-value", true),
-    ("--certificate-execution-units", true),
-    ("--certificate-tx-in-reference", true),
-    ("--certificate-plutus-script-v4", false),
-    ("--certificate-reference-tx-in-redeemer-cbor-file", true),
-    ("--certificate-reference-tx-in-redeemer-file", true),
-    ("--certificate-reference-tx-in-redeemer-value", true),
-    ("--certificate-reference-tx-in-execution-units", true),
-    ("--withdrawal-script-file", true),
-    ("--withdrawal-redeemer-cbor-file", true),
-    ("--withdrawal-redeemer-file", true),
-    ("--withdrawal-redeemer-value", true),
-    ("--withdrawal-execution-units", true),
-    ("--withdrawal-tx-in-reference", true),
-    ("--withdrawal-plutus-script-v4", false),
-    ("--withdrawal-reference-tx-in-redeemer-cbor-file", true),
-    ("--withdrawal-reference-tx-in-redeemer-file", true),
-    ("--withdrawal-reference-tx-in-redeemer-value", true),
-    ("--withdrawal-reference-tx-in-execution-units", true),
-    ("--direct-deposit", true),
-    ("--account-balance-interval", true),
-    ("--json-metadata-no-schema", false),
-    ("--json-metadata-detailed-schema", false),
-    ("--auxiliary-script-file", true),
-    ("--metadata-json-file", true),
-    ("--metadata-cbor-file", true),
-    ("--protocol-params-file", true),
-    ("--vote-file", true),
-    ("--vote-script-file", true),
-    ("--vote-redeemer-cbor-file", true),
-    ("--vote-redeemer-file", true),
-    ("--vote-redeemer-value", true),
-    ("--vote-execution-units", true),
-    ("--vote-tx-in-reference", true),
-    ("--vote-plutus-script-v4", false),
-    ("--vote-reference-tx-in-redeemer-cbor-file", true),
-    ("--vote-reference-tx-in-redeemer-file", true),
-    ("--vote-reference-tx-in-redeemer-value", true),
-    ("--vote-reference-tx-in-execution-units", true),
-    ("--proposal-file", true),
-    ("--proposal-script-file", true),
-    ("--proposal-redeemer-cbor-file", true),
-    ("--proposal-redeemer-file", true),
-    ("--proposal-redeemer-value", true),
-    ("--proposal-execution-units", true),
-    ("--proposal-tx-in-reference", true),
-    ("--proposal-plutus-script-v4", false),
-    ("--proposal-reference-tx-in-redeemer-cbor-file", true),
-    ("--proposal-reference-tx-in-redeemer-file", true),
-    ("--proposal-reference-tx-in-redeemer-value", true),
-    ("--proposal-reference-tx-in-execution-units", true),
-    ("--guard-script-hash", true),
-    ("--guard-script-file", true),
-    ("--guard-redeemer-cbor-file", true),
-    ("--guard-redeemer-file", true),
-    ("--guard-redeemer-value", true),
-    ("--guard-execution-units", true),
-    ("--top-level-guard-verification-key", true),
-    ("--top-level-guard-verification-key-file", true),
-    ("--top-level-guard-key-hash", true),
-    ("--top-level-guard-script-hash", true),
-    ("--top-level-guard-script-file", true),
-    ("--top-level-guard-datum-cbor-file", true),
-    ("--top-level-guard-datum-file", true),
-    ("--top-level-guard-datum-value", true),
-];
-
-/// One `--tx-out` group: optparse-applicative fills a group's output and
-/// datum option in either order; a repeated option starts the next group.
-#[derive(Default)]
-struct TxOutGroup {
-    out: Option<String>,
-    datum_hash: Option<Vec<u8>>,
-}
-
-#[derive(Default)]
-struct BuildRaw {
-    tx_ins: Vec<([u8; 32], u64)>,
-    ref_ins: Vec<([u8; 32], u64)>,
-    outs: Vec<TxOutGroup>,
-    lower: Option<u64>,
-    upper: Option<u64>,
-    cert_files: Vec<PathBuf>,
-    withdrawals: Vec<String>,
-    current_treasury: Option<u64>,
-    donation: Option<u64>,
-    guards: Vec<Vec<u8>>,
-    canonical: bool,
-    out_file: Option<PathBuf>,
-}
-
-fn parse_hex_n(s: &str, n: usize, what: &str) -> Result<Vec<u8>> {
-    let b = hex::decode(s).map_err(|e| anyhow!("{what}: invalid hex '{s}': {e}"))?;
-    if b.len() != n {
-        bail!("{what}: expected {n} bytes, got {}", b.len());
-    }
-    Ok(b)
-}
-
-fn parse_tx_in(s: &str) -> Result<([u8; 32], u64)> {
-    let (id, ix) = s
-        .split_once('#')
-        .ok_or_else(|| anyhow!("TX_IN '{s}': expected TxId#TxIx"))?;
-    let mut h = [0u8; 32];
-    h.copy_from_slice(&parse_hex_n(id, 32, "TxId")?);
-    let ix: u16 = ix
-        .parse()
-        .map_err(|_| anyhow!("TX_IN '{s}': invalid TxIx"))?;
-    Ok((h, ix as u64))
-}
-
-fn parse_u64(flag: &str, s: &str) -> Result<u64> {
-    s.parse()
-        .map_err(|_| anyhow!("{flag}: '{s}' is not a non-negative integer"))
-}
-
-fn guard_vkey_file(path: &str) -> Result<Vec<u8>> {
-    Ok(key_file::GUARD.read_hash(Path::new(path))?.to_vec())
-}
-
-fn guard_vkey_inline(s: &str) -> Result<Vec<u8>> {
-    let hash = key_file::GUARD.parse_hash(s);
-    Ok(hash.context("--guard-verification-key")?.to_vec())
-}
-
-fn parse_build_raw(args: &[String]) -> Result<BuildRaw> {
-    let mut b = BuildRaw::default();
-    let mut i = 0;
-    let value = |i: &mut usize, flag: &str| -> Result<String> {
-        *i += 1;
-        args.get(*i)
-            .cloned()
-            .ok_or_else(|| anyhow!("The option `{flag}` expects an argument."))
-    };
-    while i < args.len() {
-        let flag = args[i].as_str();
-        match flag {
-            "--tx-in" => b.tx_ins.push(parse_tx_in(&value(&mut i, flag)?)?),
-            "--read-only-tx-in-reference" => b.ref_ins.push(parse_tx_in(&value(&mut i, flag)?)?),
-            "--tx-out" => {
-                let v = value(&mut i, flag)?;
-                match b.outs.last_mut() {
-                    Some(g) if g.out.is_none() => g.out = Some(v),
-                    _ => b.outs.push(TxOutGroup {
-                        out: Some(v),
-                        datum_hash: None,
-                    }),
-                }
-            }
-            "--tx-out-datum-hash" => {
-                let h = parse_hex_n(&value(&mut i, flag)?, 32, flag)?;
-                match b.outs.last_mut() {
-                    Some(g) if g.datum_hash.is_none() => g.datum_hash = Some(h),
-                    _ => b.outs.push(TxOutGroup {
-                        out: None,
-                        datum_hash: Some(h),
-                    }),
-                }
-            }
-            "--invalid-before" => b.lower = Some(parse_u64(flag, &value(&mut i, flag)?)?),
-            "--invalid-hereafter" => b.upper = Some(parse_u64(flag, &value(&mut i, flag)?)?),
-            "--certificate-file" => b.cert_files.push(PathBuf::from(value(&mut i, flag)?)),
-            "--withdrawal" => b.withdrawals.push(value(&mut i, flag)?),
-            "--current-treasury-value" => {
-                b.current_treasury = Some(parse_u64(flag, &value(&mut i, flag)?)?)
-            }
-            "--treasury-donation" => b.donation = Some(parse_u64(flag, &value(&mut i, flag)?)?),
-            "--guard-key-hash" => b.guards.push(parse_hex_n(&value(&mut i, flag)?, 28, flag)?),
-            "--guard-verification-key" => b.guards.push(guard_vkey_inline(&value(&mut i, flag)?)?),
-            "--guard-verification-key-file" => {
-                b.guards.push(guard_vkey_file(&value(&mut i, flag)?)?)
-            }
-            "--out-canonical-cbor" => b.canonical = true,
-            "--out-file" => b.out_file = Some(PathBuf::from(value(&mut i, flag)?)),
-            other => {
-                if UNSUPPORTED.iter().any(|(f, _)| *f == other) {
-                    bail!(
-                        "dugite-cli does not implement `{other}` for `sub-transaction build-raw` \
-                         yet; no output written"
-                    );
-                }
-                bail!("Invalid option `{other}'");
-            }
-        }
-        i += 1;
-    }
-    if b.tx_ins.is_empty() {
-        bail!("Missing: (--tx-in TX_IN)");
-    }
-    if b.outs.iter().any(|g| g.out.is_none()) {
-        bail!("Missing: (--tx-out ADDRESS VALUE)");
-    }
-    if b.out_file.is_none() {
-        bail!("Missing: --out-file FILEPATH");
-    }
-    Ok(b)
-}
-
-/// cardano-cli's multi-asset VALUE syntax: `+`-separated terms, each
-/// `INTEGER [lovelace | POLICYID[.ASSETNAME]]`.
-/// `policy id -> asset name -> quantity`.
-type MultiAsset = BTreeMap<Vec<u8>, BTreeMap<Vec<u8>, u64>>;
-
-fn parse_value(s: &str) -> Result<(u64, MultiAsset)> {
-    let mut coin: u64 = 0;
-    let mut assets = MultiAsset::new();
-    for term in s.split('+') {
-        let term = term.trim();
-        let mut parts = term.split_whitespace();
-        let qty = parts
-            .next()
-            .ok_or_else(|| anyhow!("VALUE '{s}': empty term"))?;
-        let qty: u64 = qty
-            .parse()
-            .map_err(|_| anyhow!("VALUE '{s}': '{qty}' is not a non-negative integer"))?;
-        match (parts.next(), parts.next()) {
-            (None, _) | (Some("lovelace"), None) => {
-                coin = coin
-                    .checked_add(qty)
-                    .ok_or_else(|| anyhow!("VALUE '{s}': overflow"))?
-            }
-            (Some(asset), None) => {
-                let (pol, name) = asset.split_once('.').unwrap_or((asset, ""));
-                let pol = parse_hex_n(pol, 28, "policy id")?;
-                let name = hex::decode(name).map_err(|e| anyhow!("asset name: {e}"))?;
-                if name.len() > 32 {
-                    bail!("asset name longer than 32 bytes");
-                }
-                let e = assets.entry(pol).or_default().entry(name).or_insert(0);
-                *e = e
-                    .checked_add(qty)
-                    .ok_or_else(|| anyhow!("VALUE '{s}': overflow"))?;
-            }
-            _ => bail!("VALUE '{s}': cannot parse term '{term}'"),
-        }
-    }
-    for m in assets.values_mut() {
-        m.retain(|_, q| *q != 0);
-    }
-    assets.retain(|_, m| !m.is_empty());
-    Ok((coin, assets))
-}
-
-/// cardano-cli's optparse error for an address its parser rejects.
-fn invalid_address(flag: &str, s: &str) -> anyhow::Error {
-    anyhow!("option {flag}: \nunexpected \"+\"\ninvalid address: {s}")
-}
-
-/// The bech32 prefix cardano-api requires for a network id (0 = testnet,
-/// 1 = mainnet; ledger `word8ToNetwork` rejects any other).
-fn network_hrp(header: u8, mainnet: &'static str, testnet: &'static str) -> Option<&'static str> {
-    match header & 0x0f {
-        0 => Some(testnet),
-        1 => Some(mainnet),
-        _ => None,
-    }
-}
-
-/// A `--tx-out` address. cardano-api deserialises it with the ledger's
-/// strict `decodeAddr` (header type 0-7, network 0/1, exact length, no
-/// trailing bytes) and requires the HRP that matches the network
-/// (`addr` / `addr_test`). Byron (base58) and pointer addresses are valid
-/// for cardano-cli, but dugite-cli refuses them rather than risk a
-/// different encoding.
-fn address_bytes(s: &str) -> Result<Vec<u8>> {
-    const FLAG: &str = "--tx-out";
-    let Some((hrp, data)) = bech32_strict(s) else {
-        let base58 = !s.is_empty()
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() && !matches!(c, b'0' | b'O' | b'I' | b'l'));
-        if base58 && bech32::decode(s).is_err() {
-            bail!(
-                "address '{s}': dugite-cli does not implement Byron addresses in \
-                 sub-transactions yet; no output written"
-            );
-        }
-        return Err(invalid_address(FLAG, s));
-    };
-    let Some(&header) = data.first() else {
-        return Err(invalid_address(FLAG, s));
-    };
-    if network_hrp(header, "addr", "addr_test") != Some(hrp.as_str()) {
-        return Err(invalid_address(FLAG, s));
-    }
-    let want = match header >> 4 {
-        0..=3 => 57,
-        6 | 7 => 29,
-        4 | 5 => bail!(
-            "address '{s}': dugite-cli does not implement pointer addresses in \
-             sub-transactions; no output written"
-        ),
-        _ => return Err(invalid_address(FLAG, s)),
-    };
-    if data.len() != want {
-        return Err(invalid_address(FLAG, s));
-    }
-    Ok(data)
-}
-
-/// A `--withdrawal` stake address: header type 14/15, network 0/1 with the
-/// matching `stake` / `stake_test` HRP, 29 bytes.
-fn stake_address_bytes(s: &str) -> Result<Vec<u8>> {
-    const FLAG: &str = "--withdrawal";
-    let Some((hrp, data)) = bech32_strict(s) else {
-        return Err(invalid_address(FLAG, s));
-    };
-    let ok = data.len() == 29
-        && matches!(data[0] >> 4, 14 | 15)
-        && network_hrp(data[0], "stake", "stake_test") == Some(hrp.as_str());
-    if !ok {
-        return Err(invalid_address(FLAG, s));
-    }
-    Ok(data)
-}
+// ─── CBOR ────────────────────────────────────────────────────────────────────
 
 /// Re-encode `cbor` with definite lengths and minimal integer heads; when
 /// `sort_maps`, also sort map keys in RFC 7049 §3.9 order. `strings_definite`
@@ -1039,178 +706,31 @@ pub(super) fn dijkstra_certificate(path: &Path) -> Result<Vec<u8>> {
     reencode(&cbor, false, true)
 }
 
-fn build_raw(args: &[String]) -> Result<()> {
-    let b = parse_build_raw(args)?;
-
-    // Guards: an ordered set; cardano-cli refuses duplicates.
-    let mut seen = Vec::new();
-    let mut dups = Vec::new();
-    for g in &b.guards {
-        if seen.contains(g) {
-            if !dups.contains(g) {
-                dups.push(g.clone());
-            }
-        } else {
-            seen.push(g.clone());
-        }
+fn build_raw(args: &BuildRawArgs) -> Result<()> {
+    let mut parts = args.tx.read(Within::SubTransaction)?;
+    parts.add_guards(&args.guards.read()?)?;
+    if let Some(dijkstra) = &mut parts.rare.dijkstra {
+        dijkstra.top_level_guards = args.top_level_guards.read()?;
     }
-    if !dups.is_empty() {
-        let list: Vec<String> = dups
-            .iter()
-            .map(|h| format!("keyHash-{}", hex::encode(h)))
-            .collect();
-        bail!("Duplicate guards: {}", list.join(" "));
+    if parts.needs_parameters() {
+        let file = args.tx.protocol_params_file.as_deref().context(
+            "the sub-transaction has a Plutus script or a datum: give --protocol-params-file, for \
+             the hash over the cost models",
+        )?;
+        let parameters = read_parameters(file)?;
+        parts
+            .hash_scripts(&parameters)
+            .with_context(|| file.display().to_string())?;
     }
-
-    let mut outs = Vec::new();
-    for g in &b.outs {
-        let s = g.out.as_deref().unwrap_or_default();
-        let (addr, value) = s
-            .split_once('+')
-            .ok_or_else(|| anyhow!("--tx-out '{s}': expected ADDRESS+VALUE"))?;
-        let addr = address_bytes(addr.trim())?;
-        let (coin, assets) = parse_value(value)?;
-        let mut o = Vec::new();
-        let mut e = Encoder::new(&mut o);
-        e.array(if g.datum_hash.is_some() { 3 } else { 2 })?;
-        e.bytes(&addr)?;
-        if assets.is_empty() {
-            e.u64(coin)?;
-        } else {
-            e.array(2)?.u64(coin)?;
-            let policies = encoded(&assets, |e, (pol, names)| {
-                e.bytes(pol)?;
-                let names = encoded(names, |e, (n, q)| {
-                    e.bytes(n)?.u64(*q)?;
-                    Ok(())
-                })?;
-                write_var_len_map(e.writer_mut(), &names);
-                Ok(())
-            })?;
-            write_var_len_map(e.writer_mut(), &policies);
-        }
-        if let Some(h) = &g.datum_hash {
-            e.bytes(h)?;
-        }
-        outs.push(o);
+    let mut cbor = vec![0x83];
+    cbor.extend(parts.body(None)?);
+    cbor.extend(parts.witness_set());
+    cbor.extend(parts.auxiliary_data().unwrap_or(&[0xf6]));
+    if args.tx.out_canonical_cbor {
+        SubTx::parse(&cbor)?.check_canonical()?;
+        cbor = canonical(&cbor)?;
     }
-
-    // Certificates: an ordered set, first occurrence kept.
-    let mut certs: Vec<Vec<u8>> = Vec::new();
-    for f in &b.cert_files {
-        let c = dijkstra_certificate(f)?;
-        if !certs.contains(&c) {
-            certs.push(c);
-        }
-    }
-
-    // Withdrawals: `Map AccountAddress Coin`; Ord is (network: Testnet <
-    // Mainnet, credential: ScriptHashObj < KeyHashObj, hash).
-    type WithdrawalOrd = (u8, u8, Vec<u8>);
-    let mut wdrls: BTreeMap<WithdrawalOrd, (Vec<u8>, u64)> = BTreeMap::new();
-    for w in &b.withdrawals {
-        let (addr, amt) = w
-            .rsplit_once('+')
-            .ok_or_else(|| anyhow!("--withdrawal '{w}': expected StakeAddress+Lovelace"))?;
-        let ra = stake_address_bytes(addr.trim())?;
-        let amt = parse_u64("--withdrawal", amt.trim())?;
-        let is_key = u8::from(ra[0] & 0x10 == 0);
-        wdrls.insert((ra[0] & 0x0f, is_key, ra[1..].to_vec()), (ra, amt));
-    }
-
-    let set = |items: &mut Vec<([u8; 32], u64)>| {
-        items.sort();
-        items.dedup();
-    };
-    let mut ins = b.tx_ins.clone();
-    set(&mut ins);
-    let mut refs = b.ref_ins.clone();
-    set(&mut refs);
-
-    // encodeTxBodyRaw DijkstraSubTxBodyRaw: 0, 18, 1, 3, 4, 5, 8, 14, 9, 11,
-    // 7, 15, 19, 20, 21, 22, 24, 25, 26.
-    let mut fields: Vec<(u64, Vec<u8>)> = Vec::new();
-    let enc_ins = |items: &[([u8; 32], u64)]| -> Result<Vec<u8>> {
-        let items = encoded(items, |e, (h, ix)| {
-            e.array(2)?.bytes(h)?.u64(*ix)?;
-            Ok(())
-        })?;
-        let mut v = Vec::new();
-        write_tagged_set(&mut v, &items);
-        Ok(v)
-    };
-    let uint = |n: u64| -> Result<Vec<u8>> {
-        let mut v = Vec::new();
-        Encoder::new(&mut v).u64(n)?;
-        Ok(v)
-    };
-    fields.push((0, enc_ins(&ins)?));
-    if !refs.is_empty() {
-        fields.push((18, enc_ins(&refs)?));
-    }
-    {
-        let mut v = Vec::new();
-        write_var_len_list(&mut v, &outs);
-        fields.push((1, v));
-    }
-    if let Some(u) = b.upper {
-        fields.push((3, uint(u)?));
-    }
-    if !certs.is_empty() {
-        let mut v = Vec::new();
-        write_tagged_set(&mut v, &certs);
-        fields.push((4, v));
-    }
-    if !wdrls.is_empty() {
-        let entries = encoded(wdrls.values(), |e, (ra, amt)| {
-            e.bytes(ra)?.u64(*amt)?;
-            Ok(())
-        })?;
-        let mut v = Vec::new();
-        write_var_len_map(&mut v, &entries);
-        fields.push((5, v));
-    }
-    if let Some(l) = b.lower {
-        fields.push((8, uint(l)?));
-    }
-    if !seen.is_empty() {
-        let guards = encoded(&seen, |e, h| {
-            e.array(2)?.u8(0)?.bytes(h)?;
-            Ok(())
-        })?;
-        let mut v = Vec::new();
-        write_tagged_set(&mut v, &guards);
-        fields.push((14, v));
-    }
-    if let Some(t) = b.current_treasury {
-        fields.push((21, uint(t)?));
-    }
-    if let Some(d) = b.donation.filter(|d| *d != 0) {
-        fields.push((22, uint(d)?));
-    }
-
-    let mut tx = Vec::new();
-    {
-        let mut e = Encoder::new(&mut tx);
-        e.array(3)?;
-        e.map(fields.len() as u64)?;
-    }
-    for (k, v) in &fields {
-        Encoder::new(&mut tx).u64(*k)?;
-        tx.extend_from_slice(v);
-    }
-    {
-        let mut e = Encoder::new(&mut tx);
-        e.map(0)?; // no witnesses
-        e.null()?; // no auxiliary data
-    }
-    let tx = if b.canonical {
-        reencode(&tx, true, false)?
-    } else {
-        tx
-    };
-    let out = b.out_file.expect("checked by parse_build_raw");
-    write_envelope(&out, UNSIGNED_TYPE, LEDGER_DESCR, &tx)
+    write_envelope(&args.tx.out_file, UNSIGNED_TYPE, LEDGER_DESCR, &cbor)
 }
 
 #[cfg(test)]
@@ -1218,50 +738,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn value_syntax() {
-        let (c, a) = parse_value("3000000 + 7 d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf.cafe + 1 00000000000000000000000000000000000000000000000000000000").unwrap();
-        assert_eq!(c, 3_000_000);
-        assert_eq!(a.len(), 2);
-        assert!(parse_value("5 + -1 lovelace").is_err());
-    }
-
-    #[test]
     fn canonical_sorts_by_length_then_bytes() {
         // {24: 0, 1: 0} -> {1: 0, 24: 0}
         let c = reencode(&[0xa2, 0x18, 0x18, 0x00, 0x01, 0x00], true, false).unwrap();
         assert_eq!(c, vec![0xa2, 0x01, 0x00, 0x18, 0x18, 0x00]);
-    }
-
-    /// cardano-cli accepts pointer and Byron addresses; dugite-cli refuses
-    /// them (fail closed) rather than write a possibly different encoding.
-    #[test]
-    fn pointer_and_byron_addresses_are_refused_not_misencoded() {
-        // addr_test pointer address (header 0x40), as cardano-cli accepts it.
-        let ptr = "addr_test1gz7klmf6pe89dumd4damzvkp8srp0c40wz23927dvytftgspqgpszlfg3h";
-        let e = address_bytes(ptr).unwrap_err().to_string();
-        assert!(e.contains("does not implement pointer addresses"), "{e}");
-        let byron = "DdzFFzCqrhsjZHKn8Y9Txr4B9PaEtYcYp8TGa4gQTfJfjvuNLqvB8hPG35WRgK4FN4FsxW45wqZNJSTXK75Jc1XfYcAqpTi6eqP8pVrW";
-        let e = address_bytes(byron).unwrap_err().to_string();
-        assert!(e.contains("does not implement Byron addresses"), "{e}");
-        // A well-formed enterprise testnet address passes.
-        let ok = "addr_test1vz7klmf6pe89dumd4damzvkp8srp0c40wz23927dvytftgsyumyjj";
-        assert_eq!(address_bytes(ok).unwrap().len(), 29);
-    }
-
-    #[test]
-    fn unsupported_option_is_refused() {
-        let args: Vec<String> = [
-            "--tx-in",
-            "1111111111111111111111111111111111111111111111111111111111111111#0",
-            "--mint",
-            "1 abc",
-            "--out-file",
-            "x",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let e = parse_build_raw(&args).err().unwrap().to_string();
-        assert!(e.contains("does not implement `--mint`"), "{e}");
     }
 }

@@ -274,30 +274,14 @@ impl TxFile {
     ///
     /// As in cardano-cli 11.7 the hashes in the body stay those over the bytes before that. If the
     /// new form changes what one of them covers, no node takes the transaction. A sub-transaction
-    /// that would change is refused, as in cardano-cli 12 (`validateCanonicalSubTransactions`): its
-    /// signatures are over its bytes.
+    /// that would change is refused, as in cardano-cli 12: its signatures are over its bytes.
     pub fn write_canonical(&self, path: &Path) -> Result<()> {
         for (key, value) in entries(&self.body)? {
             if key != SUB_TRANSACTIONS {
                 continue;
             }
             for sub in elements(value)? {
-                let [body, witnesses, auxiliary_data] = elements(sub)?[..] else {
-                    bail!("a sub-transaction has three parts");
-                };
-                let witnesses = entries(witnesses)?;
-                let hashed = witnesses.iter().filter(|(key, _)| matches!(key, 4 | 5));
-                for part in hashed
-                    .map(|(_, value)| *value)
-                    .chain([body, auxiliary_data])
-                {
-                    ensure!(
-                        canonical(part)? == part,
-                        "the sub-transaction {} is not canonical CBOR, and --out-canonical-cbor \
-                         would change what is signed. Build it with --out-canonical-cbor too",
-                        dugite_primitives::hash::blake2b_256(body)
-                    );
-                }
+                super::sub_transaction::check_canonical(sub)?;
             }
         }
         let hashed = self
@@ -326,7 +310,7 @@ impl TxFile {
     }
 }
 
-fn canonical(cbor: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn canonical(cbor: &[u8]) -> Result<Vec<u8>> {
     super::sub_transaction::reencode(cbor, true, false)
 }
 
@@ -354,7 +338,7 @@ fn read_signature(cbor: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 /// Scripts are written in the order of their hashes, `Map.elems` of the `Map ScriptHash` they are
 /// kept in (cardano-ledger 8af7a3a915 `Alonzo/TxWits.hs` L541, L557).
 fn tagged(key: u64, value: &[u8]) -> Result<Vec<u8>> {
-    if !matches!(key, 1 | 2 | 3 | 6 | 7) {
+    if !matches!(key, 1 | 2 | 3 | 6 | 7 | 8) {
         return Ok(value.to_vec());
     }
     let mut set: Vec<Vec<u8>> = Vec::new();
@@ -371,6 +355,7 @@ fn tagged(key: u64, value: &[u8]) -> Result<Vec<u8>> {
         3 => Some(1),
         6 => Some(2),
         7 => Some(3),
+        8 => Some(4),
         _ => None,
     };
     if let Some(language) = language {

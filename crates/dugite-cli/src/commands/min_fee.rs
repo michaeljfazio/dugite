@@ -219,7 +219,7 @@ impl Measured {
                     continue;
                 }
                 // Byron witnesses and scripts: the ledger writes these sets anew, with their tag.
-                1 | 2 | 3 | 6 | 7 => {
+                1 | 2 | 3 | 6 | 7 | 8 => {
                     let elements = elements(value)?;
                     let size: usize = elements.iter().map(|element| element.len()).sum();
                     set_head(elements.len() as u64) + size as u64
