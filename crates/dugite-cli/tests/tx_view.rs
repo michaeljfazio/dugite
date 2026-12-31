@@ -1,5 +1,6 @@
-//! `debug transaction view` of a Conway transaction against cardano-cli 11.7.0.0:
-//! `fixtures/tx_view/cardano-cli-11.7.json` has a transaction for each part that one can have.
+//! `debug transaction view` against cardano-cli 12.0.0.0:
+//! `fixtures/tx_view/cardano-cli-12.json` has a transaction for each part that one can have, in
+//! Conway and in Dijkstra.
 
 use serde_json::Value;
 use std::path::Path;
@@ -19,16 +20,16 @@ fn view(dir: &Path, option: &str, format: &str) -> Result<String, String> {
 
 #[test]
 fn every_part_of_a_transaction_is_shown_as_in_cardano_cli() {
-    let text = include_str!("fixtures/tx_view/cardano-cli-11.7.json");
+    let text = include_str!("fixtures/tx_view/cardano-cli-12.json");
     let recorded: Value = serde_json::from_str(text).unwrap();
     let cases = recorded["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 48);
+    assert_eq!(cases.len(), 60);
     let mut wrong = Vec::new();
     for case in cases {
         let name = case["name"].as_str().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let file = serde_json::json!({
-            "type": "Tx ConwayEra", "description": "", "cborHex": case["cborHex"],
+            "type": case["type"], "description": "", "cborHex": case["cborHex"],
         });
         std::fs::write(dir.path().join("tx"), file.to_string()).unwrap();
         for (format, expected) in [("--output-json", "json"), ("--output-yaml", "yaml")] {

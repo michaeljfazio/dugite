@@ -7,7 +7,7 @@ use super::min_fee::{elements, entries, pairs, Measured, Parameters};
 use super::transaction::{min_lovelace, ParsedTxOutput};
 use super::tx_file::{TxEra, SUB_TRANSACTIONS};
 use super::utxo_reply::{script_ref_size, UtxoEntry};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use dugite_primitives::address::Address;
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -29,11 +29,8 @@ pub(super) struct Ledger {
     pub deposits: HashMap<Credential, u64>,
 }
 
-/// Policy and name
-type Token = (Vec<u8>, Vec<u8>);
-
 /// Lovelace and tokens, below zero where the transaction gives more than it takes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Amounts {
     lovelace: i128,
     tokens: BTreeMap<(Vec<u8>, Vec<u8>), i128>,
@@ -50,18 +47,28 @@ impl Amounts {
         }
     }
 
-    fn check_not_negative(&self) -> Result<()> {
-        let lovelace = (self.lovelace < 0).then(|| format!("{} Lovelace", self.lovelace));
+    /// How much is below zero, without the sign.
+    fn missing(&self) -> Vec<String> {
+        let lovelace = (self.lovelace < 0).then(|| format!("{} Lovelace", -self.lovelace));
         let tokens = self.tokens.iter().filter(|(_, quantity)| **quantity < 0);
         let tokens = tokens.map(|((policy, name), quantity)| {
-            format!("{quantity} {}.{}", hex::encode(policy), hex::encode(name))
+            format!(
+                "{} {}.{}",
+                -quantity,
+                hex::encode(policy),
+                hex::encode(name)
+            )
         });
-        let missing: Vec<String> = lovelace.into_iter().chain(tokens).collect();
+        lovelace.into_iter().chain(tokens).collect()
+    }
+
+    fn check_not_negative(&self) -> Result<()> {
+        let missing = self.missing();
         if !missing.is_empty() {
             bail!(
-                "the balance of the transaction is negative: {}. Give more inputs, or inputs with \
+                "the balance of the transaction is negative: -{}. Give more inputs, or inputs with \
                  more in them",
-                missing.join(", ")
+                missing.join(", -")
             );
         }
         Ok(())
@@ -97,96 +104,93 @@ pub(super) struct Unbalanced {
     inputs_given: u64,
     /// The keys that must sign, but for those of the inputs
     signers: BTreeSet<Hash28>,
-    /// `None` in Conway
-    subs: Option<Subs>,
+    era: TxEra,
+    subs: Vec<Sub>,
 }
 
-/// What the sub-transactions of a Dijkstra transaction take and give. They are signed already, and
-/// their size is in the body.
-struct Subs {
-    /// The inputs and the reference inputs of each
-    inputs: Vec<(BTreeSet<TransactionInput>, BTreeSet<TransactionInput>)>,
+/// What a sub-transaction of a Dijkstra transaction takes and gives. It is signed already, and its
+/// size is in the body.
+struct Sub {
+    id: Hash32,
+    inputs: BTreeSet<TransactionInput>,
+    reference_inputs: BTreeSet<TransactionInput>,
     certificates: Vec<Certificate>,
-    withdrawn: i128,
-    /// Donations and direct deposits
-    given: i128,
     proposals: usize,
-    outputs: Vec<Value>,
-    minted: Vec<(Token, i128)>,
+    /// What it takes, less what it gives, but for its inputs and deposits
+    moved: Amounts,
     /// Size and lovelace of each output
-    sizes: Vec<(u64, u64)>,
+    outputs: Vec<(u64, u64)>,
 }
 
-impl Subs {
-    fn new(cbor: &[u8], body: &TransactionBody) -> Result<Self> {
-        let mut subs = Self {
-            inputs: Vec::new(),
-            certificates: Vec::new(),
-            withdrawn: 0,
-            given: 0,
-            proposals: 0,
-            outputs: Vec::new(),
-            minted: Vec::new(),
-            sizes: Vec::new(),
-        };
-        let mut spent: HashSet<&TransactionInput> = body.inputs.iter().collect();
-        for sub in &body.sub_transactions {
-            if sub.inputs.is_empty() {
-                bail!("the sub-transaction {} has no input", sub.tx_id);
-            }
-            if let Some(twice) = sub.inputs.iter().find(|input| !spent.insert(input)) {
-                bail!("the input {twice} is spent twice");
-            }
-            subs.inputs.push((
-                sub.inputs.iter().cloned().collect(),
-                sub.reference_inputs.iter().cloned().collect(),
-            ));
-            subs.certificates.extend(sub.certificates.iter().cloned());
-            let sum = |amounts: &BTreeMap<Vec<u8>, _>| -> i128 {
-                let amounts = amounts.values();
-                amounts
-                    .map(|lovelace: &dugite_primitives::value::Lovelace| i128::from(lovelace.0))
-                    .sum()
+/// The sub-transactions in `cbor`, the body.
+fn sub_transactions(cbor: &[u8], body: &TransactionBody) -> Result<Vec<Sub>> {
+    // The sizes of the outputs are not in the decoded transaction.
+    let mut sizes = Vec::new();
+    for (key, value) in entries(cbor)? {
+        if key != SUB_TRANSACTIONS {
+            continue;
+        }
+        for sub in elements(value)? {
+            let [body, witnesses, _] = elements(sub)?[..] else {
+                bail!("a sub-transaction has three parts");
             };
-            subs.withdrawn += sum(&sub.withdrawals);
-            subs.given += sum(&sub.direct_deposits);
-            subs.given += sub.donation.map_or(0, |donation| i128::from(donation.0));
-            subs.proposals += sub.proposal_procedures.len();
-            subs.outputs
-                .extend(sub.outputs.iter().map(|output| output.value.clone()));
-            for (policy, assets) in &sub.mint {
-                for (name, quantity) in assets {
-                    let token = (policy.as_ref().to_vec(), name.0.clone());
-                    subs.minted.push((token, i128::from(*quantity)));
-                }
+            if entries(witnesses)?.iter().any(|(key, _)| *key == 5) {
+                return Err(needs_script("a sub-transaction"));
             }
+            let outputs = entries(body)?.into_iter().find(|(key, _)| *key == 1);
+            let outputs = outputs.map_or(Ok(Vec::new()), |(_, outputs)| elements(outputs))?;
+            sizes.push(outputs.iter().map(|output| output.len() as u64).collect());
         }
-        // The bytes, for what the decoded transaction does not say.
-        for (key, value) in entries(cbor)? {
-            if key != SUB_TRANSACTIONS {
-                continue;
-            }
-            for sub in elements(value)? {
-                let [body, witnesses, _] = elements(sub)?[..] else {
-                    bail!("a sub-transaction has three parts");
-                };
-                if entries(witnesses)?.iter().any(|(key, _)| *key == 5) {
-                    return Err(needs_script("a sub-transaction"));
-                }
-                for (key, value) in entries(body)? {
-                    if key == 1 {
-                        let outputs = elements(value)?;
-                        subs.sizes
-                            .extend(outputs.iter().map(|output| (output.len() as u64, 0)));
-                    }
-                }
-            }
-        }
-        for (size, value) in subs.sizes.iter_mut().zip(&subs.outputs) {
-            size.1 = value.coin.0;
-        }
-        Ok(subs)
     }
+    ensure!(
+        sizes.len() == body.sub_transactions.len(),
+        "the transaction has other sub-transactions than expected"
+    );
+    let mut spent: HashSet<&TransactionInput> = body.inputs.iter().collect();
+    let subs = body.sub_transactions.iter().zip(sizes);
+    let subs = subs.map(|(sub, sizes): (_, Vec<u64>)| {
+        if sub.inputs.is_empty() {
+            bail!("the sub-transaction {} has no input", sub.tx_id);
+        }
+        if let Some(twice) = sub.inputs.iter().find(|input| !spent.insert(input)) {
+            bail!("the input {twice} is spent twice");
+        }
+        let mut moved = Amounts::default();
+        for output in &sub.outputs {
+            moved.add(&output.value, -1);
+        }
+        for (policy, assets) in &sub.mint {
+            for (name, quantity) in assets {
+                let token = (policy.as_ref().to_vec(), name.0.clone());
+                *moved.tokens.entry(token).or_default() += i128::from(*quantity);
+            }
+        }
+        moved.lovelace += sub
+            .withdrawals
+            .values()
+            .map(|c| i128::from(c.0))
+            .sum::<i128>();
+        let given = sub.direct_deposits.values().chain(&sub.donation);
+        moved.lovelace -= given.map(|c| i128::from(c.0)).sum::<i128>();
+        let coins = sub.outputs.iter().map(|output| output.value.coin.0);
+        Ok(Sub {
+            id: sub.tx_id,
+            inputs: sub.inputs.iter().cloned().collect(),
+            reference_inputs: sub.reference_inputs.iter().cloned().collect(),
+            certificates: sub.certificates.clone(),
+            proposals: sub.proposal_procedures.len(),
+            moved,
+            outputs: sizes.into_iter().zip(coins).collect(),
+        })
+    });
+    subs.collect()
+}
+
+/// The credentials and pools that the certificates so far have registered.
+#[derive(Default)]
+struct Registered<'a> {
+    credentials: HashSet<&'a Credential>,
+    pools: HashSet<Hash28>,
 }
 
 impl Unbalanced {
@@ -201,29 +205,30 @@ impl Unbalanced {
             .map_err(|e| anyhow!("the transaction does not decode: {e}"))?
             .body;
         let subs = match era {
-            TxEra::Conway => None,
-            TxEra::Dijkstra => Some(Subs::new(cbor, &body)?),
+            TxEra::Conway => Vec::new(),
+            TxEra::Dijkstra => sub_transactions(cbor, &body)?,
         };
         let signers = signers(&body)?;
         Ok(Self {
             body,
             inputs_given: inputs_given as u64,
             signers,
+            era,
             subs,
         })
     }
 
     /// The certificates in the order in which they apply, those of the sub-transactions first.
     fn certificates(&self) -> impl Iterator<Item = &Certificate> {
-        let subs = self.subs.iter().flat_map(|subs| &subs.certificates);
+        let subs = self.subs.iter().flat_map(|sub| &sub.certificates);
         subs.chain(&self.body.certificates)
     }
 
     /// The inputs and the reference inputs, those of the sub-transactions too.
     pub fn all_inputs(&self) -> Vec<(Hash32, u32)> {
         let own = self.body.inputs.iter().chain(&self.body.reference_inputs);
-        let subs = self.subs.iter().flat_map(|subs| &subs.inputs);
-        let subs = subs.flat_map(|(inputs, references)| inputs.iter().chain(references));
+        let subs = self.subs.iter();
+        let subs = subs.flat_map(|sub| sub.inputs.iter().chain(&sub.reference_inputs));
         own.chain(subs)
             .map(|input| (input.transaction_id, input.index))
             .collect()
@@ -237,7 +242,7 @@ impl Unbalanced {
     /// The stake credentials that it deregisters, if the certificate does not say what the deposit
     /// was.
     pub fn deregistered(&self) -> BTreeSet<&Credential> {
-        if self.subs.is_some() {
+        if self.era == TxEra::Dijkstra {
             return BTreeSet::new();
         }
         let certificates = self.body.certificates.iter();
@@ -265,9 +270,27 @@ impl Unbalanced {
         Ok(found)
     }
 
-    /// What is left for the fee and the change: the ledger's `evalBalanceTxBody`.
-    fn left(&self, ledger: &Ledger) -> Result<Amounts> {
+    /// What is left for the fee and the change: the ledger's `evalBalanceTxBody`. And what each
+    /// sub-transaction takes less what it gives.
+    fn left(&self, ledger: &Ledger) -> Result<(Amounts, Vec<Amounts>)> {
+        let mut registered = Registered::default();
+        let mut subs = Vec::new();
+        for sub in &self.subs {
+            let mut net = sub.moved.clone();
+            for spent in Self::outputs_of(sub.inputs.iter(), ledger)? {
+                net.add(&spent.output.value, 1);
+            }
+            net.lovelace -=
+                self.deposits(ledger, &sub.certificates, sub.proposals, &mut registered)?;
+            subs.push(net);
+        }
         let mut left = Amounts::default();
+        for sub in &subs {
+            left.lovelace += sub.lovelace;
+            for (token, quantity) in &sub.tokens {
+                *left.tokens.entry(token.clone()).or_default() += quantity;
+            }
+        }
         for spent in Self::outputs_of(self.body.inputs.iter(), ledger)? {
             left.add(&spent.output.value, 1);
         }
@@ -283,22 +306,10 @@ impl Unbalanced {
         for deposit in self.body.direct_deposits.values() {
             left.lovelace -= i128::from(deposit.0);
         }
-        if let Some(subs) = &self.subs {
-            for (inputs, _) in &subs.inputs {
-                for spent in Self::outputs_of(inputs.iter(), ledger)? {
-                    left.add(&spent.output.value, 1);
-                }
-            }
-            for value in &subs.outputs {
-                left.add(value, -1);
-            }
-            for (token, quantity) in &subs.minted {
-                *left.tokens.entry(token.clone()).or_default() += quantity;
-            }
-            left.lovelace += subs.withdrawn - subs.given;
-        }
-        left.lovelace -= self.deposits(ledger)?;
-        Ok(left)
+        let proposals = self.body.proposal_procedures.len();
+        left.lovelace -=
+            self.deposits(ledger, &self.body.certificates, proposals, &mut registered)?;
+        Ok((left, subs))
     }
 
     /// The deposits less the refunds. As in the ledger (`conwayTotalDepositsTxCerts`,
@@ -306,24 +317,27 @@ impl Unbalanced {
     /// certificate says, and a refund the one that was paid. If the certificate has another amount,
     /// the node refuses the transaction. In Dijkstra a refund is the one that the certificate says
     /// (cardano-ledger 12.0.1 `Dijkstra/TxCert.hs` L263-272).
-    fn deposits(&self, ledger: &Ledger) -> Result<i128> {
+    fn deposits<'a>(
+        &self,
+        ledger: &Ledger,
+        certificates: &'a [Certificate],
+        proposals: usize,
+        registered: &mut Registered<'a>,
+    ) -> Result<i128> {
         let parameter = |name| ledger.parameters.whole(name).map(i128::from);
         let key = parameter("stakeAddressDeposit")?;
         let pool = parameter("stakePoolDeposit")?;
         let drep = parameter("dRepDeposit")?;
-        let action = parameter("govActionDeposit")?;
-        let sub_proposals = self.subs.as_ref().map_or(0, |subs| subs.proposals);
-        let mut sum = action * (self.body.proposal_procedures.len() + sub_proposals) as i128;
-        let (mut registered, mut new_pools) = (HashSet::new(), HashSet::new());
-        for certificate in self.certificates() {
+        let mut sum = parameter("govActionDeposit")? * proposals as i128;
+        for certificate in certificates {
             if let Some(credential) = deregistration(certificate) {
                 sum -= match certificate {
                     Certificate::ConwayStakeDeregistration { refund, .. }
-                        if self.subs.is_some() =>
+                        if self.era == TxEra::Dijkstra =>
                     {
                         i128::from(refund.0)
                     }
-                    _ if registered.remove(credential) => key,
+                    _ if registered.credentials.remove(credential) => key,
                     _ => ledger.deposits.get(credential).copied().unwrap_or(0).into(),
                 };
             }
@@ -333,12 +347,12 @@ impl Unbalanced {
                 | Certificate::RegStakeDeleg { credential, .. }
                 | Certificate::RegStakeVoteDeleg { credential, .. }
                 | Certificate::VoteRegDeleg { credential, .. } => {
-                    registered.insert(credential);
+                    registered.credentials.insert(credential);
                     sum += key;
                 }
                 Certificate::PoolRegistration(pool_params) => {
                     let id = pool_params.operator;
-                    if !ledger.pools.contains(&id) && new_pools.insert(id) {
+                    if !ledger.pools.contains(&id) && registered.pools.insert(id) {
                         sum += pool;
                     }
                 }
@@ -388,8 +402,9 @@ impl Unbalanced {
             .chain(&self.body.reference_inputs)
             .collect();
         let mut outputs = Self::outputs_of(inputs.into_iter(), ledger)?;
-        for (inputs, references) in self.subs.iter().flat_map(|subs| &subs.inputs) {
-            outputs.extend(Self::outputs_of(inputs.union(references), ledger)?);
+        for sub in &self.subs {
+            let inputs = sub.inputs.union(&sub.reference_inputs);
+            outputs.extend(Self::outputs_of(inputs, ledger)?);
         }
         let scripts = outputs.iter().filter_map(|o| o.output.script_ref.as_ref());
         u32::try_from(scripts.map(script_ref_size).sum::<u64>())
@@ -407,7 +422,7 @@ impl Unbalanced {
         body: impl Fn(Option<&ParsedTxOutput>, u64) -> Result<Vec<u8>>,
     ) -> Result<(u64, Option<ParsedTxOutput>)> {
         let reference_script_size = self.reference_script_size(ledger)?;
-        let mut left = self.left(ledger)?;
+        let (mut left, subs) = self.left(ledger)?;
         left.check_not_negative()?;
         // The fee is that of the transaction with a change output that still has the fee in it,
         // also if nothing will be left for a change output.
@@ -432,7 +447,7 @@ impl Unbalanced {
                 );
             }
         }
-        for (size, lovelace) in self.subs.iter().flat_map(|subs| &subs.sizes) {
+        for (size, lovelace) in self.subs.iter().flat_map(|sub| &sub.outputs) {
             let minimum = (160 + size).checked_mul(coins_per_utxo_byte);
             if minimum.is_none_or(|minimum| *lovelace < minimum) {
                 bail!("an output of a sub-transaction has only {lovelace} lovelace");
@@ -446,6 +461,18 @@ impl Unbalanced {
                     "the change is {} lovelace, and a change output needs at least {minimum}. Give \
                      more inputs, or outputs with less or with all of it",
                     change.lovelace
+                );
+            }
+        }
+        // cardano-cli 12 says nothing about it. The sub-transaction can be that of someone else.
+        for (sub, net) in self.subs.iter().zip(&subs) {
+            let missing = net.missing();
+            if !missing.is_empty() {
+                eprintln!(
+                    "Warning: this transaction pays for the sub-transaction {}, which gives more \
+                     than it takes: {}",
+                    sub.id,
+                    missing.join(", ")
                 );
             }
         }
@@ -609,4 +636,25 @@ pub(super) fn read_deposits(reply: &[u8]) -> Result<Vec<(Credential, u64)>> {
         pairs(result(reply)?)?.into_iter().map(entry).collect()
     };
     read().context("the node's stake registration deposits do not decode")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_missing_is_named_with_its_amount() {
+        let mut amounts = Amounts::default();
+        assert!(amounts.missing().is_empty());
+        amounts.lovelace = -7;
+        amounts.tokens.insert((vec![0x61; 28], vec![0x62]), -3);
+        amounts.tokens.insert((vec![0x61; 28], vec![0x63]), 4);
+        let token = format!("3 {}.62", "61".repeat(28));
+        assert_eq!(amounts.missing(), ["7 Lovelace".to_string(), token.clone()]);
+        let error = amounts.check_not_negative().unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("negative: -7 Lovelace, -{token}. ")),
+            "{error}"
+        );
+    }
 }

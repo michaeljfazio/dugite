@@ -621,10 +621,13 @@ without a `description`, a `--mint` in which all quantities of a policy are or a
 **`dugite-cli transaction view`, `transaction submit` and `debug transaction view` check the file**, as
 the other `transaction` commands do: it has to be a Conway transaction with a `type`. `submit` sent
 whatever was in `cborHex`, and `debug transaction view` took a file of unknown type for Conway's. It
-shows Dijkstra transactions too, but no longer those of an era before Conway, as cardano-cli. For a
-Conway transaction its output now has the form of cardano-cli, so a script that reads the fields of
-earlier versions needs other names (`.fee` is `"200000 Lovelace"`, before it was `.body.fee`). It also
-shows transactions with withdrawals, votes or tokens, where it failed, and writes YAML. `submit`
+shows Dijkstra transactions too, but no longer those of an era before Conway, as cardano-cli. Its
+output now has the form of cardano-cli 12, so a script that reads the fields of earlier versions needs
+other names (`.fee` is `"200000 Lovelace"`, before it was `.body.fee`). It also shows transactions with
+withdrawals, votes or tokens, where it failed, and writes YAML. `transaction view` prints every field
+of the body, with whole addresses, where it had only counts for some and the start of an address.
+`transaction build` and `build-raw` print nothing on stdout, as cardano-cli: the fee is on
+stderr. `submit`
 refuses the unsigned `TxBodyConway` files of earlier versions: sign them first.
 
 **`dugite-cli transaction assemble` takes only a `TxWitness ConwayEra` file as a witness**, and

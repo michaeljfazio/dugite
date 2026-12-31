@@ -1,52 +1,108 @@
-//! `debug transaction view` of a Conway transaction in the form of cardano-cli 11.7.0.0.
+//! `debug transaction view` in the form of cardano-cli 12.0.0.0.
 //!
 //! The names are those of cardano-cli's `Compatible/Json/Friendly.hs`; the values below them come
-//! from the ledger's `ToJSON` or `Show` instances. `tests/fixtures/tx_view/cardano-cli-11.7.json`
-//! has cardano-cli's output for every part of a transaction.
+//! from the ledger's `ToJSON` or `Show` instances. `tests/fixtures/tx_view/cardano-cli-12.json` has
+//! cardano-cli's output for every part of a transaction.
 
 use super::cert_view::{self, CertEra};
 use super::friendly::json_value;
 use super::gov_state::{account_json, procedure};
 use super::ledger_json::*;
 use super::min_fee::{elements, entries};
+use super::tx_file::{TxEra, SUB_TRANSACTIONS};
 use super::tx_metadata::Json;
 use super::utxo_output::{address_text, datum_json, script_json};
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use base64::Engine;
 use dugite_primitives::address::Address;
 use dugite_primitives::credentials;
 use dugite_primitives::hash::{blake2b_224, blake2b_224_tagged, blake2b_256};
 use dugite_primitives::haskell_show::haskell_show_str;
 use dugite_primitives::transaction::{
-    AuxiliaryData, NativeScript, OutputDatum, PlutusData, RedeemerTag, Transaction,
-    TransactionInput, TransactionMetadatum, TransactionOutput,
+    AccountBalanceInterval, AuxiliaryData, NativeScript, OutputDatum, PlutusData, RedeemerTag,
+    Transaction, TransactionInput, TransactionMetadatum, TransactionOutput,
 };
+use dugite_primitives::value::Lovelace;
 use minicbor::Decoder;
 use std::collections::BTreeMap;
 
 type Fields = Vec<(&'static str, Json)>;
 
 /// The transaction with the bytes `cbor`. The signatures are left out if it is `unsigned`.
-pub(super) fn conway(cbor: &[u8], unsigned: bool) -> Result<Json> {
-    const CONWAY: u16 = 6;
-    let tx = dugite_serialization::decode::decode_transaction(CONWAY, cbor)
+pub(super) fn view(era: TxEra, cbor: &[u8], unsigned: bool) -> Result<Json> {
+    let tx = dugite_serialization::decode::decode_transaction(era.index(), cbor)
         .map_err(|e| anyhow!("failed to decode the transaction: {e}"))?;
     let parts = elements(cbor)?;
     let [body, witnesses, .., auxiliary] = parts[..] else {
-        bail!("a transaction has four parts");
+        bail!("a transaction has three or four parts");
     };
-    let body = Body::new(&tx, body)?;
-    let mut fields = body.fields()?;
-    fields.push((
-        "auxiliary scripts",
-        auxiliary_scripts(tx.auxiliary_data.as_ref(), auxiliary)?,
-    ));
-    fields.extend(scripts_and_data(&tx, witnesses)?);
-    fields.push(("redeemers", redeemers(&tx, &body)?));
-    if !unsigned {
-        fields.push(("witnesses", signatures(&tx)));
+    let mut fields = transaction(era, &tx, [body, witnesses, auxiliary], unsigned)?;
+    let coin = |coin: Option<Lovelace>| or_null(coin.map(|coin| number(coin.0)));
+    let top = &tx.body;
+    let returned = top.collateral_return.as_ref().map(output).transpose()?;
+    fields.extend([
+        ("fee", string(format!("{} Lovelace", top.fee.0))),
+        ("collateral inputs", ids(&sorted(&top.collateral))),
+        ("total collateral", coin(top.total_collateral)),
+        ("return collateral", or_null(returned)),
+    ]);
+    if era == TxEra::Dijkstra {
+        let raw: BTreeMap<_, _> = entries(body)?.into_iter().collect();
+        let subs = match raw.get(&SUB_TRANSACTIONS) {
+            Some(cbor) => elements(cbor)?,
+            None => Vec::new(),
+        };
+        ensure!(
+            subs.len() == top.sub_transactions.len(),
+            "the transaction has other sub-transactions than expected"
+        );
+        let subs = top.sub_transactions.iter().zip(subs).map(|(sub, cbor)| {
+            let [body, witnesses, auxiliary] = elements(cbor)?[..] else {
+                bail!("a sub-transaction has three parts");
+            };
+            // cardano-cli shows the signatures of these always.
+            let tx = sub.as_transaction(true);
+            let mut fields = transaction(era, &tx, [body, witnesses, auxiliary], false)?;
+            fields.push(("id", string(sub.tx_id.to_hex())));
+            Ok(json_object(fields))
+        });
+        fields.extend([
+            (
+                "starting account balance intervals",
+                intervals(&top.starting_account_balance_intervals)?,
+            ),
+            (
+                "sub-transactions",
+                list_or_null(subs.collect::<Result<_>>()?),
+            ),
+        ]);
     }
     Ok(json_object(fields))
+}
+
+/// What a transaction and a sub-transaction both have.
+fn transaction(
+    era: TxEra,
+    tx: &Transaction,
+    [body, witnesses, auxiliary]: [&[u8]; 3],
+    unsigned: bool,
+) -> Result<Fields> {
+    let body = Body::new(era, tx, body)?;
+    let mut fields = body.fields()?;
+    let has_auxiliary = tx.auxiliary_data.is_some();
+    ensure!(
+        has_auxiliary == (auxiliary != [0xf6]),
+        "the transaction has other auxiliary data than expected"
+    );
+    fields.push((
+        "auxiliary scripts",
+        auxiliary_scripts(tx.auxiliary_data.as_ref())?,
+    ));
+    fields.extend(scripts_and_data(tx, witnesses)?);
+    fields.push(("redeemers", redeemers(tx, &body)?));
+    if !unsigned {
+        fields.push(("witnesses", signatures(tx)));
+    }
+    Ok(fields)
 }
 
 fn json_object(fields: Fields) -> Json {
@@ -73,9 +129,9 @@ fn read<'a, T>(cbor: &'a [u8], read: impl FnOnce(&mut Decoder<'a>) -> Result<T>)
 }
 
 /// The kind of voter (0 committee, 1 DRep, 2 stake pool) and its credential, in the ledger's order.
-type Voter = (u8, Credential);
+pub(super) type Voter = (u8, Credential);
 
-fn voter(d: &mut Decoder<'_>) -> Result<Voter> {
+pub(super) fn voter(d: &mut Decoder<'_>) -> Result<Voter> {
     // The CDDL's `voter` puts the kind and the credential's type into one number, and the reader
     // of a credential knows only the types 0 and 1.
     fields(d, 2, "voter")?;
@@ -88,6 +144,7 @@ fn voter(d: &mut Decoder<'_>) -> Result<Voter> {
 
 /// The parts of the body that a redeemer can point at, in the ledger's order, and the others.
 struct Body<'a> {
+    era: TxEra,
     tx: &'a Transaction,
     inputs: Vec<&'a TransactionInput>,
     policies: Vec<String>,
@@ -105,7 +162,7 @@ fn sorted(inputs: &[TransactionInput]) -> Vec<&TransactionInput> {
 }
 
 impl<'a> Body<'a> {
-    fn new(tx: &'a Transaction, cbor: &'a [u8]) -> Result<Self> {
+    fn new(era: TxEra, tx: &'a Transaction, cbor: &'a [u8]) -> Result<Self> {
         let raw: BTreeMap<_, _> = entries(cbor)?.into_iter().collect();
         let withdrawals = match raw.get(&5) {
             Some(cbor) => read(cbor, |d| map(d, |d| Ok((account(d)?, d.u64()?))))?,
@@ -117,12 +174,13 @@ impl<'a> Body<'a> {
         };
         let mut proposals = Vec::new();
         for proposal in raw.get(&20).map_or(Ok(Vec::new()), |cbor| elements(cbor))? {
-            match read(proposal, |d| procedure(d, 6))? {
+            match read(proposal, |d| procedure(d, era.index() as u8))? {
                 Json::Object(fields) => proposals.push(fields),
                 _ => bail!("a proposal is an object"),
             }
         }
         Ok(Self {
+            era,
             tx,
             inputs: sorted(&tx.body.inputs),
             policies: tx.body.mint.keys().map(|policy| policy.to_hex()).collect(),
@@ -135,37 +193,13 @@ impl<'a> Body<'a> {
 
     fn fields(&self) -> Result<Fields> {
         let body = &self.tx.body;
-        let ids = |inputs: Vec<&TransactionInput>| {
-            Json::Array(
-                inputs
-                    .iter()
-                    .map(|input| string(input.to_string()))
-                    .collect(),
-            )
-        };
         let optional = |n: Option<u64>| or_null(n.map(number));
         let certificates = self.certificates.iter().map(|cbor| {
-            let (name, value) = cert_view::render(cbor, CertEra::Conway)?;
+            let (name, value) = cert_view::render(cbor, self.cert_era())?;
             Ok(Json::Object([(name, json_value(&value))].into()))
         });
         let certificates = certificates.collect::<Result<_>>()?;
-        let withdrawals = self.withdrawals.iter().map(|(account, lovelace)| {
-            let (mainnet, credential) = account;
-            let (is_script, hash) = credential.parts()?;
-            let header = 0xe0 | u8::from(is_script) << 4 | u8::from(*mainnet);
-            let address = cert_view::reward_account_bech32(&[&[header][..], &hash].concat())?;
-            let kind = match is_script {
-                true => "stake credential script hash",
-                false => "stake credential key hash",
-            };
-            Ok(object([
-                ("address", string(address)),
-                ("amount", string(format!("{lovelace} Lovelace"))),
-                ("network", string(network(*mainnet))),
-                (kind, string(hex::encode(hash))),
-            ]))
-        });
-        let withdrawals = withdrawals.collect::<Result<_>>()?;
+        let withdrawals = amounts(self.withdrawals.iter().map(|(to, coin)| (to, *coin)))?;
         let mut signers: Vec<_> = body.required_signers.iter().collect();
         signers.sort();
         signers.dedup();
@@ -191,17 +225,15 @@ impl<'a> Body<'a> {
             let kind = ["committee", "drep", "stakepool"][usize::from(*kind)];
             (format!("{kind}-{}", credential.text()), votes.clone())
         });
-        Ok(vec![
+        let mut fields = vec![
             ("certificates", list_or_null(certificates)),
-            ("collateral inputs", ids(sorted(&body.collateral))),
             (
                 "currentTreasuryValue",
                 optional(body.treasury_value.map(|coin| coin.0)),
             ),
-            ("era", string("Conway")),
-            ("fee", string(format!("{} Lovelace", body.fee.0))),
+            ("era", string(self.era.name())),
             ("governance actions", Json::Array(proposals.collect())),
-            ("inputs", ids(self.inputs.clone())),
+            ("inputs", ids(&self.inputs)),
             ("metadata", metadata(self.tx.auxiliary_data.as_ref())),
             (
                 "mint",
@@ -211,18 +243,10 @@ impl<'a> Body<'a> {
                 },
             ),
             ("outputs", Json::Array(outputs.collect::<Result<_>>()?)),
-            ("reference inputs", ids(sorted(&body.reference_inputs))),
+            ("reference inputs", ids(&sorted(&body.reference_inputs))),
             (
                 "required signers (payment key hashes needed for scripts)",
                 list_or_null(signers.collect()),
-            ),
-            (
-                "return collateral",
-                or_null(body.collateral_return.as_ref().map(output).transpose()?),
-            ),
-            (
-                "total collateral",
-                optional(body.total_collateral.map(|coin| coin.0)),
             ),
             (
                 "treasuryDonation",
@@ -239,8 +263,57 @@ impl<'a> Body<'a> {
                 ]),
             ),
             ("voters", Json::Object(votes.collect())),
-            ("withdrawals", list_or_null(withdrawals)),
+            ("withdrawals", withdrawals),
+        ];
+        if self.era == TxEra::Dijkstra {
+            fields.extend(self.dijkstra_fields()?);
+        }
+        Ok(fields)
+    }
+
+    fn dijkstra_fields(&self) -> Result<Fields> {
+        let body = &self.tx.body;
+        let deposits = body.direct_deposits.iter();
+        let deposits = deposits.map(|(to, coin)| Ok((account_of(to)?, coin.0)));
+        let deposits: BTreeMap<_, _> = deposits.collect::<Result<_>>()?;
+        // The ledger's order: scripts before keys.
+        let mut required: Vec<_> = body.required_top_level_guards.iter().collect();
+        required.sort_by_key(|(guard, _)| match guard {
+            credentials::Credential::Script(hash) => (0, hash),
+            credentials::Credential::VerificationKey(hash) => (1, hash),
+        });
+        let required = required.into_iter().map(|(guard, datum)| {
+            let datum = datum.as_ref().map(|datum| string(plutus_data(datum)));
+            object([
+                ("credential", credential_json(guard)),
+                ("datum", or_null(datum)),
+            ])
+        });
+        Ok(vec![
+            (
+                "account balance intervals",
+                intervals(&body.account_balance_intervals)?,
+            ),
+            (
+                "direct deposits",
+                amounts(deposits.iter().map(|(to, coin)| (to, *coin)))?,
+            ),
+            (
+                "guards",
+                list_or_null(body.guards.iter().map(credential_json).collect()),
+            ),
+            (
+                "required top-level guards",
+                list_or_null(required.collect()),
+            ),
         ])
+    }
+
+    fn cert_era(&self) -> CertEra {
+        match self.era {
+            TxEra::Conway => CertEra::Conway,
+            TxEra::Dijkstra => CertEra::Dijkstra,
+        }
     }
 
     /// What the redeemer is for.
@@ -248,30 +321,30 @@ impl<'a> Body<'a> {
         let at = index as usize;
         let (name, script, item) = match tag {
             RedeemerTag::Spend => (
-                "Spending",
+                "input",
                 "spending script witnessed input",
                 self.inputs.get(at).map(|input| string(input.to_string())),
             ),
             RedeemerTag::Mint => (
-                "Minting",
+                "minting policy",
                 "minting currency with policy id",
                 self.policies.get(at).map(string),
             ),
             RedeemerTag::Cert => (
-                "Certifying",
+                "certificate",
                 "validating certificate with script credentials",
                 self.certificates
                     .get(at)
-                    .map(|cbor| read(cbor, certificate))
+                    .map(|cbor| read(cbor, |d| certificate(d, self.cert_era())))
                     .transpose()?,
             ),
             RedeemerTag::Reward => (
-                "Withdrawing",
+                "withdrawal",
                 "withdrawing reward from script address",
                 self.withdrawals.keys().nth(at).map(account_json),
             ),
             RedeemerTag::Vote => (
-                "Voting",
+                "voter",
                 "voting using script protected voter credentials",
                 self.votes.keys().nth(at).map(|(kind, credential)| {
                     let (tag, contents) = match kind {
@@ -283,22 +356,106 @@ impl<'a> Body<'a> {
                 }),
             ),
             RedeemerTag::Propose => (
-                "Proposing",
+                "proposal",
                 "submitting a proposal following proposal policy",
                 self.proposals.get(at).cloned().map(Json::Object),
             ),
-            RedeemerTag::Guarding => bail!("a Conway transaction has no guards"),
+            // Only a script has a redeemer.
+            RedeemerTag::Guarding => (
+                "guard",
+                "guarding script",
+                match self.tx.body.guards.get(at) {
+                    Some(credentials::Credential::Script(hash)) => Some(string(hash.to_hex())),
+                    _ => None,
+                },
+            ),
         };
         Ok(match item {
             Some(item) => object([(script, item)]),
             None => {
-                let missing = format!(
-                    "Could not find corresponding input to Conway{name} (AsIx {{unAsIx = {index}}})"
-                );
+                let missing = format!("Could not find the {name} at index {index}");
                 object([("error", string(missing))])
             }
         })
     }
+}
+
+fn ids(inputs: &[&TransactionInput]) -> Json {
+    let inputs = inputs.iter().map(|input| string(input.to_string()));
+    Json::Array(inputs.collect())
+}
+
+fn credential_json(credential: &credentials::Credential) -> Json {
+    match credential {
+        credentials::Credential::VerificationKey(hash) => {
+            object([("keyHash", string(hash.to_hex()))])
+        }
+        credentials::Credential::Script(hash) => object([("scriptHash", string(hash.to_hex()))]),
+    }
+}
+
+/// The network, mainnet or not, and the credential of a stake address.
+type Account = (bool, Credential);
+
+fn account_of(address: &[u8]) -> Result<Account> {
+    let mut cbor = Vec::new();
+    minicbor::Encoder::new(&mut cbor).bytes(address)?;
+    read(&cbor, account)
+}
+
+/// A stake address and what is said about it.
+fn about_account<const N: usize>(
+    (mainnet, credential): &Account,
+    more: [(&'static str, Json); N],
+) -> Result<Json> {
+    let (is_script, hash) = credential.parts()?;
+    let header = 0xe0 | u8::from(is_script) << 4 | u8::from(*mainnet);
+    let address = cert_view::reward_account_bech32(&[&[header][..], &hash].concat())?;
+    let kind = match is_script {
+        true => "stake credential script hash",
+        false => "stake credential key hash",
+    };
+    let mut fields = vec![
+        ("address", string(address)),
+        ("network", string(network(*mainnet))),
+        (kind, string(hex::encode(hash))),
+    ];
+    fields.extend(more);
+    Ok(json_object(fields))
+}
+
+fn lovelace(coin: u64) -> Json {
+    string(format!("{coin} Lovelace"))
+}
+
+/// Withdrawals or direct deposits
+fn amounts<'a>(amounts: impl Iterator<Item = (&'a Account, u64)>) -> Result<Json> {
+    let amounts =
+        amounts.map(|(account, coin)| about_account(account, [("amount", lovelace(coin))]));
+    Ok(list_or_null(amounts.collect::<Result<_>>()?))
+}
+
+fn intervals(intervals: &[(Vec<u8>, AccountBalanceInterval)]) -> Result<Json> {
+    let intervals = intervals
+        .iter()
+        .map(|(account, interval)| Ok((account_of(account)?, interval)));
+    let intervals: BTreeMap<_, _> = intervals.collect::<Result<_>>()?;
+    let intervals = intervals.iter().map(|(account, interval)| {
+        let kind = |kind| ("kind", string(kind));
+        let interval = match (interval.exact, interval.lower, interval.upper) {
+            (Some(coin), ..) => object([kind("exact"), ("coin", lovelace(coin.0))]),
+            (None, Some(lower), None) => object([kind("lowerBound"), ("lower", lovelace(lower.0))]),
+            (None, None, Some(upper)) => object([kind("upperBound"), ("upper", lovelace(upper.0))]),
+            (None, Some(lower), Some(upper)) => object([
+                kind("bothBounds"),
+                ("lower", lovelace(lower.0)),
+                ("upper", lovelace(upper.0)),
+            ]),
+            (None, None, None) => bail!("an account balance interval has no bound"),
+        };
+        about_account(account, [("interval", interval)])
+    });
+    Ok(list_or_null(intervals.collect::<Result<_>>()?))
 }
 
 fn network(mainnet: bool) -> &'static str {
@@ -330,7 +487,7 @@ fn votes(d: &mut Decoder<'_>) -> Result<Json> {
 }
 
 /// `ToJSON` of the ledger's `ConwayTxCert`.
-fn certificate(d: &mut Decoder<'_>) -> Result<Json> {
+fn certificate(d: &mut Decoder<'_>, era: CertEra) -> Result<Json> {
     let start = d.position();
     let length = d.array()?;
     let tag = d.u8()?;
@@ -343,7 +500,7 @@ fn certificate(d: &mut Decoder<'_>) -> Result<Json> {
             d.set_position(start);
             d.skip()?;
             let cbor = &d.input()[start..d.position()];
-            let pool = cert_view::decode_pool_registration(cbor, CertEra::Conway)?;
+            let pool = cert_view::decode_pool_registration(cbor, era)?;
             return pool_registration(&pool.context("not a pool registration")?);
         }
         other => bail!("unknown certificate {other}"),
@@ -454,13 +611,19 @@ fn pool_registration(pool: &cert_view::PoolParams) -> Result<Json> {
             ("hash", string(hex::encode(hash))),
         ])
     });
+    // Conway has none.
+    let bls = pool.bls.as_ref().map(|(key, proof)| {
+        object([
+            ("blsPubKey", string(hex::encode(key))),
+            ("blsPossessionProof", string(hex::encode(proof))),
+        ])
+    });
     let parameters = object([
         (
             "accountAddress",
             account_json(&read(&account_bytes, account)?),
         ),
-        // Conway has none.
-        ("blsKey", Json::Null),
+        ("blsKey", or_null(bls)),
         ("cost", number(pool.cost)),
         ("margin", read(&pool.margin_raw, unit_interval)?),
         ("metadata", or_null(metadata)),
@@ -600,8 +763,8 @@ fn byte_list(bytes: &[u8]) -> String {
     format!("[{}]", bytes.join(", "))
 }
 
-/// The native and the Plutus scripts of the auxiliary data: `show` of the ledger's types.
-fn auxiliary_scripts(auxiliary: Option<&AuxiliaryData>, cbor: &[u8]) -> Result<Json> {
+/// The native and the Plutus scripts of the auxiliary data
+fn auxiliary_scripts(auxiliary: Option<&AuxiliaryData>) -> Result<Json> {
     let Some(auxiliary) = auxiliary else {
         return Ok(Json::Null);
     };
@@ -609,97 +772,60 @@ fn auxiliary_scripts(auxiliary: Option<&AuxiliaryData>, cbor: &[u8]) -> Result<J
         &auxiliary.plutus_v1_scripts,
         &auxiliary.plutus_v2_scripts,
         &auxiliary.plutus_v3_scripts,
+        &auxiliary.plutus_v4_scripts,
     ];
-    if auxiliary.native_scripts.is_empty() && plutus.iter().all(|scripts| scripts.is_empty()) {
-        return Ok(Json::Null);
-    }
-    // `[metadata, scripts]` of Allegra, or the tagged map of Alonzo
-    let mut d = Decoder::new(cbor);
-    let raw = if d.datatype()? == minicbor::data::Type::Tag {
-        d.tag()?;
-        let map = entries(&cbor[d.position()..])?;
-        let scripts = map.into_iter().find(|(key, _)| *key == 1);
-        scripts.map(|(_, scripts)| scripts)
-    } else {
-        elements(cbor)?.get(1).copied()
-    };
-    let raw = raw.map_or(Ok(Vec::new()), elements)?;
-    ensure!(
-        raw.len() == auxiliary.native_scripts.len(),
-        "the auxiliary data has other scripts than expected"
-    );
-    let native: Vec<_> = (auxiliary.native_scripts.iter().zip(raw))
-        .map(|(script, raw)| timelock(script, &blake2b_256(raw).to_hex()))
-        .collect();
-    let plutus = plutus.iter().zip(1..).filter_map(|(scripts, version)| {
-        let base64 = |script: &Vec<u8>| {
-            let text = base64::engine::general_purpose::STANDARD.encode(script);
-            format!("\"{text}\"")
-        };
-        let (first, rest) = scripts.split_first()?;
-        let rest: Vec<_> = rest.iter().map(base64).collect();
-        Some(format!(
-            "(PlutusV{version},{} :| [{}])",
-            base64(first),
-            rest.join(",")
-        ))
+    let plutus = plutus.into_iter().zip(1..).flat_map(|(scripts, version)| {
+        let scripts = scripts.iter();
+        scripts.map(move |script| plutus_script(version, script))
     });
-    Ok(string(format!(
-        "(StrictSeq {{fromStrict = fromList [{}]}},fromList [{}])",
-        native.join(","),
-        plutus.collect::<Vec<_>>().join(",")
-    )))
+    let native = auxiliary.native_scripts.iter().map(native_script);
+    Ok(list_or_null(
+        native.map(Ok).chain(plutus).collect::<Result<_>>()?,
+    ))
 }
 
-/// The first 28 bytes: the hash of a key is filled up to 32.
-fn key_hash(hash: &dugite_primitives::hash::Hash32) -> String {
-    format!(
-        "KeyHash {{unKeyHash = \"{}\"}}",
-        hex::encode(&hash.as_bytes()[..28])
-    )
+fn plutus_script(version: u8, script: &[u8]) -> Result<Json> {
+    let mut bytes = Vec::new();
+    minicbor::Encoder::new(&mut bytes).bytes(script)?;
+    Ok(object([
+        ("type", string("plutus")),
+        ("plutus version", string(format!("PlutusV{version}"))),
+        ("script", string(hex::encode(bytes))),
+    ]))
 }
 
-/// `show` of a `Timelock`. Conway has no `RequireGuard`, and its decoder refuses one. A script in another one has a hash of zeros in cardano-cli 11.7.
-fn timelock(script: &NativeScript, hash: &str) -> String {
+fn native_script(script: &NativeScript) -> Json {
+    object([
+        ("type", string("native")),
+        ("script", simple_script(script)),
+    ])
+}
+
+/// A native script in the format of the script files.
+fn simple_script(script: &NativeScript) -> Json {
+    let kind = |kind| ("type", string(kind));
     let list = |scripts: &[NativeScript]| {
-        let scripts = scripts
-            .iter()
-            .map(|script| timelock(script, &"0".repeat(64)));
-        let scripts: Vec<_> = scripts.collect();
-        format!(
-            "(StrictSeq {{fromStrict = fromList [{}]}})",
-            scripts.join(",")
+        (
+            "scripts",
+            Json::Array(scripts.iter().map(simple_script).collect()),
         )
     };
-    let raw = match script {
-        NativeScript::ScriptPubkey(key) => format!("Signature ({})", key_hash(key)),
-        NativeScript::ScriptAll(scripts) => format!("AllOf {}", list(scripts)),
-        NativeScript::ScriptAny(scripts) => format!("AnyOf {}", list(scripts)),
-        NativeScript::ScriptNOfK(n, scripts) if *n < 0 => format!("MOf ({n}) {}", list(scripts)),
-        NativeScript::ScriptNOfK(n, scripts) => format!("MOf {n} {}", list(scripts)),
-        NativeScript::InvalidBefore(slot) => format!("TimeStart (SlotNo {})", slot.0),
-        NativeScript::InvalidHereafter(slot) => format!("TimeExpire (SlotNo {})", slot.0),
-        NativeScript::RequireGuard(guard) => format!("RequireGuard ({guard:?})"),
-    };
-    format!("MkTimelock Timelock{raw} (blake2b_256: SafeHash \"{hash}\")")
-}
-
-/// `showTimelock`, for the scripts beside the signatures. It puts each script in a list before the
-/// earlier ones, so they are in the opposite order.
-fn native_script(script: &NativeScript) -> String {
-    let list = |scripts: &[NativeScript]| {
-        let scripts = scripts.iter().rev();
-        let scripts = scripts.map(|script| format!("{} ", native_script(script)));
-        scripts.collect::<String>()
-    };
     match script {
-        NativeScript::ScriptPubkey(key) => format!("(Signature {})", key_hash(key)),
-        NativeScript::ScriptAll(scripts) => format!("(AllOf {})", list(scripts)),
-        NativeScript::ScriptAny(scripts) => format!("(AnyOf {})", list(scripts)),
-        NativeScript::ScriptNOfK(n, scripts) => format!("(MOf {n} {})", list(scripts)),
-        NativeScript::InvalidBefore(slot) => format!("(Start >= {})", slot.0),
-        NativeScript::InvalidHereafter(slot) => format!("(Expire < {})", slot.0),
-        NativeScript::RequireGuard(guard) => format!("(RequireGuard {guard:?})"),
+        // The first 28 bytes: the hash of a key is filled up to 32.
+        NativeScript::ScriptPubkey(key) => object([
+            kind("sig"),
+            ("keyHash", string(hex::encode(&key.as_bytes()[..28]))),
+        ]),
+        NativeScript::ScriptAll(scripts) => object([kind("all"), list(scripts)]),
+        NativeScript::ScriptAny(scripts) => object([kind("any"), list(scripts)]),
+        NativeScript::ScriptNOfK(n, scripts) => {
+            object([kind("atLeast"), ("required", number(n)), list(scripts)])
+        }
+        NativeScript::InvalidBefore(slot) => object([kind("after"), ("slot", number(slot.0))]),
+        NativeScript::InvalidHereafter(slot) => object([kind("before"), ("slot", number(slot.0))]),
+        NativeScript::RequireGuard(guard) => {
+            object([kind("guard"), ("credential", credential_json(guard))])
+        }
     }
 }
 
@@ -715,27 +841,18 @@ fn scripts_and_data(tx: &Transaction, cbor: &[u8]) -> Result<Fields> {
         "the witness set has other native scripts than expected"
     );
     for (script, raw) in witnesses.native_scripts.iter().zip(native) {
-        let data = object([
-            ("type", string("native")),
-            ("script", string(native_script(script))),
-        ]);
-        scripts.insert(blake2b_224_tagged(0, raw).to_hex(), data);
+        scripts.insert(blake2b_224_tagged(0, raw).to_hex(), native_script(script));
     }
     let plutus = [
         &witnesses.plutus_v1_scripts,
         &witnesses.plutus_v2_scripts,
         &witnesses.plutus_v3_scripts,
+        &witnesses.plutus_v4_scripts,
     ];
     for (of_version, version) in plutus.into_iter().zip(1..) {
         for script in of_version {
-            let mut bytes = Vec::new();
-            minicbor::Encoder::new(&mut bytes).bytes(script)?;
-            let data = object([
-                ("type", string("plutus")),
-                ("plutus version", string(format!("PlutusV{version}"))),
-                ("script", string(hex::encode(bytes))),
-            ]);
-            scripts.insert(blake2b_224_tagged(version, script).to_hex(), data);
+            let hash = blake2b_224_tagged(version, script).to_hex();
+            scripts.insert(hash, plutus_script(version, script)?);
         }
     }
     let raw_data = raw(4)?;

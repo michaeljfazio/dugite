@@ -1,7 +1,7 @@
 use super::address_text::{payment_address, shelley_payment_address};
 use super::balance::{self, Unbalanced};
 use super::envelope::{NodeNetwork, NodeSocket};
-use super::min_fee::{elements, entries, pairs, Measured, Parameters};
+use super::min_fee::{elements, Measured, Parameters};
 use super::query::connect_and_acquire;
 use super::script_file::Script;
 use super::script_options::ScriptOptions;
@@ -9,6 +9,7 @@ use super::script_witnesses::{Purpose, ScriptWitnesses};
 use super::stake_address_info::StakeAddress;
 use super::tx_file::{write_envelope, Envelope, TxEra, TxFile, SUB_TRANSACTIONS};
 use super::tx_outs::{Datum, TxOut, TxOuts};
+use super::tx_text::describe_body;
 use super::{cost_models, key_file, script_data, sub_transaction, vote_files};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
@@ -16,7 +17,6 @@ use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::transaction::{ExUnits, PlutusData};
 use dugite_primitives::value::{AssetName, Value};
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use super::tx_metadata::{self, Json};
@@ -1664,140 +1664,6 @@ pub(crate) fn build_plutus_witness_set_cbor(
     buf
 }
 
-/// With all six decimals. Not by way of a float, which has not the digits for every amount.
-fn ada(lovelace: u64) -> String {
-    format!("{}.{:06}", lovelace / 1_000_000, lovelace % 1_000_000)
-}
-
-/// What `transaction view` prints of a transaction body.
-fn describe_body(body: &[u8]) -> Result<String> {
-    let mut text = String::new();
-    for (key, value) in entries(body)? {
-        let mut decoder = minicbor::Decoder::new(value);
-        match key {
-            0 => describe_inputs(&mut text, "Inputs", value)?,
-            1 => {
-                let outputs = elements(value)?;
-                writeln!(text, "Outputs ({}):", outputs.len())?;
-                for (index, output) in outputs.into_iter().enumerate() {
-                    writeln!(text, "  [{index}] {}", describe_output(output)?)?;
-                }
-            }
-            2 => {
-                let fee = decoder.u64()?;
-                writeln!(text, "Fee: {fee} lovelace ({} ADA)", ada(fee))?;
-            }
-            3 => writeln!(text, "TTL: slot {}", decoder.u64()?)?,
-            4 => writeln!(text, "Certificates: {}", elements(value)?.len())?,
-            5 => writeln!(text, "Withdrawals: {}", pairs(value)?.len())?,
-            7 => writeln!(
-                text,
-                "Auxiliary data hash: {}",
-                hex::encode(decoder.bytes()?)
-            )?,
-            8 => writeln!(text, "Valid from: slot {}", decoder.u64()?)?,
-            9 => {
-                let policies = pairs(value)?;
-                writeln!(text, "Mint ({} policies):", policies.len())?;
-                for (policy, assets) in policies {
-                    let policy = hex::encode(minicbor::Decoder::new(policy).bytes()?);
-                    for (name, quantity) in pairs(assets)? {
-                        let name = hex::encode(minicbor::Decoder::new(name).bytes()?);
-                        let quantity = minicbor::Decoder::new(quantity).i64()?;
-                        writeln!(text, "  {policy}.{name} {quantity:+}")?;
-                    }
-                }
-            }
-            11 => writeln!(text, "Script data hash: {}", hex::encode(decoder.bytes()?))?,
-            13 => describe_inputs(&mut text, "Collateral inputs", value)?,
-            14 => {
-                let signers = elements(value)?;
-                writeln!(text, "Required signers ({}):", signers.len())?;
-                for signer in signers {
-                    // In Dijkstra a credential, `[0, key hash]` or `[1, script hash]`
-                    let (kind, hash) = match elements(signer) {
-                        Ok(parts) => match parts[..] {
-                            [[1], hash] => ("script ", hash),
-                            [_, hash] => ("", hash),
-                            _ => bail!("a guard has two parts"),
-                        },
-                        Err(_) => ("", signer),
-                    };
-                    let hash = minicbor::Decoder::new(hash).bytes()?;
-                    writeln!(text, "  {kind}{}", hex::encode(hash))?;
-                }
-            }
-            16 => writeln!(text, "Collateral return: {}", describe_output(value)?)?,
-            17 => writeln!(text, "Total collateral: {} lovelace", decoder.u64()?)?,
-            18 => describe_inputs(&mut text, "Reference inputs", value)?,
-            SUB_TRANSACTIONS => {
-                let subs = elements(value)?;
-                writeln!(text, "Sub-transactions ({}):", subs.len())?;
-                for sub in subs {
-                    let body = elements(sub)?;
-                    let body = body.first().context("a sub-transaction has no body")?;
-                    let id = dugite_primitives::hash::blake2b_256(body);
-                    writeln!(text, "  {id}")?;
-                }
-            }
-            25 => writeln!(text, "Direct deposits: {}", pairs(value)?.len())?,
-            _ => writeln!(text, "Field {key}: <present>")?,
-        }
-    }
-    Ok(text)
-}
-
-fn describe_inputs(text: &mut String, title: &str, inputs: &[u8]) -> Result<()> {
-    let inputs = elements(inputs)?;
-    writeln!(text, "{title} ({}):", inputs.len())?;
-    for input in inputs {
-        let [hash, index] = elements(input)?[..] else {
-            bail!("an input has two parts");
-        };
-        let hash = hex::encode(minicbor::Decoder::new(hash).bytes()?);
-        writeln!(text, "  {hash}#{}", minicbor::Decoder::new(index).u64()?)?;
-    }
-    Ok(())
-}
-
-/// `{0: address, 1: value, ..}`, or `[address, value, ..]` as before Babbage.
-fn describe_output(output: &[u8]) -> Result<String> {
-    use minicbor::data::Type;
-    let is_list = |value: &[u8]| -> Result<bool> {
-        let kind = minicbor::Decoder::new(value).datatype()?;
-        Ok(matches!(kind, Type::Array | Type::ArrayIndef))
-    };
-    let (address, value) = if is_list(output)? {
-        let parts = elements(output)?;
-        (parts.first().copied(), parts.get(1).copied())
-    } else {
-        let parts = entries(output)?;
-        let part = |key| {
-            parts
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, value)| *value)
-        };
-        (part(0), part(1))
-    };
-    let address = address.context("an output has no address")?;
-    let value = value.context("an output has no value")?;
-    // `lovelace`, or `[lovelace, assets]`
-    let (coin, tokens) = if is_list(value)? {
-        let coin = elements(value)?.first().copied();
-        (coin.context("a value has no lovelace")?, " + tokens")
-    } else {
-        (value, "")
-    };
-    let lovelace = minicbor::Decoder::new(coin).u64()?;
-    let address = hex::encode(minicbor::Decoder::new(address).bytes()?);
-    Ok(format!(
-        "{lovelace} lovelace ({} ADA){tokens}\n      addr: {}",
-        ada(lovelace),
-        &address[..address.len().min(40)]
-    ))
-}
-
 /// The certificate in a text envelope file: one list, with nothing after it.
 fn load_certificate_cbor(path: &std::path::Path) -> Result<Vec<u8>> {
     let cbor = super::cert_view::read_certificate_envelope(path)?;
@@ -2222,7 +2088,8 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
             },
         )?;
         outputs.extend(change);
-        println!("Estimated transaction fee: {fee} Lovelace");
+        // On stderr as in cardano-cli 12, so that stdout has nothing but the output.
+        eprintln!("Estimated transaction fee: {fee} Lovelace");
         fee
     } else {
         bail!(
@@ -2244,7 +2111,6 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
     } else {
         file.write(&out_file)?;
     }
-    println!("Transaction body written to: {}", out_file.display());
     // `build` of cardano-cli adds both by itself, its `build-raw` says nothing.
     let limited = rare.collateral_return.is_some() || rare.total_collateral.is_some();
     if !raw && !collateral_inputs.is_empty() && !limited {
@@ -2398,8 +2264,9 @@ impl TransactionCmd {
             }
             TxSubcommand::View { tx_file } => {
                 let file = Envelope::read(&tx_file)?;
-                let body = file.transaction()?.body;
-                let description = describe_body(&body)
+                let tx = file.transaction()?;
+                let body = tx.body;
+                let description = describe_body(tx.era, &body)
                     .with_context(|| format!("no transaction in {}", tx_file.display()))?;
                 println!("Type: {}", file.kind);
                 println!("CBOR size: {} bytes", file.cbor.len());
