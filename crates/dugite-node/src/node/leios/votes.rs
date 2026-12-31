@@ -51,7 +51,9 @@ impl Window {
 
 /// The seats whose vote we have passed on, by slot, and until when.
 #[derive(Default)]
-pub(super) struct Votes(Mutex<BTreeMap<SlotNo, (DateTime<Utc>, HashSet<u16>)>>);
+pub(super) struct Votes(Mutex<BTreeMap<SlotNo, PassedOn>>);
+
+type PassedOn = (DateTime<Utc>, HashSet<u16>);
 
 impl Votes {
     fn has(&self, slot: SlotNo, seat: u16) -> bool {
