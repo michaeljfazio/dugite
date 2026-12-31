@@ -110,6 +110,13 @@ fn roll_forward(block: &[u8]) -> Vec<u8> {
 
 /// A client of the node's own connection handler that has negotiated `version`.
 async fn client(h: &Harness, db: &Arc<SharedChainDb>, version: u16) -> UnixStream {
+    let mut client = propose(h, db, &[version]).await;
+    assert_reply(receive(&mut client).await, ACCEPT);
+    client
+}
+
+/// A client of the node's own connection handler that has proposed `versions`.
+async fn propose(h: &Harness, db: &Arc<SharedChainDb>, versions: &[u16]) -> UnixStream {
     let (ours, mut theirs) = UnixStream::pair().unwrap();
     let (magic, states) = (h.node.network_magic, h.node.local_states.clone());
     let provider = Arc::new(ChainDBBlockProvider {
@@ -126,9 +133,11 @@ async fn client(h: &Harness, db: &Arc<SharedChainDb>, version: u16) -> UnixStrea
         .await
     });
     let magic = u32::try_from(magic).unwrap();
-    let versions = [(version | 0x8000, n2c_data(magic, false))];
+    let versions = versions.iter();
+    let versions: Vec<_> = versions
+        .map(|version| (version | 0x8000, n2c_data(magic, false)))
+        .collect();
     send(&mut theirs, HANDSHAKE, &proposal(&versions)).await;
-    assert_reply(receive(&mut theirs).await, ACCEPT);
     theirs
 }
 
@@ -172,12 +181,34 @@ async fn a_client_waits_for_the_endorser_block_of_a_certified_block() {
     let h = Harness::new(10).await;
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(SharedChainDb::new(database(dir.path(), false)));
+    let tip = dugite_serialization::decode_block(ANNOUNCING).unwrap();
     let mut client = client(&h, &db, N2C_V24).await;
     let mut replies = Vec::new();
     for _ in 0..3 {
         send(&mut client, LOCAL_CHAIN_SYNC, REQUEST_NEXT).await;
         replies.push(message(&mut client).await);
     }
-    assert!(replies[1].starts_with(&roll_forward(ANNOUNCING)));
+    let announcing = roll_forward(ANNOUNCING);
+    assert!(replies[1].starts_with(&announcing));
+    // The certified block is not the tip either: a client never hears of a tip that it cannot get.
+    let mut e = minicbor::Encoder::new(Vec::new());
+    e.array(2).unwrap().array(2).unwrap();
+    e.u64(tip.slot().0).unwrap();
+    e.bytes(tip.hash().as_bytes()).unwrap();
+    e.u64(tip.block_number().0).unwrap();
+    assert_eq!(replies[1][announcing.len()..], e.into_writer());
     assert_eq!(replies[2], [0x81, 0x01], "MsgAwaitReply");
+}
+
+/// An old client gets no block of any era: the handshake refuses it and names 23 and 24, in the
+/// bytes that a cardano-node 12.0.1 on preview sent for the same proposal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_up_to_version_22_is_refused_in_the_handshake() {
+    let h = Harness::new(10).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(SharedChainDb::new(database(dir.path(), true)));
+    let mut client = propose(&h, &db, &[16, 17, 18, 19, 20, 21, 22]).await;
+    let refusal = hex::decode("8202820082198017198018").unwrap();
+    assert_eq!(receive(&mut client).await.unwrap(), refusal);
+    assert!(receive(&mut client).await.is_err(), "closed");
 }
