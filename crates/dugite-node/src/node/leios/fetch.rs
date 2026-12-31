@@ -10,9 +10,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use crate::leios_headers::Election;
 use dugite_network::protocol::leios_fetch::client::Request;
 use dugite_network::protocol::leios_fetch::{Bitmap, PEER_BYTES};
-use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::hash::Hash32;
 use dugite_primitives::leios::{EbReference, EndorserBlockLimits, LeiosPoint};
 use dugite_primitives::time::SlotNo;
 use tokio::sync::mpsc;
@@ -25,13 +26,6 @@ const JOB_BYTES: u64 = 64 * 1024;
 
 /// One run of the hot protocols with a peer.
 pub(crate) type Run = u64;
-
-/// `ElectionId`: a slot and the pool that leads it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Election {
-    pub slot: SlotNo,
-    pub pool: Hash28,
-}
 
 /// Transactions that are fetched together.
 #[derive(Debug, PartialEq, Eq)]

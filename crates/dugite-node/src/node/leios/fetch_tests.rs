@@ -1,4 +1,5 @@
 use super::*;
+use dugite_primitives::hash::Hash28;
 
 const LIMITS: EndorserBlockLimits = EndorserBlockLimits {
     max_references_size: 600_000,

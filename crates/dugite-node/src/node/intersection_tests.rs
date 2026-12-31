@@ -493,6 +493,7 @@ async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
         csj.update_jump_info(
             &dynamo,
             CandidateFragment::new(FragAnchor::Point(150, [0x33; 32])),
+            Default::default(),
             FragAnchor::Origin,
         );
 

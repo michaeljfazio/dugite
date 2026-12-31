@@ -19,6 +19,7 @@ pub mod genesis_peer_state;
 pub mod gsm;
 pub mod leaky_bucket;
 pub mod ledger_peers;
+pub mod leios_headers;
 pub mod snapshot_convert;
 pub mod verify_snapshot;
 

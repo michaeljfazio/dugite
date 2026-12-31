@@ -9,10 +9,10 @@ use futures::FutureExt;
 use tracing::instrument::WithSubscriber;
 
 use super::*;
+use crate::leios_headers::Election;
 use crate::node::era_tag_tests::pool_credentials;
 use crate::node::forge_clock_tests::Capture;
 use crate::node::forging_control::ForgingControl;
-use crate::node::leios::fetch::Election;
 use crate::node::leios::voting::{make_ready, NotVoted, Voter};
 use crate::node::visible_chain::OurTip;
 
@@ -145,7 +145,7 @@ impl Voting {
         ms: i64,
     ) {
         let announcement = of.announcement();
-        let announced = crate::node::leios::Announced {
+        let announced = crate::leios_headers::Announced {
             header,
             election: Election { slot, pool },
             hash: announcement.hash,
