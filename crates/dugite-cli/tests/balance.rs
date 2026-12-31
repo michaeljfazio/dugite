@@ -1,7 +1,8 @@
 //! `transaction build` without `--fee` against cardano-cli 11.7.0.0:
 //! `fixtures/balance/cardano-cli-11.7.json`. The real cardano-cli built these transactions with the
 //! replies that the mock node here gives: the same outputs, pools and deposits, and the protocol
-//! parameters of `n2c_pparams_replies/conway.hex`.
+//! parameters of `n2c_pparams_replies/conway.hex`. And `dijkstra transaction build` against
+//! cardano-cli 12.0.0.0: `fixtures/dijkstra_transaction/cardano-cli-12.json`.
 
 use dugite_network::protocol;
 use dugite_network::protocol::local_state_query::{
@@ -16,6 +17,7 @@ use std::sync::{Arc, Mutex};
 const MAGIC: u64 = 1;
 /// `[3, [0, [0, [6, ..`: a query of the Conway era. The query follows, `[tag, ..]`.
 const CONWAY_QUERY: [u8; 8] = [0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06];
+const DIJKSTRA_QUERY: [u8; 8] = [0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x07];
 const CURRENT_ERA: [u8; 8] = [0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x01];
 
 /// The transaction of an output at a Byron address, which is not in the recording.
@@ -23,6 +25,8 @@ const BYRON_INPUT: &str = "acacacacacacacacacacacacacacacacacacacacacacacacacaca
 
 struct Node {
     era: u8,
+    /// How the queries start that the recorded answers are for
+    query: [u8; 8],
     magic: u64,
     mainnet: bool,
     parameters: Vec<u8>,
@@ -64,7 +68,7 @@ impl Node {
             let input = [&[0x82, 0x58, 0x20][..], &hex::decode(id).unwrap(), &index].concat();
             (input, bytes(&entry["output"]))
         });
-        let deposits = recorded["deposits"].as_object().unwrap().iter();
+        let deposits = recorded["deposits"].as_object().into_iter().flatten();
         let deposits = deposits.map(|(key, deposit)| {
             let key = hex::decode(key).unwrap();
             let credential = [&[0x82, 0x00, 0x58, 0x1c][..], &key].concat();
@@ -72,9 +76,13 @@ impl Node {
         });
         Self {
             era: 6,
+            query: CONWAY_QUERY,
             magic: MAGIC,
             mainnet: false,
-            parameters: hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap(),
+            parameters: match recorded.get("parameters") {
+                Some(reply) => bytes(reply),
+                None => hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap(),
+            },
             utxo: utxo.chain([(byron, byron_output)]).collect(),
             pools: recorded["pools"]
                 .as_array()
@@ -93,8 +101,8 @@ impl Node {
             return vec![0x82, 0x04, self.era];
         }
         let query = query
-            .strip_prefix(&CONWAY_QUERY[..])
-            .expect("a Conway query");
+            .strip_prefix(&self.query[..])
+            .expect("a query of the node's era");
         let map = |entries: &[(Vec<u8>, Vec<u8>)]| {
             let asked = |key: &[u8]| query.windows(key.len()).any(|part| part == key);
             let found: Vec<_> = entries.iter().filter(|(key, _)| asked(key)).collect();
@@ -150,9 +158,9 @@ impl Node {
                 }
                 TAG_QUERY => {
                     self.asked.lock().unwrap().push(message.to_vec());
-                    // Only a Conway node has the recorded answers. Another one hangs up, so that
-                    // a client that asks it anyway fails instead of waiting.
-                    if self.era != 6 && message[..] != CURRENT_ERA {
+                    // Only a node of that era has the recorded answers. Another one hangs up, so
+                    // that a client that asks it anyway fails instead of waiting.
+                    if self.era != self.query[7] && message[..] != CURRENT_ERA {
                         break;
                     }
                     queries.send(self.answer(&message)).await.unwrap()
@@ -182,6 +190,10 @@ impl Setup {
 
     fn with(change: impl FnOnce(&mut Node)) -> Self {
         let text = include_str!("fixtures/balance/cardano-cli-11.7.json");
+        Self::recorded(text, change)
+    }
+
+    fn recorded(text: &str, change: impl FnOnce(&mut Node)) -> Self {
         let recorded: Value = serde_json::from_str(text).unwrap();
         let dir = tempfile::tempdir().unwrap();
         for (name, content) in recorded["files"].as_object().unwrap() {
@@ -496,4 +508,50 @@ fn a_change_address_with_a_fee_is_refused() {
     let args = [&setup.case("payment")[..], &["--fee".into(), "5".into()]].concat();
     let error = setup.build(&args).unwrap_err();
     assert!(error.contains("--change-address"), "{error}");
+}
+
+/// The fee pays for the sub-transactions too, and the balance is that of all of them.
+#[test]
+fn the_balanced_dijkstra_transaction_is_that_of_cardano_cli() {
+    let text = include_str!("fixtures/dijkstra_transaction/cardano-cli-12.json");
+    let setup = Setup::recorded(text, |node| {
+        node.era = 7;
+        node.query = DIJKSTRA_QUERY;
+        node.magic = 42;
+    });
+    let cases = setup.recorded["cases"].as_array().unwrap().iter();
+    let cases: Vec<_> = cases.filter(|case| case["args"][0] == "build").collect();
+    assert_eq!(cases.len(), 9);
+    for case in cases {
+        let out = setup.dir.path().join("out");
+        let _ = std::fs::remove_file(&out);
+        let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
+            .args(["dijkstra", "transaction"])
+            .args(arguments(case))
+            .args(["--testnet-magic", "42", "--socket-path", "socket"])
+            .args(["--out-file", "out"])
+            .current_dir(setup.dir.path())
+            .output()
+            .unwrap();
+        let error = String::from_utf8(output.stderr).unwrap();
+        if case["file"].is_null() {
+            assert!(!out.exists(), "{}", case["name"]);
+            assert!(error.contains("is spent twice"), "{error}");
+        } else {
+            assert!(output.status.success(), "{}: {error}", case["name"]);
+            let file: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+            assert_eq!(file, case["file"], "{}", case["name"]);
+        }
+    }
+    // The era of the command is that of the transaction, and the node must be in it.
+    let args = [
+        "--tx-in",
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1#0",
+        "--change-address",
+        "addr_test1vpu8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7rc0pu8s7q8e2nap",
+    ];
+    let error = setup
+        .build_without_change(&args.map(str::to_string))
+        .unwrap_err();
+    assert!(error.contains("the node is in era 7"), "{error}");
 }

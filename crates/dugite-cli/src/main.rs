@@ -2,6 +2,7 @@ mod commands;
 
 use anyhow::Result;
 use clap::Parser;
+use commands::tx_file::TxEra;
 
 /// What `--version` prints: the release, then the commit (see `build.rs`).
 const VERSION: &str = concat!(
@@ -74,15 +75,15 @@ enum TopCommand {
         #[command(subcommand)]
         command: Commands,
     },
-    /// Dijkstra era commands. Those that exist in Dijkstra alone (sub-transactions and BLS
-    /// pool keys) and the queries.
+    /// Dijkstra era commands: transactions, sub-transactions, governance, BLS pool keys and the
+    /// queries.
     Dijkstra {
         #[command(subcommand)]
         command: DijkstraCommands,
     },
 }
 
-/// The Dijkstra-only command surface.
+/// The commands of the Dijkstra era that differ from Conway's, and those that go by the node's era.
 #[derive(clap::Subcommand, Debug)]
 enum DijkstraCommands {
     /// Stake pool commands.
@@ -90,8 +91,12 @@ enum DijkstraCommands {
         #[command(subcommand)]
         command: DijkstraStakePoolCommands,
     },
+    /// Transaction commands
+    Transaction(Box<commands::transaction::TransactionCmd>),
     /// Sub-transaction commands.
     SubTransaction(commands::sub_transaction::SubTransactionCmd),
+    /// Governance commands
+    Governance(commands::governance::GovernanceCmd),
     /// Node commands: keys and operational certificates.
     Node(commands::node::NodeCmd),
     /// Query commands, which go by the era of the node.
@@ -100,6 +105,14 @@ enum DijkstraCommands {
 
 #[derive(clap::Subcommand, Debug)]
 enum DijkstraStakePoolCommands {
+    /// Create a stake pool registration certificate. In Dijkstra it has a BLS key.
+    RegistrationCertificate {
+        #[command(flatten)]
+        args: Box<commands::stake_pool::RegistrationArgs>,
+        /// The BLS signing key of the pool
+        #[arg(long, value_name = "FILEPATH")]
+        bls_signing_key_file: std::path::PathBuf,
+    },
     /// Create a new stake pool registration certificate with a BLS key.
     BlsRegistrationCertificate {
         #[command(subcommand)]
@@ -164,11 +177,11 @@ impl Commands {
                 ByronSubcommand::Key(cmd) => cmd.run(),
             },
             Commands::Key(cmd) => cmd.run(),
-            Commands::Transaction(cmd) => cmd.run(),
+            Commands::Transaction(cmd) => cmd.run(TxEra::Conway),
             Commands::Query(cmd) => cmd.run(),
             Commands::StakeAddress(cmd) => cmd.run(),
             Commands::StakePool(cmd) => cmd.run(),
-            Commands::Governance(cmd) => cmd.run(),
+            Commands::Governance(cmd) => cmd.run(TxEra::Conway),
             Commands::Node(cmd) => cmd.run(),
             Commands::Genesis(cmd) => cmd.run(),
             Commands::TextView(cmd) => cmd.run(),
@@ -224,10 +237,16 @@ fn run(cli: Cli) -> Result<()> {
         | TopCommand::Shelley { command: cmd }
         | TopCommand::Latest { command: cmd } => cmd.run(),
         TopCommand::Dijkstra { command } => match command {
+            DijkstraCommands::Transaction(cmd) => cmd.run(TxEra::Dijkstra),
             DijkstraCommands::SubTransaction(cmd) => cmd.run(),
-            DijkstraCommands::StakePool {
-                command: DijkstraStakePoolCommands::BlsRegistrationCertificate { command },
-            } => command.run(),
+            DijkstraCommands::StakePool { command } => match command {
+                DijkstraStakePoolCommands::RegistrationCertificate {
+                    args,
+                    bls_signing_key_file,
+                } => args.run(Some(&bls_signing_key_file)),
+                DijkstraStakePoolCommands::BlsRegistrationCertificate { command } => command.run(),
+            },
+            DijkstraCommands::Governance(cmd) => cmd.run(TxEra::Dijkstra),
             DijkstraCommands::Node(cmd) => cmd.run(),
             DijkstraCommands::Query(cmd) => cmd.run(),
         },

@@ -1,6 +1,7 @@
 //! `transaction calculate-min-fee`, as cardano-cli 11.7 computes it: cardano-ledger's
 //! `estimateMinFeeTx`, on the size that the transaction has with all its witnesses.
 
+use super::tx_file::{TxEra, SUB_TRANSACTIONS};
 use super::tx_metadata::{parse_json, Json};
 use anyhow::{bail, Context, Result};
 use minicbor::Decoder;
@@ -12,7 +13,8 @@ use std::path::Path;
 const KEY_WITNESS: u64 = 1 + 34 + 66;
 /// cardano-api's `calculateByronWitnessFees` takes this for each Byron witness, apart from the rest.
 const BYRON_WITNESS: u64 = 145;
-/// Reference scripts get dearer by a fifth with every 25600 bytes.
+/// Up to Conway reference scripts get dearer by a fifth with every 25600 bytes. Dijkstra has
+/// parameters for both.
 const REFERENCE_SCRIPT_TIER: u32 = 25_600;
 
 /// A protocol parameters file. A parameter that is missing is an error: there is no number to
@@ -34,6 +36,10 @@ impl Parameters {
         Ok(parameters)
     }
 
+    fn has(&self, name: &str) -> bool {
+        matches!(&self.0, Json::Object(fields) if fields.contains_key(name))
+    }
+
     /// The parameter `name`, a whole number.
     pub fn whole(&self, name: &str) -> Result<u64> {
         whole(&self.0, name)
@@ -51,6 +57,17 @@ impl Parameters {
             memory: ratio(prices, "priceMemory")?,
             steps: ratio(prices, "priceSteps")?,
             reference_script_byte: ratio(&self.0, "minFeeRefScriptCostPerByte")?,
+            reference_script_tier: match self.has("refScriptCostStride") {
+                true => u32::try_from(whole(&self.0, "refScriptCostStride")?)
+                    .ok()
+                    .filter(|stride| *stride > 0)
+                    .context("the protocol parameter \"refScriptCostStride\" is out of range")?,
+                false => REFERENCE_SCRIPT_TIER,
+            },
+            reference_script_growth: match self.has("refScriptCostMultiplier") {
+                true => ratio(&self.0, "refScriptCostMultiplier")?,
+                false => (6.into(), 5.into()),
+            },
         })
     }
 }
@@ -107,6 +124,10 @@ pub(super) struct FeeRules {
     memory: (BigInt, BigInt),
     steps: (BigInt, BigInt),
     reference_script_byte: (BigInt, BigInt),
+    /// `refScriptCostStride`
+    reference_script_tier: u32,
+    /// `refScriptCostMultiplier`
+    reference_script_growth: (BigInt, BigInt),
 }
 
 /// The parts of a transaction that its fee depends on.
@@ -125,28 +146,31 @@ pub(super) struct Measured {
     steps: u64,
 }
 
-/// Whether a file with this `type` has a Conway transaction or its body. A Dijkstra transaction has
-/// other parts, and its fee needs Dijkstra's parameters.
-pub(super) fn check_type(file_type: Option<&str>) -> Result<()> {
+/// The era of the transaction, or the body of one, in a file with this `type`.
+pub(super) fn check_type(file_type: Option<&str>) -> Result<TxEra> {
     match file_type {
         Some(
             "TxBodyConway" | "Tx ConwayEra" | "Unwitnessed Tx ConwayEra" | "Witnessed Tx ConwayEra",
-        ) => Ok(()),
-        Some(other) => {
-            bail!("a file of type \"{other}\" is not supported, only a Conway transaction")
+        ) => Ok(TxEra::Conway),
+        Some("Tx DijkstraEra" | "Unwitnessed Tx DijkstraEra" | "Witnessed Tx DijkstraEra") => {
+            Ok(TxEra::Dijkstra)
         }
+        Some(other) => bail!(
+            "a file of type \"{other}\" is not supported, only a Conway or a Dijkstra transaction"
+        ),
         None => bail!("the file has no \"type\""),
     }
 }
 
 impl Measured {
-    /// `body` is a Conway transaction body, or a whole transaction. dugite-cli keeps the scripts of a body
+    /// `body` is a transaction body, or a whole transaction. dugite-cli keeps the scripts of a body
     /// (a witness set) and its auxiliary data beside it.
     pub fn new(body: &[u8], scripts: Option<&[u8]>, auxiliary_data: Option<&[u8]>) -> Result<Self> {
         let (body, witnesses, auxiliary_data) = match Decoder::new(body).datatype()? {
             minicbor::data::Type::Array | minicbor::data::Type::ArrayIndef => {
                 match elements(body)?[..] {
-                    // Without the flag it costs the same: cardano-cli puts it in.
+                    // Without the flag it costs the same: cardano-cli puts it in, and a Dijkstra
+                    // transaction has none.
                     [body, witnesses, _, auxiliary_data] | [body, witnesses, auxiliary_data] => {
                         (body, Some(witnesses), auxiliary_data)
                     }
@@ -169,6 +193,18 @@ impl Measured {
         for (key, value) in entries(body)? {
             if key == 2 {
                 fee = Some(Decoder::new(value).u64()?);
+            }
+            // The transaction pays for the scripts of its sub-transactions as well
+            // (cardano-ledger 12.0.1 `Dijkstra/Tx.hs` L496-501).
+            if key == SUB_TRANSACTIONS {
+                for sub in elements(value)? {
+                    let [_, witnesses, _] = elements(sub)?[..] else {
+                        bail!("a sub-transaction has three parts");
+                    };
+                    for (_, redeemers) in entries(witnesses)?.iter().filter(|(key, _)| *key == 5) {
+                        measured.add_units(redeemers)?;
+                    }
+                }
             }
         }
         // The body counts with the bytes that it has. cardano-cli writes a body anew that has sets
@@ -281,16 +317,17 @@ impl Measured {
 /// Rounded down, once, after the last tier.
 fn reference_script_fee(rules: &FeeRules, size: u32) -> BigInt {
     let (price, unit) = &rules.reference_script_byte;
+    let (growth, per) = &rules.reference_script_growth;
     let (mut price, mut unit) = (price.clone(), unit.clone());
     let mut sum = BigInt::from(0);
     let mut left = size;
     while left > 0 {
-        let tier = left.min(REFERENCE_SCRIPT_TIER);
+        let tier = left.min(rules.reference_script_tier);
         sum += &price * tier;
         left -= tier;
-        price *= 6;
-        sum *= 5;
-        unit *= 5;
+        price *= growth;
+        sum *= per;
+        unit *= per;
     }
     sum / unit
 }

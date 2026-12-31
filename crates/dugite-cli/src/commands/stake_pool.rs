@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
 use dugite_primitives::network::NetworkId;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 pub struct StakePoolCmd {
@@ -89,44 +89,47 @@ enum StakePoolSubcommand {
         out_file: PathBuf,
     },
     /// Create stake pool registration certificate
-    RegistrationCertificate {
-        #[arg(long)]
-        cold_verification_key_file: PathBuf,
-        #[arg(long)]
-        vrf_verification_key_file: PathBuf,
-        #[arg(long)]
-        pledge: u64,
-        #[arg(long)]
-        cost: u64,
-        /// Exact fraction from 0 to 1: 0.05, 5e-2 or 1/20
-        #[arg(long, value_parser = pool_args::margin)]
-        margin: pool_args::Margin,
-        #[arg(long)]
-        reward_account_verification_key_file: PathBuf,
-        #[arg(long, required = true)]
-        pool_owner_verification_key_file: Vec<PathBuf>,
-        #[command(flatten)]
-        relays: PoolRelays,
-        /// Pool metadata URL
-        #[arg(long, value_parser = pool_args::metadata_url, requires = "metadata_hash")]
-        metadata_url: Option<String>,
-        #[command(flatten)]
-        network: NodeNetwork,
-        /// A testnet, without its magic: dugite's own option, not in cardano-cli
-        #[arg(long, conflicts_with_all = ["mainnet", "testnet_magic"])]
-        testnet: bool,
-        /// Pool metadata hash (hex)
-        #[arg(long, value_parser = pool_args::metadata_hash, requires = "metadata_url")]
-        metadata_hash: Option<[u8; 32]>,
-        #[arg(long)]
-        out_file: PathBuf,
-    },
+    RegistrationCertificate(RegistrationArgs),
     /// Compute the blake2b-256 hash of a pool metadata JSON file
     MetadataHash {
         /// Path to pool metadata JSON file
         #[arg(long)]
         pool_metadata_file: PathBuf,
     },
+}
+
+#[derive(Args, Debug)]
+pub struct RegistrationArgs {
+    #[arg(long)]
+    cold_verification_key_file: PathBuf,
+    #[arg(long)]
+    vrf_verification_key_file: PathBuf,
+    #[arg(long)]
+    pledge: u64,
+    #[arg(long)]
+    cost: u64,
+    /// Exact fraction from 0 to 1: 0.05, 5e-2 or 1/20
+    #[arg(long, value_parser = pool_args::margin)]
+    margin: pool_args::Margin,
+    #[arg(long)]
+    reward_account_verification_key_file: PathBuf,
+    #[arg(long, required = true)]
+    pool_owner_verification_key_file: Vec<PathBuf>,
+    #[command(flatten)]
+    relays: PoolRelays,
+    /// Pool metadata URL
+    #[arg(long, value_parser = pool_args::metadata_url, requires = "metadata_hash")]
+    metadata_url: Option<String>,
+    #[command(flatten)]
+    network: NodeNetwork,
+    /// A testnet, without its magic: dugite's own option, not in cardano-cli
+    #[arg(long, conflicts_with_all = ["mainnet", "testnet_magic"])]
+    testnet: bool,
+    /// Pool metadata hash (hex)
+    #[arg(long, value_parser = pool_args::metadata_hash, requires = "metadata_url")]
+    metadata_hash: Option<[u8; 32]>,
+    #[arg(long)]
+    out_file: PathBuf,
 }
 
 fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {
@@ -301,99 +304,7 @@ impl StakePoolCmd {
                 println!("Pool retires at epoch: {epoch}");
                 Ok(())
             }
-            StakePoolSubcommand::RegistrationCertificate {
-                cold_verification_key_file,
-                vrf_verification_key_file,
-                pledge,
-                cost,
-                margin,
-                reward_account_verification_key_file,
-                pool_owner_verification_key_file,
-                relays: PoolRelays(relays),
-                network,
-                testnet,
-                metadata_url,
-                metadata_hash,
-                out_file,
-            } => {
-                // An error before anything is read, let alone written.
-                let network_id = match testnet {
-                    true => NetworkId::Testnet,
-                    false => network.id()?,
-                };
-                // Read pool operator (cold) vkey
-                let cold_vk = key_file::POOL
-                    .read_hash(&cold_verification_key_file)?
-                    .to_vec();
-                // Read VRF vkey (blake2b-256 hash, 32 bytes — not blake2b-224)
-                let vrf_vk = blake2b_256(&key_file::VRF.read(&vrf_verification_key_file)?).to_vec();
-                // Read reward account key
-                let reward_vk = key_file::STAKE
-                    .read_hash(&reward_account_verification_key_file)?
-                    .to_vec();
-                // Read pool owner keys
-                let owners: Vec<Vec<u8>> = pool_owner_verification_key_file
-                    .iter()
-                    .map(|f| Ok::<_, anyhow::Error>(key_file::STAKE.read_hash(f)?.to_vec()))
-                    .collect::<Result<_>>()?;
-
-                // Build registration certificate CBOR
-                // Certificate type 3 = PoolRegistration
-                let mut cert_cbor = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-
-                // [3, pool_params...]
-                enc.array(10)?;
-                enc.u32(3)?; // Certificate tag for PoolRegistration
-                enc.bytes(&cold_vk)?; // operator (pool_id = hash of cold vkey)
-                enc.bytes(&vrf_vk)?; // vrf_keyhash
-                enc.u64(pledge)?;
-                enc.u64(cost)?;
-                // margin as tag 30 [num, den]
-                enc.tag(minicbor::data::Tag::new(30))?;
-                enc.array(2)?;
-                enc.u64(margin.numerator)?;
-                enc.u64(margin.denominator)?;
-                // reward account: e0 = testnet, e1 = mainnet
-                let mut reward_account = vec![0xe0 | network_id.to_u8()];
-                reward_account.extend_from_slice(&reward_vk);
-                enc.bytes(&reward_account)?;
-                // Pool owners: a `Set`, tagged and in ascending order. Relays: a `StrictSeq`.
-                // Both are indefinite above 23.
-                let owners: Vec<Vec<u8>> =
-                    ledger_set(&owners).iter().map(|o| cbor_bytes(o)).collect();
-                write_tagged_set(enc.writer_mut(), &owners);
-                let relays: Vec<Vec<u8>> = relays
-                    .iter()
-                    .map(PoolRelay::to_cbor)
-                    .collect::<Result<_>>()?;
-                write_var_len_list(enc.writer_mut(), &relays);
-                // pool metadata
-                match (&metadata_url, &metadata_hash) {
-                    (Some(url), Some(hash)) => {
-                        enc.array(2)?;
-                        enc.str(url)?;
-                        enc.bytes(hash)?;
-                    }
-                    _ => {
-                        enc.null()?;
-                    }
-                }
-
-                let description = "Stake Pool Registration Certificate";
-                std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
-                println!(
-                    "Pool registration certificate written to: {}",
-                    out_file.display()
-                );
-                if !relays.is_empty() {
-                    println!("  Relays: {}", relays.len());
-                }
-                if metadata_url.is_some() {
-                    println!("  Metadata URL: {}", metadata_url.as_deref().unwrap_or(""));
-                }
-                Ok(())
-            }
+            StakePoolSubcommand::RegistrationCertificate(args) => args.run(None),
             StakePoolSubcommand::MetadataHash { pool_metadata_file } => {
                 let data = std::fs::read(&pool_metadata_file)?;
                 check_metadata(&data)
@@ -403,6 +314,112 @@ impl StakePoolCmd {
                 Ok(())
             }
         }
+    }
+}
+
+impl RegistrationArgs {
+    /// Up to Conway a pool has no BLS key. In Dijkstra the certificate has it after the VRF key
+    /// hash, with the proof of possession.
+    pub(crate) fn run(self, bls_signing_key_file: Option<&Path>) -> Result<()> {
+        let Self {
+            cold_verification_key_file,
+            vrf_verification_key_file,
+            pledge,
+            cost,
+            margin,
+            reward_account_verification_key_file,
+            pool_owner_verification_key_file,
+            relays: PoolRelays(relays),
+            network,
+            testnet,
+            metadata_url,
+            metadata_hash,
+            out_file,
+        } = self;
+        // An error before anything is read, let alone written.
+        let network_id = match testnet {
+            true => NetworkId::Testnet,
+            false => network.id()?,
+        };
+        // Read pool operator (cold) vkey
+        let cold_vk = key_file::POOL
+            .read_hash(&cold_verification_key_file)?
+            .to_vec();
+        // Read VRF vkey (blake2b-256 hash, 32 bytes — not blake2b-224)
+        let vrf_vk = blake2b_256(&key_file::VRF.read(&vrf_verification_key_file)?).to_vec();
+        // Read reward account key
+        let reward_vk = key_file::STAKE
+            .read_hash(&reward_account_verification_key_file)?
+            .to_vec();
+        // Read pool owner keys
+        let owners: Vec<Vec<u8>> = pool_owner_verification_key_file
+            .iter()
+            .map(|f| Ok::<_, anyhow::Error>(key_file::STAKE.read_hash(f)?.to_vec()))
+            .collect::<Result<_>>()?;
+
+        let bls = match bls_signing_key_file {
+            Some(path) => Some(super::bls_registration::registration_key(path)?),
+            None => None,
+        };
+
+        // Build registration certificate CBOR
+        // Certificate type 3 = PoolRegistration
+        let mut cert_cbor = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut cert_cbor);
+
+        // [3, pool_params...]
+        enc.array(if bls.is_some() { 11 } else { 10 })?;
+        enc.u32(3)?; // Certificate tag for PoolRegistration
+        enc.bytes(&cold_vk)?; // operator (pool_id = hash of cold vkey)
+        enc.bytes(&vrf_vk)?; // vrf_keyhash
+        if let Some((key, proof)) = bls {
+            enc.array(2)?.bytes(&key)?.bytes(&proof)?;
+        }
+        enc.u64(pledge)?;
+        enc.u64(cost)?;
+        // margin as tag 30 [num, den]
+        enc.tag(minicbor::data::Tag::new(30))?;
+        enc.array(2)?;
+        enc.u64(margin.numerator)?;
+        enc.u64(margin.denominator)?;
+        // reward account: e0 = testnet, e1 = mainnet
+        let mut reward_account = vec![0xe0 | network_id.to_u8()];
+        reward_account.extend_from_slice(&reward_vk);
+        enc.bytes(&reward_account)?;
+        // Pool owners: a `Set`, tagged and in ascending order. Relays: a `StrictSeq`.
+        // Both are indefinite above 23.
+        let owners: Vec<Vec<u8>> = ledger_set(&owners).iter().map(|o| cbor_bytes(o)).collect();
+        write_tagged_set(enc.writer_mut(), &owners);
+        let relays: Vec<Vec<u8>> = relays
+            .iter()
+            .map(PoolRelay::to_cbor)
+            .collect::<Result<_>>()?;
+        write_var_len_list(enc.writer_mut(), &relays);
+        // pool metadata
+        match (&metadata_url, &metadata_hash) {
+            (Some(url), Some(hash)) => {
+                enc.array(2)?;
+                enc.str(url)?;
+                enc.bytes(hash)?;
+            }
+            _ => {
+                enc.null()?;
+            }
+        }
+
+        let description = "Stake Pool Registration Certificate";
+        std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
+        println!(
+            "Pool registration certificate written to: {}",
+            out_file.display()
+        );
+        if !relays.is_empty() {
+            println!("  Relays: {}", relays.len());
+        }
+        if metadata_url.is_some() {
+            println!("  Metadata URL: {}", metadata_url.as_deref().unwrap_or(""));
+        }
+        Ok(())
     }
 }
 

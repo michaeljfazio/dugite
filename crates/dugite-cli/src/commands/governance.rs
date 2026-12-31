@@ -50,6 +50,7 @@
 use super::stake_address_info::StakeAddress;
 use super::terminal::printable_json;
 use super::transaction::{cbor_bytes, write_tagged_set, write_var_len_map};
+use super::tx_file::TxEra;
 use super::{key_file, pparams_update};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
@@ -515,7 +516,8 @@ fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {
 }
 
 impl GovernanceCmd {
-    pub fn run(self) -> Result<()> {
+    /// The era decides which protocol parameters an update can have. The rest is the same in both.
+    pub(crate) fn run(self, era: TxEra) -> Result<()> {
         match self.command {
             GovernanceSubcommand::Drep { command } => match command {
                 DRepSubcommand::KeyGen {
@@ -1162,7 +1164,7 @@ impl GovernanceCmd {
                     let changes = std::fs::read_to_string(&protocol_parameters_update)
                         .with_context(|| format!("{path}"))?;
                     let pp_cbor =
-                        pparams_update::encode(&changes).with_context(|| format!("{path}"))?;
+                        pparams_update::encode(&changes, era).with_context(|| format!("{path}"))?;
 
                     let mut action_cbor = Vec::new();
                     let mut enc = minicbor::Encoder::new(&mut action_cbor);

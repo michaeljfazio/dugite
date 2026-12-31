@@ -4,6 +4,7 @@
 use super::cost_models;
 use super::min_fee::exact;
 use super::transaction::write_var_len_list;
+use super::tx_file::TxEra;
 use super::tx_metadata::{aeson_encode, parse_json_and_repeated, Json};
 use anyhow::{bail, ensure, Context, Result};
 use num_bigint::BigInt;
@@ -14,10 +15,14 @@ use std::collections::BTreeMap;
 enum Kind {
     /// A whole number of at most so many bits
     Whole(u32),
+    /// The same, but not 0
+    Positive(u32),
     /// A fraction from 0 to 1
     Unit,
     /// A fraction of at least 0
     Fraction,
+    /// A fraction greater than 0
+    PositiveFraction,
     /// `{"memory": .., "steps": ..}`
     Units,
     /// `{"priceMemory": .., "priceSteps": ..}`
@@ -92,10 +97,41 @@ const CONWAY: &[(u32, &str, &[&str], Kind)] = &[
     (33, "minFeeRefScriptCostPerByte", &[], Fraction),
 ];
 
-/// The `PParamsUpdate` of a JSON object. A name that no parameter has is an error, since the action
+/// What Dijkstra adds (`Dijkstra/PParams.hs` L799-1130).
+const DIJKSTRA: &[(u32, &str, &[&str], Kind)] = &[
+    (34, "maxRefScriptSizePerBlock", &[], Whole(32)),
+    (35, "maxRefScriptSizePerTx", &[], Whole(32)),
+    (36, "refScriptCostStride", &[], Positive(32)),
+    (37, "refScriptCostMultiplier", &[], PositiveFraction),
+    (MAX_PLEDGE_LEVERAGE, "maxPledgeLeverage", &[], Fraction),
+    (39, "minPoolMargin", &[], Unit),
+    (40, "leiosAnnouncementPeriodLength", &[], Whole(32)),
+    (41, "leiosVotePeriodLength", &[], Whole(32)),
+    (42, "leiosDiffusionPeriodLength", &[], Whole(32)),
+    (43, "leiosCommitteeSize", &[], Whole(16)),
+    (44, "leiosQuorumStakeThreshold", &[], Unit),
+    (45, "maxEndorserBlockReferencesSize", &[], Whole(32)),
+    (46, "maxEndorserBlockTxsSize", &[], Whole(32)),
+    (47, "maxEndorserBlockExecutionUnits", &[], Units),
+    (48, "maxRefScriptSizePerEndorserBlock", &[], Whole(32)),
+    (49, "perasMinCandidateBlockAge", &[], Whole(32)),
+    (50, "perasHealingFactor", &[], Fraction),
+    (51, "perasCertBoost", &[], Whole(16)),
+    (52, "perasTargetCommitteeSize", &[], Whole(16)),
+    (PERAS_BOOTSTRAP_ROUND, "perasBootstrapRound", &[], Whole(32)),
+    (54, "perasQuorumThresholdSafetyMargin", &[], Unit),
+    (55, "refInputsCostPerMultiAssetByte", &[], Whole(64)),
+    (56, "refInputsCostPerDatumByte", &[], Whole(64)),
+];
+
+/// `null` takes these two away. For any other parameter it is an error.
+const MAX_PLEDGE_LEVERAGE: u32 = 38;
+const PERAS_BOOTSTRAP_ROUND: u32 = 53;
+
+/// The `PParamsUpdate` of a JSON object. A name that no parameter of `era` has is an error, since the action
 /// would not do what the file says. For the same reason `null` and a name that is there
 /// twice are errors. Without a change the update is empty, as cardano-cli writes it.
-pub(super) fn encode(text: &str) -> Result<Vec<u8>> {
+pub(super) fn encode(text: &str, era: TxEra) -> Result<Vec<u8>> {
     let (json, repeated) = parse_json_and_repeated(text).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(name) = repeated {
         bail!("\"{name}\" is there twice");
@@ -105,13 +141,26 @@ pub(super) fn encode(text: &str) -> Result<Vec<u8>> {
     };
     let mut fields: BTreeMap<u32, (&str, Vec<u8>)> = BTreeMap::new();
     for (name, value) in &changes {
-        let (number, _, _, kind) = CONWAY
-            .iter()
-            .find(|(_, own, others, _)| own == name || others.contains(&name.as_str()))
-            .with_context(|| format!("there is no protocol parameter \"{name}\" to update"))?;
+        let named = |table: &'static [(u32, &'static str, &[&str], Kind)]| {
+            table
+                .iter()
+                .find(|(_, own, others, _)| own == name || others.contains(&name.as_str()))
+        };
+        let (number, _, _, kind) = match (named(CONWAY), named(DIJKSTRA), era) {
+            (Some(parameter), _, _) | (None, Some(parameter), TxEra::Dijkstra) => parameter,
+            (None, Some(_), TxEra::Conway) => {
+                bail!("the protocol parameter \"{name}\" exists only from the Dijkstra era on")
+            }
+            (None, None, _) => bail!("there is no protocol parameter \"{name}\" to update"),
+        };
         let mut encoded = Vec::new();
-        encode_value(&mut minicbor::Encoder::new(&mut encoded), value, *kind)
-            .with_context(|| format!("the protocol parameter \"{name}\""))?;
+        let removable = matches!(*number, MAX_PLEDGE_LEVERAGE | PERAS_BOOTSTRAP_ROUND);
+        if removable && *value == Json::Null {
+            encoded.push(0xf6);
+        } else {
+            encode_value(&mut minicbor::Encoder::new(&mut encoded), value, *kind)
+                .with_context(|| format!("the protocol parameter \"{name}\""))?;
+        }
         if let Some((other, _)) = fields.insert(*number, (name, encoded)) {
             bail!("\"{other}\" and \"{name}\" are the same protocol parameter");
         }
@@ -133,10 +182,17 @@ fn encode_value(encoder: &mut Encoder<'_>, value: &Json, kind: Kind) -> Result<(
         Whole(bits) => {
             encoder.u64(whole(value, bits)?)?;
         }
-        Unit | Fraction => {
+        Positive(bits) => {
+            let value = whole(value, bits)?;
+            ensure!(value > 0, "0 is not allowed");
+            encoder.u64(value)?;
+        }
+        Unit | Fraction | PositiveFraction => {
             let (numerator, denominator) = fraction(value)?;
-            if matches!(kind, Unit) {
-                ensure!(numerator <= denominator, "it is at most 1");
+            match kind {
+                Unit => ensure!(numerator <= denominator, "it is at most 1"),
+                PositiveFraction => ensure!(numerator > 0, "0 is not allowed"),
+                _ => {}
             }
             encoder.tag(minicbor::data::Tag::new(30))?;
             encoder.array(2)?.u64(numerator)?.u64(denominator)?;
@@ -303,7 +359,7 @@ mod tests {
                 "no \"PlutusV5\"",
             ),
         ] {
-            let error = format!("{:#}", encode(text).unwrap_err());
+            let error = format!("{:#}", encode(text, TxEra::Conway).unwrap_err());
             assert!(
                 error.contains(name) && error.contains(reason),
                 "{text}: {error}"
@@ -313,15 +369,20 @@ mod tests {
 
     #[test]
     fn other_names_and_no_change() {
-        assert_eq!(encode("{}").unwrap(), [0xa0]);
+        assert_eq!(encode("{}", TxEra::Conway).unwrap(), [0xa0]);
         for (_, name, others, _) in CONWAY {
             for other in *others {
-                let update = |name: &str| encode(&format!("{{\"{name}\": 7}}")).unwrap();
+                let update =
+                    |name: &str| encode(&format!("{{\"{name}\": 7}}"), TxEra::Conway).unwrap();
                 assert_eq!(update(other), update(name));
             }
         }
         // More digits than a float has
-        let exact = encode(r#"{"monetaryExpansion": 0.1234567890123456789}"#).unwrap();
+        let exact = encode(
+            r#"{"monetaryExpansion": 0.1234567890123456789}"#,
+            TxEra::Conway,
+        )
+        .unwrap();
         let ratio = [
             &[0xa1, 0x0a, 0xd8, 0x1e, 0x82, 0x1b][..],
             &1_234_567_890_123_456_789_u64.to_be_bytes(),
@@ -329,5 +390,58 @@ mod tests {
             &10_000_000_000_000_000_000_u64.to_be_bytes(),
         ];
         assert_eq!(exact, ratio.concat());
+    }
+
+    /// What cardano-cli 12.0.0.0 wrote for these, with an option for each. Those of Conway have
+    /// their own recording, `param_update.rs`.
+    #[test]
+    fn dijkstra_has_more_parameters() {
+        let bytes_of = |text: &str, era| encode(text, era).map(hex::encode);
+        let dijkstra = r#"{
+            "maxRefScriptSizePerBlock": 26, "maxRefScriptSizePerTx": 27,
+            "refScriptCostStride": 28, "refScriptCostMultiplier": 1.3, "minPoolMargin": 0.07,
+            "leiosAnnouncementPeriodLength": 30, "leiosVotePeriodLength": 31,
+            "leiosDiffusionPeriodLength": 32, "leiosCommitteeSize": 33,
+            "leiosQuorumStakeThreshold": 0.75, "maxEndorserBlockReferencesSize": 34,
+            "maxEndorserBlockTxsSize": 35,
+            "maxEndorserBlockExecutionUnits": {"steps": 36, "memory": 37},
+            "maxRefScriptSizePerEndorserBlock": 38, "perasMinCandidateBlockAge": 39,
+            "perasHealingFactor": 0.4, "perasCertBoost": 41, "perasTargetCommitteeSize": 42,
+            "perasQuorumThresholdSafetyMargin": 0.43, "refInputsCostPerMultiAssetByte": 44,
+            "refInputsCostPerDatumByte": 45, "maxPledgeLeverage": 2.5, "perasBootstrapRound": 43
+        }"#;
+        let bytes = "b71822181a1823181b1824181c1825d81e820d0a1826d81e8205021827d81e820718641828181e1829181f182a1820182b1821182cd81e820304182d1822182e1823182f821825182418301826183118271832d81e820205183318291834182a1835182b1836d81e82182b18641837182c1838182d";
+        assert_eq!(bytes_of(dijkstra, TxEra::Dijkstra).unwrap(), bytes);
+        let none = r#"{"maxPledgeLeverage": null, "perasBootstrapRound": null, "maxTxSize": 7}"#;
+        assert_eq!(
+            bytes_of(none, TxEra::Dijkstra).unwrap(),
+            "a303071826f61835f6"
+        );
+        let models = r#"{"costModels": {"PlutusV4": [0, 1, 2], "PlutusV1": [7]}}"#;
+        let bytes = "a112a20081070383000102";
+        for era in [TxEra::Conway, TxEra::Dijkstra] {
+            assert_eq!(bytes_of(models, era).unwrap(), bytes);
+        }
+        for (text, era, reason) in [
+            (dijkstra, TxEra::Conway, "only from the Dijkstra era on"),
+            (
+                r#"{"refScriptCostStride": 0}"#,
+                TxEra::Dijkstra,
+                "0 is not allowed",
+            ),
+            (
+                r#"{"refScriptCostMultiplier": 0}"#,
+                TxEra::Dijkstra,
+                "0 is not allowed",
+            ),
+            (
+                r#"{"minPoolMargin": null}"#,
+                TxEra::Dijkstra,
+                "minPoolMargin",
+            ),
+        ] {
+            let error = format!("{:#}", encode(text, era).unwrap_err());
+            assert!(error.contains(reason), "{text}: {error}");
+        }
     }
 }

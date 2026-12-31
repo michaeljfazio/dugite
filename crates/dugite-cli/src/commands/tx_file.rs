@@ -1,5 +1,5 @@
-//! The files that the `transaction` commands exchange: a whole Conway transaction in a text
-//! envelope, as cardano-cli 11.7 writes it, signed or not.
+//! The files that the `transaction` commands exchange: a whole Conway or Dijkstra transaction in a
+//! text envelope, as cardano-cli writes it, signed or not.
 
 use super::min_fee::{check_type, elements, entries};
 use super::transaction::{write_tagged_set, write_vkey_witness_set};
@@ -11,10 +11,48 @@ use std::path::Path;
 
 /// `null`: no auxiliary data
 const NONE: [u8; 1] = [0xf6];
+/// The key of the sub-transactions in the body
+pub(super) const SUB_TRANSACTIONS: u64 = 23;
 const EMPTY: &str = "the witness set has an empty list of signatures or scripts";
 
-/// The type of a file with one signature
-pub(super) const WITNESS_TYPE: &str = "TxWitness ConwayEra";
+/// The era of a transaction. The file says it; `build` has it from the command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TxEra {
+    Conway,
+    Dijkstra,
+}
+
+impl TxEra {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Conway => "Conway",
+            Self::Dijkstra => "Dijkstra",
+        }
+    }
+
+    /// Its number in the eras of a node.
+    pub fn index(self) -> u16 {
+        match self {
+            Self::Conway => 6,
+            Self::Dijkstra => 7,
+        }
+    }
+
+    /// The type of a file with one signature
+    pub fn witness_type(self) -> &'static str {
+        match self {
+            Self::Conway => "TxWitness ConwayEra",
+            Self::Dijkstra => "TxWitness DijkstraEra",
+        }
+    }
+
+    fn transaction_type(self) -> &'static str {
+        match self {
+            Self::Conway => "Tx ConwayEra",
+            Self::Dijkstra => "Tx DijkstraEra",
+        }
+    }
+}
 
 /// The parts of a text envelope.
 pub(super) struct Envelope {
@@ -50,7 +88,7 @@ impl Envelope {
         self.kind == "TxBodyConway"
     }
 
-    /// The Conway transaction in it.
+    /// The transaction in it.
     pub fn transaction(&self) -> Result<TxFile> {
         self.parse_transaction()
             .with_context(|| format!("no transaction in {}", self.file))
@@ -59,9 +97,14 @@ impl Envelope {
     /// The whole transaction as a node takes it, its parts byte for byte. The form without the
     /// validity flag gets it, true: cardano-ledger reads that form in a file (rev 95b369053fd3,
     /// `Alonzo/Tx.hs` L592-604) but always writes four parts (L540-556), and a Conway node takes
-    /// no other.
+    /// no other. A Dijkstra transaction has no flag: the block says whether its scripts fail
+    /// (cardano-ledger 12.0.1 `Dijkstra/Tx.hs`).
     pub fn submission(&self) -> Result<Vec<u8>> {
         let mut parts = elements(&self.cbor)?;
+        if check_type(Some(&self.kind))? == TxEra::Dijkstra {
+            ensure!(parts.len() == 3, "a Dijkstra transaction has three parts");
+            return Ok([&[0x83][..], &parts.concat()].concat());
+        }
         if parts.len() == 3 {
             parts.insert(2, &[0xf5]);
         }
@@ -69,19 +112,20 @@ impl Envelope {
         Ok([&[0x84][..], &parts.concat()].concat())
     }
 
-    /// The signature in it. cardano-cli 11.7 takes this type only for a Conway transaction, and
-    /// `[0, witness]` as well as the witness alone; `[1, ..]` is of a Byron address.
-    pub fn signature(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+    /// The signature in it, for a transaction of `era`. cardano-cli takes only the type of that
+    /// era, and `[0, witness]` as well as the witness alone; `[1, ..]` is of a Byron address.
+    pub fn signature(&self, era: TxEra) -> Result<(Vec<u8>, Vec<u8>)> {
+        let wanted = era.witness_type();
         let parse = || -> Result<_> {
             ensure!(
                 self.kind != "TxWitness ShelleyEra",
-                "the type is \"{}\", not \"{WITNESS_TYPE}\": dugite-cli 2.8 and earlier wrote it, \
+                "the type is \"{}\", not \"{wanted}\": dugite-cli 2.8 and earlier wrote it, \
                  make the file again with `transaction witness`",
                 self.kind
             );
             ensure!(
-                self.kind == WITNESS_TYPE,
-                "the type is \"{}\", not \"{WITNESS_TYPE}\"",
+                self.kind == wanted,
+                "the type is \"{}\", not \"{wanted}\"",
                 self.kind
             );
             let [tag, witness] = elements(&self.cbor)?[..] else {
@@ -98,7 +142,7 @@ impl Envelope {
     }
 
     fn parse_transaction(&self) -> Result<TxFile> {
-        check_type(Some(&self.kind))?;
+        let era = check_type(Some(&self.kind))?;
         if self.is_body() {
             let field = |name: &str| self.fields[name].as_str().map(hex::decode).transpose();
             ensure!(
@@ -108,41 +152,51 @@ impl Envelope {
             let witnesses = field("plutusWitnessesCborHex")?;
             let witnesses = witnesses.filter(|witnesses| !witnesses.is_empty());
             return TxFile::new(
+                era,
                 self.cbor.clone(),
                 witnesses.as_deref().unwrap_or(&[0xa0]),
                 field("auxiliaryDataCborHex")?,
             );
         }
         let (body, witnesses, valid, auxiliary_data) = match elements(&self.cbor)?[..] {
-            [body, witnesses, valid, auxiliary_data] => {
+            [body, witnesses, valid, auxiliary_data] if era == TxEra::Conway => {
                 let valid = Decoder::new(valid).bool()?;
                 (body, witnesses, valid, auxiliary_data)
             }
             // The form without the flag, which is then true
             [body, witnesses, auxiliary_data] => (body, witnesses, true, auxiliary_data),
+            _ if era == TxEra::Dijkstra => bail!("a Dijkstra transaction has three parts"),
             _ => bail!("a transaction has four parts"),
         };
-        let mut file = TxFile::new(body.to_vec(), witnesses, Some(auxiliary_data.to_vec()))?;
+        let mut file = TxFile::new(era, body.to_vec(), witnesses, Some(auxiliary_data.to_vec()))?;
         file.valid = valid;
         Ok(file)
     }
 }
 
 pub(super) struct TxFile {
+    pub era: TxEra,
     /// The bytes of the body, which the transaction id and the signatures are over
     pub body: Vec<u8>,
     /// Verification key and signature
     pub signatures: Vec<(Vec<u8>, Vec<u8>)>,
     /// The other entries of the witness set, key and value
     witnesses: Vec<(u64, Vec<u8>)>,
+    /// Always true in Dijkstra, where the file does not have it
     valid: bool,
     auxiliary_data: Vec<u8>,
 }
 
 impl TxFile {
     /// A transaction that nobody has signed. `witnesses` is a witness set.
-    pub fn new(body: Vec<u8>, witnesses: &[u8], auxiliary_data: Option<Vec<u8>>) -> Result<Self> {
+    pub fn new(
+        era: TxEra,
+        body: Vec<u8>,
+        witnesses: &[u8],
+        auxiliary_data: Option<Vec<u8>>,
+    ) -> Result<Self> {
         let mut file = Self {
+            era,
             body,
             signatures: Vec::new(),
             witnesses: Vec::new(),
@@ -171,7 +225,8 @@ impl TxFile {
         Envelope::read(path)?.transaction()
     }
 
-    /// The whole transaction: `[body, witness set, valid, auxiliary data]`.
+    /// The whole transaction: `[body, witness set, valid, auxiliary data]`, in Dijkstra without
+    /// `valid`.
     ///
     /// cardano-ledger rev 95b369053fd3,
     /// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L535-549 writes the keys of the
@@ -182,7 +237,10 @@ impl TxFile {
         let mut witnesses: Vec<_> = self.witnesses.iter().collect();
         witnesses.sort_by_key(|(key, _)| ORDER.iter().position(|other| other == key));
 
-        let mut cbor = vec![0x84];
+        let mut cbor = vec![match self.era {
+            TxEra::Conway => 0x84,
+            TxEra::Dijkstra => 0x83,
+        }];
         cbor.extend(&self.body);
         let keys = witnesses.len() + usize::from(!self.signatures.is_empty());
         minicbor::Encoder::new(&mut cbor)
@@ -196,7 +254,9 @@ impl TxFile {
             cbor.extend(dugite_serialization::encode_uint(*key));
             cbor.extend(value);
         }
-        cbor.push(if self.valid { 0xf5 } else { 0xf4 });
+        if self.era == TxEra::Conway {
+            cbor.push(if self.valid { 0xf5 } else { 0xf4 });
+        }
         cbor.extend(&self.auxiliary_data);
         cbor
     }
@@ -207,14 +267,39 @@ impl TxFile {
     }
 
     pub fn write(&self, path: &Path) -> Result<()> {
-        write_transaction(path, &self.cbor())
+        self.write_transaction(path, &self.cbor())
     }
 
     /// With all map keys sorted and no open lengths (RFC 7049, section 3.9).
     ///
     /// As in cardano-cli 11.7 the hashes in the body stay those over the bytes before that. If the
-    /// new form changes what one of them covers, no node takes the transaction.
+    /// new form changes what one of them covers, no node takes the transaction. A sub-transaction
+    /// that would change is refused, as in cardano-cli 12 (`validateCanonicalSubTransactions`): its
+    /// signatures are over its bytes.
     pub fn write_canonical(&self, path: &Path) -> Result<()> {
+        for (key, value) in entries(&self.body)? {
+            if key != SUB_TRANSACTIONS {
+                continue;
+            }
+            for sub in elements(value)? {
+                let [body, witnesses, auxiliary_data] = elements(sub)?[..] else {
+                    bail!("a sub-transaction has three parts");
+                };
+                let witnesses = entries(witnesses)?;
+                let hashed = witnesses.iter().filter(|(key, _)| matches!(key, 4 | 5));
+                for part in hashed
+                    .map(|(_, value)| *value)
+                    .chain([body, auxiliary_data])
+                {
+                    ensure!(
+                        canonical(part)? == part,
+                        "the sub-transaction {} is not canonical CBOR, and --out-canonical-cbor \
+                         would change what is signed. Build it with --out-canonical-cbor too",
+                        dugite_primitives::hash::blake2b_256(body)
+                    );
+                }
+            }
+        }
         let hashed = self
             .witnesses
             .iter()
@@ -228,16 +313,21 @@ impl TxFile {
                 break;
             }
         }
-        write_transaction(path, &canonical(&self.cbor())?)
+        self.write_transaction(path, &canonical(&self.cbor())?)
+    }
+
+    fn write_transaction(&self, path: &Path, cbor: &[u8]) -> Result<()> {
+        write_envelope(
+            path,
+            self.era.transaction_type(),
+            "Ledger Cddl Format",
+            cbor,
+        )
     }
 }
 
 fn canonical(cbor: &[u8]) -> Result<Vec<u8>> {
     super::sub_transaction::reencode(cbor, true, false)
-}
-
-fn write_transaction(path: &Path, cbor: &[u8]) -> Result<()> {
-    write_envelope(path, "Tx ConwayEra", "Ledger Cddl Format", cbor)
 }
 
 /// `[verification key, signature]`, as in a witness set and in a witness file.
@@ -315,13 +405,11 @@ pub(super) fn write_envelope(
     description: &str,
     cbor: &[u8],
 ) -> Result<()> {
-    let envelope = serde_json::json!({
-        "type": kind,
-        "description": description,
-        "cborHex": hex::encode(cbor),
-    });
-    std::fs::write(path, serde_json::to_string_pretty(&envelope)?)
-        .with_context(|| format!("cannot write {}", path.display()))
+    std::fs::write(
+        path,
+        super::key_file::envelope_text(kind, description, cbor),
+    )
+    .with_context(|| format!("cannot write {}", path.display()))
 }
 
 #[cfg(test)]

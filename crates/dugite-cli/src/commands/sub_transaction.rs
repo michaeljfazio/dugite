@@ -392,6 +392,14 @@ fn key_witness(
     )
 }
 
+/// The id and the bytes of the signed sub-transaction in `path`.
+pub(super) fn read_signed(path: &Path) -> Result<([u8; 32], Vec<u8>)> {
+    let cbor = read_envelope(path, SIGNED_TYPE)?;
+    let tx =
+        SubTx::parse(&cbor).with_context(|| format!("no sub-transaction in {}", path.display()))?;
+    Ok((tx.id(), cbor))
+}
+
 fn sign(sub_tx: &Path, keys: &[PathBuf], out: &Path) -> Result<()> {
     // `runSubTransactionSignCmd`: every key is read, and a Byron key
     // refused, before the sub-transaction file is read.
@@ -1015,7 +1023,7 @@ pub fn encode_pool_registration(p: &PoolParams, bls: Option<(&[u8], &[u8])>) -> 
 
 /// A certificate file as cardano-cli reads it for a Dijkstra sub-transaction
 /// (`readFileTextEnvelope` of a Dijkstra `Certificate`) and re-encodes it.
-fn dijkstra_certificate(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn dijkstra_certificate(path: &Path) -> Result<Vec<u8>> {
     let cbor = super::cert_view::read_certificate_envelope(path)?;
     let (era, _, _) = view_certificate(&cbor)?;
     if era != CertEra::Dijkstra {
