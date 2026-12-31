@@ -63,6 +63,8 @@ pub struct QueryHandler {
     /// Where a reply that grows with the ledger is written to as it is made. See
     /// [`Self::in_pieces`].
     pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// The version of the protocol the client has agreed on, by default the newest.
+    n2c_version: u16,
 }
 
 /// The default of `NodeConfig::max_n2c_connections`.
@@ -82,6 +84,7 @@ impl QueryHandler {
             running: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_RUNNING_QUERIES)),
             abandoned: Arc::new(AtomicBool::new(false)),
             pieces: None,
+            n2c_version: dugite_network::handshake::n2c::N2C_V24,
         }
     }
 
@@ -124,6 +127,12 @@ impl QueryHandler {
     /// query must run on a blocking thread, because it waits there for the client.
     pub(crate) fn in_pieces(mut self, pieces: Option<tokio::sync::mpsc::Sender<Vec<u8>>>) -> Self {
         self.pieces = pieces;
+        self
+    }
+
+    /// This handler for a client that has agreed on `version` of the protocol.
+    pub(crate) fn for_version(mut self, version: u16) -> Self {
+        self.n2c_version = version;
         self
     }
 
@@ -170,6 +179,7 @@ impl QueryHandler {
             running: Arc::clone(&self.running),
             abandoned: Arc::clone(&self.abandoned),
             pieces: self.pieces.clone(),
+            n2c_version: self.n2c_version,
         }
     }
 
@@ -639,7 +649,14 @@ impl QueryHandler {
             8 => protocol::handle_debug_epoch_state(&self.state),
             9 => self.handle_get_cbor(decoder),
             10 => stake::handle_filtered_delegations(&self.state, decoder),
-            11 => protocol::handle_genesis_config(&self.state),
+            11 => match protocol::handle_genesis_config(&self.state) {
+                QueryResult::GenesisConfig(genesis)
+                    if self.n2c_version >= dugite_network::handshake::n2c::N2C_V24 =>
+                {
+                    QueryResult::GenesisConfigV24(genesis)
+                }
+                other => other,
+            },
             12 => protocol::handle_debug_new_epoch_state(&self.state),
             13 => protocol::handle_debug_chain_dep_state(&self.state),
             14 => protocol::handle_reward_provenance(&self.state),
@@ -724,6 +741,10 @@ impl QueryHandler {
                 // Returns Map<Credential, DRep> for the requested stake credentials.
                 governance::handle_drep_delegations(&self.state, decoder)
             }
+            // cardano-node 12.0.1 answers these two whatever version was agreed on: its decoder
+            // (`Shelley/Ledger/Query.hs` L901-905) does not look at it.
+            40 => stake::handle_stake_pool_state(&self.state, decoder),
+            41 => stake::handle_leios_committee(&self.state),
             _ => {
                 debug!("Unhandled Shelley query tag: {query_tag}");
                 QueryResult::Error(format!("Unsupported query: tag {query_tag}"))
@@ -833,10 +854,11 @@ fn validate_shelley_query(
         .map_err(|e| format!("query tag is not a word8: {e}"))?;
     // `(len, tag)` pairs of `decodeShelleyQuery`.
     let arity_ok = match tag {
-        0 | 1 | 3 | 7 | 8 | 11 | 12 | 13 | 14 | 16 | 18 | 24 | 29 | 37 | 38 => len == 1,
+        0 | 1 | 3 | 7 | 8 | 11 | 12 | 13 | 14 | 16 | 18 | 24 | 29 | 37 | 38 | 41 => len == 1,
         2 | 6 | 10 | 15 | 17 | 19 | 20 | 22 | 36 => len == 2,
         9 => len == 2,
         34 => len == 2,
+        40 => len == 3,
         23 | 32 | 33 => conway && len == 1,
         25 | 26 | 28 | 30 | 31 | 35 | 39 => conway && len == 2,
         27 => conway && len == 4,
@@ -1130,6 +1152,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `(3, 40)` and `(1, 41)` (`Shelley/Ledger/Query.hs` L901-905), whatever version of the
+    /// protocol was agreed on and in every Shelley era. Only the genesis depends on the version.
+    #[test]
+    fn the_queries_of_version_24_are_answered_in_every_shelley_era() {
+        let answer = |version: u16, era: u8, query: &[u8]| {
+            let state = Arc::new(NodeStateSnapshot {
+                era: u32::from(era),
+                ..Default::default()
+            });
+            dugite_network::QueryHandler::handle_query(
+                &QueryHandler::new(12).for_version(version),
+                &state.into(),
+                &[&[0x82, 0x00, 0x82, 0x00, 0x82, era][..], query].concat(),
+            )
+        };
+        let unregistered = [&[0x83, 0x18, 40, 0x81, 0xd9, 0x01, 0x02, 0x81][..], &{
+            let mut id = vec![0x58, 0x1c];
+            id.extend([7; 28]);
+            id
+        }]
+        .concat();
+        for version in [23, 24] {
+            for era in 1..=7 {
+                let reply = |query: &[u8]| answer(version, era, query).map(hex::encode);
+                let states = |last: &[u8]| reply(&[&[0x83, 0x18, 40, 0x80][..], last].concat());
+                assert_eq!(states(&[0xf5]).as_deref(), Ok("81a0"));
+                assert_eq!(states(&[0xf4]).as_deref(), Ok("81a0"));
+                assert!(states(&[0x01]).is_err(), "not a Bool");
+                let one = [&unregistered[..], &[0xf5]].concat();
+                assert_eq!(reply(&one).as_deref(), Ok("81a0"));
+                assert_eq!(reply(&[0x81, 0x18, 41]).as_deref(), Ok("8182808180"));
+                // Without the Bool, or with an argument too many.
+                assert!(reply(&[0x82, 0x18, 40, 0x80]).is_err());
+                assert!(reply(&[0x82, 0x18, 41, 0x80]).is_err());
+            }
+        }
+        let genesis = |version| answer(version, 6, &[0x81, 11]).map(|reply| reply[..2].to_vec());
+        assert_eq!(genesis(23), Ok(vec![0x81, 0x8f]));
+        assert_eq!(genesis(24), Ok(vec![0x81, 0x90]));
     }
 
     /// Regression for issue #463: tag 38 (`GetMaxMajorProtocolVersion`) must
@@ -2182,14 +2245,13 @@ mod tests {
             },
             ..Default::default()
         });
-        let result = handler.handle_query_cbor(&encode_genesis_config_query());
-        assert!(
-            matches!(result, QueryResult::GenesisConfig(_)),
-            "Expected GenesisConfig, got {result:?}"
-        );
-        let reply = encoding::strip_wrappers_for_test(&encode_query_result(&result));
+        let asked = |handler: &QueryHandler| {
+            let result = handler.handle_query_cbor(&encode_genesis_config_query());
+            encoding::strip_wrappers_for_test(&encode_query_result(&result))
+        };
+        let reply = asked(&handler);
         let mut dec = minicbor::Decoder::new(&reply);
-        assert_eq!(dec.array().unwrap(), Some(15));
+        assert_eq!(dec.array().unwrap(), Some(16));
         for _ in 0..11 {
             dec.skip().unwrap();
         }
@@ -2199,6 +2261,11 @@ mod tests {
         }
         assert_eq!(dec.array().unwrap(), Some(2));
         assert_eq!((dec.u64().unwrap(), dec.u64().unwrap()), (9, 1));
+
+        // Before version 24 the genesis had no last field, `sgExtraConfig`, which is empty here.
+        let old = asked(&handler.for_version(23));
+        assert_eq!(old[0], 0x8f);
+        assert_eq!(reply[1..], [&old[1..], &[0x80]].concat());
     }
 
     /// Test the new dugite_network::QueryHandler trait implementation

@@ -1,12 +1,15 @@
-# Answers recorded from cardano-cli 11.7.0.0
+# Answers recorded from cardano-cli
 
-These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each names the version and git rev in its `cardano_cli` field, except `n2c_gov_replies.json`, which is a bare list. No dugite code took part in making them.
+These files hold what the real cardano-cli 11.7.0.0 of cardano-node 11.2.4 answered, and `n2c_pool_state_12.json`, `cardano_node_12` and `ledger_state` what cardano-cli 12.0.0.0 of cardano-node 12.0.1 did. Each names the version and git rev in its `cardano_cli` field, except `n2c_gov_replies.json`, which is a bare list. No dugite code took part in making them.
 
 | File | Test |
 |---|---|
 | `kes_period_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
 | `stake_address_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
 | `n2c_gov_replies.json` | `query_n2c_commands.rs` |
+| `n2c_pool_state_12.json` | `query_n2c_commands.rs` |
+| `cardano_node_12/ledger_state.{cbor,json}` | `query_n2c_commands.rs` |
+| `cardano_node_12/protocol_state.json` | `query_n2c_commands.rs`, `encoding.rs` in `dugite-node` |
 | `n2c_yaml_replies.json` | `query_n2c_commands.rs` |
 | `yaml_texts.json` | `yaml_text.rs` in `src/commands` |
 | `n2c_chained_replies.json` | `query_n2c_commands.rs` |
@@ -51,17 +54,19 @@ cardano-cli wraps the era queries in `GetCBOR` (`[9, query]`) and gets the reply
 
 `stdout`, `exit` and `out_file` are cardano-cli's own. `error` is its message without the call stack and the usage text.
 
-`n2c_gov_replies.json` is made the same way, for `gov-state`, `ratify-state`, `proposals`, `future-pparams`, `drep-state`, `pool-state` and `pool-params`: a list of the command's `args`, the plain `query`, the whole `reply` (`MsgResult`) and `stdout`, `null` where cardano-cli printed nothing and exited 1.
+`n2c_gov_replies.json` is made the same way, for `gov-state`, `ratify-state`, `proposals`, `future-pparams` and `drep-state`: a list of the command's `args`, the plain `query`, the whole `reply` (`MsgResult`) and `stdout`, `null` where cardano-cli printed nothing and exited 1.
 
 `yaml_texts.json` is made the same way too: each text was the URL of a pool, and beside it is what `pool-state --output-yaml` printed from behind `url:` to the end of the value. The first texts are chosen, the rest are random.
 
 These have the same fields, in a list `cases` beside `cardano_cli`:
 
-- `n2c_yaml_replies.json`: commands with `--output-yaml`, most with replies of the other files. The last two have texts with control characters. In the `pool-state` one, the pool `4b7c85..1fe5` and its relay name are from preprod, and the texts of `005464..c713` were changed by hand.
+- `n2c_yaml_replies.json`: commands with `--output-yaml`, most with replies of the other files. The last one has texts with control characters.
+- `n2c_pool_state_12.json`: `pool-state`, `pool-params` and `leios-committee`, which need version 24 of the node-to-client protocol. The pools are those that the fixtures for cardano-cli 11.7 had. One of them, `4b7c85..1fe5`, and its relay name are from preprod, and the texts of `005464..c713` were changed by hand. The BLS keys are those of pools of preview. `why` says what is wrong or special in a reply. cardano-cli waits for ever where a reply is shorter than its decoder expects, so those cases are not here.
 - `n2c_chained_replies.json`: commands that ask again with the first reply. `then` has the later queries and replies.
 - `n2c_ledger_peers.json`: `ledger-peer-snapshot`, also with replies that cardano-cli refuses.
 - `n2c_committee_state/filters.json`: the query of `committee-state` for each selection of members. The reply is always that of `golden`.
-- `ledger_state`: the reply to `ledger-state` without its frame, and what cardano-cli printed. `devnet` is the state of a cardano-node 11.2.4 on a private devnet with two pools and no governance actions. `hand` is `devnet` with parts made by hand where it is empty: DReps, votes of accounts, committee members, a VRF key, changed and retiring pools, genesis delegations, MIR and a finished reward update with infinite likelihoods and one that is no number. An anchor URL, a relay's name and a metadata URL have an escape sequence, U+009B and a line break; cardano-cli escapes them in YAML, but leaves U+009B as it is in JSON. No node wrote such a state.
+- `ledger_state`: the reply to `ledger-state` without its frame, and what cardano-cli printed. `devnet-11` is the state of a cardano-node 11.2.4 on a private devnet with two pools and no governance actions. `devnet` is the same state in the form of cardano-node 12.0.1, made by hand. `hand` is `devnet` with parts made by hand where it is empty: DReps, votes of accounts, committee members, a VRF key, changed and retiring pools, genesis delegations, BLS keys, Leios committees, an announced endorser block, MIR and a finished reward update with infinite likelihoods and one that is no number. An anchor URL, a relay's name and a metadata URL have an escape sequence, U+009B and a line break; cardano-cli escapes them in YAML, but leaves U+009B as it is in JSON. No node wrote such a state.
+- `cardano_node_12`: replies that a cardano-node 12.0.1 sent on private devnets, unchanged (`ledger_state.cbor` is without its frame), and what cardano-cli 12.0.0.0 printed at the same point. `dugite-node` encodes the two protocol states again to the same bytes.
 - `n2c_utxo_eras.json`: `utxo` for a node in the era with the hard-fork index `era`, from Shelley (1) to Babbage (5).
 
 `n2c_command_lines.json` holds what cardano-cli sent or wrote for a command line:

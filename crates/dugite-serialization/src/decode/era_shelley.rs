@@ -953,6 +953,29 @@ pub(crate) fn read_pool_params(
     Ok((params, bls_slot))
 }
 
+/// The flag of the point at infinity, in the first byte of an encoded point.
+const BLS_INFINITY: u8 = 0x40;
+
+/// Whether the bytes are a point that the ledger's decoder takes as the BLS key of a pool: on the
+/// curve and not the point at infinity. It does not look at the subgroup.
+pub fn check_bls_public_key(bytes: &[u8]) -> Result<(), String> {
+    blst::min_sig::PublicKey::deserialize(bytes).map_err(|e| format!("{e:?}"))?;
+    not_infinity(bytes)
+}
+
+/// The same for a proof of possession.
+pub fn check_bls_possession_proof(bytes: &[u8]) -> Result<(), String> {
+    blst::min_sig::Signature::deserialize(bytes).map_err(|e| format!("{e:?}"))?;
+    not_infinity(bytes)
+}
+
+fn not_infinity(bytes: &[u8]) -> Result<(), String> {
+    match bytes.first() {
+        Some(first) if first & BLS_INFINITY == 0 => Ok(()),
+        _ => Err("infinity point".into()),
+    }
+}
+
 /// `decodeBlsKeyBackwardsCompatible` (cardano-ledger-core 12.0.1 `State/StakePool.hs:834-848`):
 /// an array is the key, null is consumed and means none, and anything else belongs to the next
 /// field.
@@ -968,26 +991,15 @@ fn read_pool_bls_key(r: &mut Reader<'_>) -> Result<(Option<PoolBlsKey>, bool), S
     // Both parts are `decodeFixedSized` of an uncompressed point: on the curve and not the point
     // at infinity. The subgroup is checked with the proof, by the POOL rule (cardano-crypto-class
     // `DSIGN/BLS12381/Internal.hs:471-480, 654-666`).
-    use blst::min_sig;
-    /// The flag in the first byte of an encoded point.
-    const INFINITY: u8 = 0x40;
-    let refuse = |what: &str, why: &str| {
+    let refuse = |what: &str, why: String| {
         SerializationError::CborDecode(format!("BLS key of a pool registration: {what}: {why}"))
     };
     let indef = r.read_record_header("BlsKey", 2)?;
     let public_key = r.read_bytes_exact(PoolBlsKey::PUBLIC_KEY_SIZE, "BLS public key")?;
-    min_sig::PublicKey::deserialize(&public_key)
-        .map_err(|e| refuse("public key", &format!("{e:?}")))?;
-    if public_key[0] & INFINITY != 0 {
-        return Err(refuse("public key", "infinity point"));
-    }
+    check_bls_public_key(&public_key).map_err(|e| refuse("public key", e))?;
     let possession_proof =
         r.read_bytes_exact(PoolBlsKey::POSSESSION_PROOF_SIZE, "BLS possession proof")?;
-    min_sig::Signature::deserialize(&possession_proof)
-        .map_err(|e| refuse("possession proof", &format!("{e:?}")))?;
-    if possession_proof[0] & INFINITY != 0 {
-        return Err(refuse("possession proof", "infinity point"));
-    }
+    check_bls_possession_proof(&possession_proof).map_err(|e| refuse("possession proof", e))?;
     r.close_record(indef)?;
     Ok((
         Some(PoolBlsKey {

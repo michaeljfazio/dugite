@@ -45,8 +45,8 @@ enum NodeSubcommand {
     KeyGenKes {
         #[arg(long)]
         verification_key_file: PathBuf,
-        #[arg(long)]
-        signing_key_file: PathBuf,
+        #[command(flatten)]
+        signing_key: NodeKeyFile,
         /// Write keys as bech32 instead of a text envelope (cardano-cli)
         #[arg(long, conflicts_with_all = ["key_output_text_envelope", "key_output_format"])]
         key_output_bech32: bool,
@@ -62,8 +62,25 @@ enum NodeSubcommand {
     KeyGenVrf {
         #[arg(long)]
         verification_key_file: PathBuf,
+        #[command(flatten)]
+        signing_key: NodeKeyFile,
+        /// Write keys as bech32 instead of a text envelope (cardano-cli)
+        #[arg(long, conflicts_with_all = ["key_output_text_envelope", "key_output_format"])]
+        key_output_bech32: bool,
+        /// Write keys as a text envelope (cardano-cli; this is the default)
+        #[arg(long, conflicts_with = "key_output_format")]
+        key_output_text_envelope: bool,
+        /// Deprecated cardano-cli spelling: text-envelope | bech32
         #[arg(long)]
-        signing_key_file: PathBuf,
+        key_output_format: Option<String>,
+    },
+    /// Generate a BLS key pair, for the votes of a pool from the Dijkstra era on
+    #[command(name = "key-gen-BLS", alias = "key-gen-bls")]
+    KeyGenBls {
+        #[arg(long)]
+        verification_key_file: PathBuf,
+        #[command(flatten)]
+        signing_key: NodeKeyFile,
         /// Write keys as bech32 instead of a text envelope (cardano-cli)
         #[arg(long, conflicts_with_all = ["key_output_text_envelope", "key_output_format"])]
         key_output_bech32: bool,
@@ -154,6 +171,46 @@ fn key_output_format(
     }
 }
 
+/// Where the signing key of a KES, VRF or BLS key pair goes.
+#[derive(Args, Debug)]
+struct NodeKeyFile {
+    /// Output filepath of the signing key. A file that is there is replaced.
+    #[arg(
+        long,
+        value_name = "FILEPATH",
+        required_unless_present = "signing_key_file_in_place"
+    )]
+    signing_key_file: Option<PathBuf>,
+    /// The same, written into the file itself: one that is there keeps its owner, permissions and
+    /// hard links, but a failed write can leave it incomplete.
+    #[arg(long, value_name = "FILEPATH", conflicts_with = "signing_key_file")]
+    signing_key_file_in_place: Option<PathBuf>,
+}
+
+impl NodeKeyFile {
+    fn path(&self) -> Result<&Path> {
+        let path = self.signing_key_file_in_place.as_deref();
+        path.or(self.signing_key_file.as_deref())
+            .context("missing: --signing-key-file")
+    }
+}
+
+/// [`write_key_file`] for such a key.
+fn write_signing_key_file(
+    file: &NodeKeyFile,
+    format: KeyOutputFormat,
+    hrp: &str,
+    envelope_type: &str,
+    description: &str,
+    payload: &[u8],
+) -> Result<()> {
+    let text = key_text(format, hrp, envelope_type, description, payload)?;
+    match &file.signing_key_file_in_place {
+        Some(path) => super::secret_file::write_in_place(path, text),
+        None => super::secret_file::write_node_key(file.path()?, text),
+    }
+}
+
 /// Write one key file in the selected encoding.
 ///
 /// `hrp` is the bech32 human-readable prefix cardano-cli uses for this key
@@ -169,7 +226,22 @@ fn write_key_file(
     description: &str,
     payload: &[u8],
 ) -> Result<()> {
-    let text = match format {
+    let text = key_text(format, hrp, envelope_type, description, payload)?;
+    match envelope_type {
+        "StakePoolSigningKey_ed25519" => super::secret_file::write_key(path, text),
+        t if t.contains("SigningKey") => anyhow::bail!("no rule for writing a {t}"),
+        _ => Ok(std::fs::write(path, text)?),
+    }
+}
+
+fn key_text(
+    format: KeyOutputFormat,
+    hrp: &str,
+    envelope_type: &str,
+    description: &str,
+    payload: &[u8],
+) -> Result<String> {
+    Ok(match format {
         KeyOutputFormat::TextEnvelope => serde_json::to_string_pretty(&serde_json::json!({
             "type": envelope_type,
             "description": description,
@@ -178,15 +250,7 @@ fn write_key_file(
         KeyOutputFormat::Bech32 => {
             bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp)?, payload)?
         }
-    };
-    match envelope_type {
-        "StakePoolSigningKey_ed25519" => super::secret_file::write_key(path, text),
-        "KesSigningKey_ed25519_kes_2^6" | "VrfSigningKey_PraosVRF" => {
-            super::secret_file::write_node_key(path, text)
-        }
-        t if t.contains("SigningKey") => anyhow::bail!("no rule for writing a {t}"),
-        _ => Ok(std::fs::write(path, text)?),
-    }
+    })
 }
 
 fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {
@@ -260,7 +324,7 @@ impl NodeCmd {
             }
             NodeSubcommand::KeyGenKes {
                 verification_key_file,
-                signing_key_file,
+                signing_key,
                 key_output_bech32,
                 key_output_text_envelope,
                 key_output_format,
@@ -278,8 +342,8 @@ impl NodeCmd {
                 let (sk_bytes, pk_bytes) = dugite_crypto::kes::kes_keygen(&seed)
                     .map_err(|e| anyhow::anyhow!("KES key generation failed: {e}"))?;
 
-                write_key_file(
-                    &signing_key_file,
+                write_signing_key_file(
+                    &signing_key,
                     fmt,
                     "kes_sk",
                     "KesSigningKey_ed25519_kes_2^6",
@@ -297,12 +361,12 @@ impl NodeCmd {
 
                 println!("KES key pair generated.");
                 println!("Verification key: {}", verification_key_file.display());
-                println!("Signing key: {}", signing_key_file.display());
+                println!("Signing key: {}", signing_key.path()?.display());
                 Ok(())
             }
             NodeSubcommand::KeyGenVrf {
                 verification_key_file,
-                signing_key_file,
+                signing_key,
                 key_output_bech32,
                 key_output_text_envelope,
                 key_output_format,
@@ -314,8 +378,8 @@ impl NodeCmd {
                     key_output_format.as_deref(),
                 )?;
 
-                write_key_file(
-                    &signing_key_file,
+                write_signing_key_file(
+                    &signing_key,
                     fmt,
                     "vrf_sk",
                     "VrfSigningKey_PraosVRF",
@@ -333,7 +397,48 @@ impl NodeCmd {
 
                 println!("VRF key pair generated.");
                 println!("Verification key: {}", verification_key_file.display());
-                println!("Signing key: {}", signing_key_file.display());
+                println!("Signing key: {}", signing_key.path()?.display());
+                Ok(())
+            }
+            NodeSubcommand::KeyGenBls {
+                verification_key_file,
+                signing_key,
+                key_output_bech32,
+                key_output_text_envelope,
+                key_output_format,
+            } => {
+                use rand::RngCore;
+                let mut seed = [0u8; 32];
+                rand::rng().fill_bytes(&mut seed);
+                let secret = dugite_crypto::leios::secret_of_seed(&seed);
+                let (public, _) = dugite_crypto::leios::registration_key(&secret)
+                    .context("BLS key generation failed")?;
+                let fmt = self::key_output_format(
+                    key_output_bech32,
+                    key_output_text_envelope,
+                    key_output_format.as_deref(),
+                )?;
+
+                write_signing_key_file(
+                    &signing_key,
+                    fmt,
+                    "bls_sk",
+                    key_file::BLS_SIGNING_TYPES[0],
+                    "BLS12-381 signing key",
+                    &secret,
+                )?;
+                write_key_file(
+                    &verification_key_file,
+                    fmt,
+                    "bls_vk",
+                    key_file::BLS_VERIFICATION_TYPE,
+                    key_file::BLS_VERIFICATION_DESCRIPTION,
+                    &public,
+                )?;
+
+                println!("BLS key pair generated.");
+                println!("Verification key: {}", verification_key_file.display());
+                println!("Signing key: {}", signing_key.path()?.display());
                 Ok(())
             }
             NodeSubcommand::IssueOpCert {
@@ -893,7 +998,10 @@ mod tests {
                 key_output_text_envelope: false,
                 key_output_format: None,
                 verification_key_file: vk_path.clone(),
-                signing_key_file: sk_path.clone(),
+                signing_key: NodeKeyFile {
+                    signing_key_file: Some(sk_path.clone()),
+                    signing_key_file_in_place: None,
+                },
             },
         }
         .run()
@@ -922,7 +1030,10 @@ mod tests {
                 key_output_text_envelope: false,
                 key_output_format: None,
                 verification_key_file: vk_path.clone(),
-                signing_key_file: sk_path.clone(),
+                signing_key: NodeKeyFile {
+                    signing_key_file: Some(sk_path.clone()),
+                    signing_key_file_in_place: None,
+                },
             },
         }
         .run()

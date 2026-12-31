@@ -203,16 +203,74 @@ pub(crate) fn handle_stake_distribution2(state: &NodeStateSnapshot) -> QueryResu
     }
 }
 
+/// Handle GetStakePoolState (tag 40), `[40, Maybe (Set (KeyHash StakePool)), Bool]`: the state of
+/// every registered pool or of those asked for, one that is not registered being left out, with
+/// the delegators if the last argument is true (cardano-ledger 12.0.1 `Api/State/Query.hs`
+/// L663-703).
+pub(crate) fn handle_stake_pool_state(
+    state: &NodeStateSnapshot,
+    decoder: &mut minicbor::Decoder<'_>,
+) -> QueryResult {
+    debug!("Query: GetStakePoolState");
+    // `fromCBOR` twice, ouroboros-consensus 12.0.1 `Shelley/Ledger/Query.hs` L901-904.
+    let asked = match filter_arg_binary(
+        decoder,
+        "GetStakePoolState",
+        SetArgShape::Optional,
+        OnEmptySet::NoItems,
+        read_pool_id,
+        Ord::cmp,
+    ) {
+        Ok(f) => f,
+        Err(e) => return *e,
+    };
+    let with_delegators = match decoder.bool() {
+        Ok(with) => with,
+        Err(e) => {
+            return QueryResult::Error(format!(
+                "GetStakePoolState: the last argument is not a Bool: {e}"
+            ))
+        }
+    };
+    let detail = &state.ledger_detail;
+    let pools = match asked {
+        None => detail.stake_pools.clone(),
+        Some(ids) => restrict_keys(
+            &detail.stake_pools,
+            ids.iter().map(|id| id.as_slice()),
+            |pool| pool.params.pool_id.as_slice(),
+        ),
+    };
+    let retiring: std::collections::HashMap<&[u8], u64> = state
+        .pending_retirements
+        .iter()
+        .map(|(id, epoch)| (id.as_slice(), *epoch))
+        .collect();
+    let future: std::collections::HashMap<&[u8], _> = detail
+        .future_pool_params
+        .iter()
+        .map(|params| (params.pool_id.as_slice(), params))
+        .collect();
+    let pools = pools
+        .into_iter()
+        .map(|pool| super::types::QueriedStakePoolState {
+            retiring: retiring.get(pool.params.pool_id.as_slice()).copied(),
+            future_params: future
+                .get(pool.params.pool_id.as_slice())
+                .map(|params| (*params).clone()),
+            pool,
+        })
+        .collect();
+    QueryResult::StakePoolState {
+        pools,
+        with_delegators,
+    }
+}
+
 /// Handle GetLeiosCommittee (tag 41): that of the `set` snapshot votes in this epoch, that of the
 /// `mark` in the next (cardano-ledger 12.0.1 `Api/State/Query.hs` L1105-1118).
-///
-/// For `check-haskell-states`: cardano-node answers the query from version 24 of the protocol on,
-/// which dugite does not offer, so no client gets this.
 pub(crate) fn handle_leios_committee(state: &NodeStateSnapshot) -> QueryResult {
-    let of = |snapshot: &super::types::SnapshotStakeData| {
-        let leios = snapshot.leios.as_ref();
-        leios.map_or_else(Vec::new, |leios| leios.committee.clone())
-    };
+    let of = |snapshot: &super::types::SnapshotStakeData| snapshot.leios.committee.clone();
     QueryResult::LeiosCommittee {
         current: of(&state.snap_set),
         future: of(&state.snap_mark),

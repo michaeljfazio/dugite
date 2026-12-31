@@ -547,7 +547,7 @@ pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult
 pub(crate) fn handle_debug_new_epoch_state(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: DebugNewEpochState");
 
-    // NewEpochState [1] = nesBprev (`blocksBefore`), [2] = nesBcur (`blocksCurrent`).
+    // NewEpochState [2] = nesBprev (`blocksBefore`), [3] = nesBcur (`blocksCurrent`).
     // These were the wrong way round: the CURRENT epoch's counts were reported as the
     // previous epoch's and `blocksCurrent` was always empty.
     let blocks_made_prev: Vec<(Vec<u8>, u64)> = state.prev_epoch_blocks_by_pool.clone();
@@ -563,20 +563,6 @@ pub(crate) fn handle_debug_new_epoch_state(state: &NodeStateSnapshot) -> QueryRe
         snap_set: Box::new(state.snap_set.clone()),
         snap_go: Box::new(state.snap_go.clone()),
         snap_fee: state.snap_fee,
-        // nesPd is the FROZEN distribution, not the live pool set.
-        //
-        // This passed `stake_pools` — `certs.pool_params` joined with live stake — so
-        // `stakeDistrib` reported whichever pools are registered RIGHT NOW. A real
-        // cardano-node reports the `set` snapshot: measured on the devnet it listed a
-        // pool that is no longer registered and omitted one registered since, because
-        // the distribution is two boundaries old by construction. Same class as
-        // #922/#950 — answering a frozen query from live state — and this one feeds the
-        // leader schedule, so it is not cosmetic.
-        //
-        // `pool_distr` is the distribution #964 already derived from
-        // `snapshots.set`, with its own `ssTotalActiveStake` as the denominator.
-        total_active_stake: state.pool_distr_total_active_stake,
-        pool_distr: state.pool_distr.clone(),
         gov: Box::new(super::governance::gov_state_snapshot(state)),
         retiring: state.pending_retirements.clone(),
         dreps: state.drep_entries.clone(),
@@ -626,11 +612,7 @@ pub(crate) fn handle_debug_chain_dep_state(state: &NodeStateSnapshot) -> QueryRe
         previous_epoch_nonce: state.previous_epoch_nonce.clone(),
         lab_nonce: state.lab_nonce.clone(),
         last_epoch_block_nonce: state.last_epoch_block_nonce.clone(),
-        leios: state
-            .ledger_detail
-            .dijkstra
-            .as_ref()
-            .map(|own| own.last_eb_announcement),
+        leios: (state.era >= 7).then_some(state.ledger_detail.last_eb_announcement),
     }
 }
 

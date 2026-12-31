@@ -127,11 +127,11 @@ The PeerSharing mini-protocol enables gossip-based peer discovery. Peers exchang
 
 ## Node-to-Client (N2C) Protocol
 
-N2C connections use Unix domain sockets and serve local clients (wallets, CLI tools). The N2C handshake supports version 23, the one cardano-node 11.2.4 offers; clients built before cardano-node 10.7.0 can connect to neither.
+N2C connections use Unix domain sockets and serve local clients (wallets, CLI tools). The N2C handshake supports versions 23 and 24, the ones cardano-node 12.0.1 offers; clients built before cardano-node 10.7.0 can connect to neither.
 
 ### LocalStateQuery
 
-Supports all 39 Shelley BlockQuery tags (0-38) plus cross-era queries, providing full compatibility with cardano-node. The query protocol uses an acquire/query/release pattern:
+Supports the Shelley BlockQuery tags of cardano-node 12.0.1 (0-41) plus cross-era queries, providing full compatibility with cardano-node. The query protocol uses an acquire/query/release pattern:
 
 1. `MsgAcquire` — Lock the ledger state at the current tip, at the immutable tip, or at another block of the volatile window (the last *k* blocks and the one before them)
 2. `MsgQuery` — Execute queries against the locked state

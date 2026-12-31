@@ -1,0 +1,12 @@
+state-current 44 --current-params --testnet-magic 42
+state-current-mainnet 45 --current-params --mainnet
+state-current-relays 01 --current-params --testnet-magic 42
+state-current-bare 02 --current-params --testnet-magic 42
+state-same-key 46 --current-params --testnet-magic 42
+state-pending 44 --pending-params
+state-no-pending 45 --pending-params
+state-no-pool 47 --pending-params
+state-no-pool-current 47 --current-params --mainnet
+state-no-network 44 --current-params
+state-network-too-many 44 --pending-params --mainnet
+state-no-choice 44 --mainnet

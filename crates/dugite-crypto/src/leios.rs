@@ -283,8 +283,7 @@ pub fn sign(secret: &[u8], message: &[u8]) -> Option<[u8; 48]> {
     Some(secret.sign(message, SIGNATURE_DST, &[]).compress())
 }
 
-/// `genKeyDSIGN`: the secret key derived from a seed of 32 bytes or more, for tests.
-#[cfg(any(test, feature = "test-fixtures"))]
+/// `genKeyDSIGN`: the secret key derived from a seed of 32 bytes or more.
 pub fn secret_of_seed(seed: &[u8]) -> [u8; 32] {
     blst::min_sig::SecretKey::key_gen(seed, &[])
         .expect("a seed of 32 bytes or more")

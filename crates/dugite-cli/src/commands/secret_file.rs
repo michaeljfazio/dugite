@@ -31,6 +31,20 @@ pub fn write_node_key(path: &Path, text: impl AsRef<[u8]>) -> Result<()> {
     replace(path, text.as_ref()).with_context(|| format!("failed to write {}", path.display()))
 }
 
+/// Write a KES, VRF or BLS signing key into the file itself (cardano-cli's
+/// `--signing-key-file-in-place`): one that is there keeps its owner, rights and links. A new one
+/// is for the owner alone.
+pub fn write_in_place(path: &Path, text: impl AsRef<[u8]>) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(path)
+        .and_then(|mut file| file.write_all(text.as_ref()))
+        .with_context(|| format!("failed to write {}", path.display()))
+}
+
 fn write_through(path: &Path, text: &[u8]) -> io::Result<()> {
     if path.symlink_metadata().is_err() {
         return replace(path, text);

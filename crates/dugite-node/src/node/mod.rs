@@ -12494,7 +12494,7 @@ impl Node {
         let our_data = dugite_network::N2CVersionData::new(network_magic);
         let hs_result =
             dugite_network::handshake::run_n2c_handshake_server(&mut hs_ch, &our_data).await;
-        match hs_result {
+        let n2c_version = match hs_result {
             Ok(r) if r.query => {
                 // Closed as soon as the reply is written, see `PeerConnection::accept`:
                 // cardano-node runs both kinds of connection with the same server.
@@ -12502,7 +12502,10 @@ impl Node {
                 peer_connection::close_after_reply(&replied, &close, &mux_ended).await;
                 return Ok(());
             }
-            Ok(r) => debug!(version = r.version, "N2C handshake accepted"),
+            Ok(r) => {
+                debug!(version = r.version, "N2C handshake accepted");
+                r.version
+            }
             Err(e) => {
                 debug!("N2C handshake failed: {e}");
                 if e.refused_the_peer() {
@@ -12510,7 +12513,7 @@ impl Node {
                 }
                 return Ok(());
             }
-        }
+        };
         // The mux takes no more handshake messages.
         drop(hs_ch);
 
@@ -12575,7 +12578,7 @@ impl Node {
         // LocalStateQuery server. The shared handler's lock is never held across a
         // query or an await: see `PerQueryHandler`.
         let lsq_task = tokio::spawn(async move {
-            let wrapper = PerQueryHandler::new(local_states);
+            let wrapper = PerQueryHandler::new(local_states, n2c_version);
             if let Err(e) = protocol::local_state_query::server::LocalStateQueryServer::run(
                 &mut sq_ch, &wrapper,
             )
@@ -13828,13 +13831,16 @@ struct PerQueryHandler {
     shared: Arc<RwLock<QueryHandler>>,
     /// `None` only in tests, for a handler whose state is given.
     states: Option<Arc<local_state::LocalStates>>,
+    /// The version of the protocol agreed on with the client.
+    n2c_version: u16,
 }
 
 impl PerQueryHandler {
-    fn new(states: Arc<local_state::LocalStates>) -> Self {
+    fn new(states: Arc<local_state::LocalStates>, n2c_version: u16) -> Self {
         PerQueryHandler {
             shared: states.handler(),
             states: Some(states),
+            n2c_version,
         }
     }
 
@@ -13844,12 +13850,14 @@ impl PerQueryHandler {
         PerQueryHandler {
             shared,
             states: None,
+            n2c_version: dugite_network::handshake::n2c::N2C_V24,
         }
     }
 
     /// A handler of this connection's own; the shared one's lock is released on return.
     fn detached(&self) -> QueryHandler {
         tokio::task::block_in_place(|| self.shared.blocking_read().detached())
+            .for_version(self.n2c_version)
     }
 
     /// Decode, answer and encode on a blocking thread; with `pieces`, a large reply goes
@@ -13874,6 +13882,7 @@ impl PerQueryHandler {
     ) -> Result<Vec<u8>, String> {
         use dugite_network::protocol::local_state_query::server::{failed_query, refused_query};
         let shared = self.shared.read().await.detached();
+        let shared = shared.for_version(self.n2c_version);
         let permit = if n2c_query::has_constant_cost(query_cbor) {
             None
         } else {
@@ -19168,7 +19177,9 @@ mod tests {
                 delta_reserves: -50,
                 delta_treasury: 50,
             },
-            dijkstra: None,
+            last_tick_slot: 5_500,
+            bls_key_hashes: vec![[0x77; 32]],
+            ..Default::default()
         };
         let dir = tempfile::tempdir().unwrap();
         let (mut client, server) = connect_to_lsq_state(
@@ -19191,12 +19202,13 @@ mod tests {
         assert_eq!(d.u8().unwrap(), 4);
         assert_eq!(d.array().unwrap(), Some(1), "HFC success wrapper");
         assert_eq!(d.array().unwrap(), Some(7), "NewEpochState");
+        assert_eq!(d.u64().unwrap(), 5_500, "nesLastTickSlotNo");
         for _ in 0..3 {
             d.skip().unwrap(); // epoch, blocksBefore, blocksCurrent
         }
         assert_eq!(d.array().unwrap(), Some(4), "EpochState");
         d.skip().unwrap(); // ChainAccountState
-        assert_eq!(d.array().unwrap(), Some(2), "LedgerState");
+        assert_eq!(d.array().unwrap(), Some(3), "LedgerState");
         assert_eq!(d.array().unwrap(), Some(3), "CertState");
         // VState
         assert_eq!(d.array().unwrap(), Some(3));
@@ -19204,7 +19216,7 @@ mod tests {
         d.skip().unwrap();
         assert_eq!(d.u64().unwrap(), 2, "vsNumDormantEpochs");
         // PState
-        assert_eq!(d.array().unwrap(), Some(4));
+        assert_eq!(d.array().unwrap(), Some(5));
         assert_eq!(d.map().unwrap(), Some(1), "psVRFKeyHashes");
         assert_eq!(d.bytes().unwrap(), &[0x66; 32][..]);
         assert_eq!(d.u64().unwrap(), 1);
@@ -19226,7 +19238,10 @@ mod tests {
         d.skip().unwrap(); // spsDelegators
         assert_eq!(d.map().unwrap(), Some(0), "psFutureStakePoolParams");
         d.skip().unwrap(); // psRetiring
-                           // DState
+        assert_eq!(d.tag().unwrap().as_u64(), 258);
+        assert_eq!(d.array().unwrap(), Some(1), "psBlsKeyHashes");
+        assert_eq!(d.bytes().unwrap(), &[0x77; 32][..]);
+        // DState
         assert_eq!(d.array().unwrap(), Some(4));
         assert_eq!(d.map().unwrap(), Some(2), "dsAccounts");
         // A script credential sorts before a key credential.
@@ -19299,6 +19314,7 @@ mod tests {
         assert_eq!(d.bytes().unwrap(), &[0x11; 28][..]);
         assert_eq!(d.u64().unwrap(), 123_456);
         assert_eq!(d.u64().unwrap(), 5, "utxosDonation");
+        assert_eq!(d.array().unwrap(), Some(0), "lsLastEbAnnouncement");
     }
 
     /// `nesRu` reports `Pulsing` as `array(1)[array(3)[0, RewardSnapShot(8), Pulser(4)]]`, one
@@ -19347,8 +19363,8 @@ mod tests {
         assert_eq!(d.u8().unwrap(), 4);
         assert_eq!(d.array().unwrap(), Some(1));
         assert_eq!(d.array().unwrap(), Some(7), "NewEpochState");
-        for _ in 0..4 {
-            d.skip().unwrap(); // epoch, blocksBefore, blocksCurrent, EpochState
+        for _ in 0..5 {
+            d.skip().unwrap(); // slot, epoch, blocksBefore, blocksCurrent, EpochState
         }
         assert_eq!(d.array().unwrap(), Some(1), "SJust");
         assert_eq!(d.array().unwrap(), Some(3), "Pulsing is array(3)");

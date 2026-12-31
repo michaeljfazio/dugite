@@ -27,9 +27,10 @@ mod value;
 pub use block::{
     compute_block_body_hash, encode_aux_data_segment, encode_block, encode_block_header,
     encode_block_header_body, encode_dijkstra_block_body, encode_dijkstra_header_body,
-    encode_header_body_for_kes, encode_invalid_indices_segment, encode_operational_cert,
-    encode_protocol_version, encode_tpraos_header_body, encode_tx_bodies_segment,
-    encode_vrf_result, encode_witness_sets_segment, into_dijkstra_header,
+    encode_dijkstra_transaction_in_block, encode_header_body_for_kes,
+    encode_invalid_indices_segment, encode_operational_cert, encode_protocol_version,
+    encode_tpraos_header_body, encode_tx_bodies_segment, encode_vrf_result,
+    encode_witness_sets_segment, into_dijkstra_header,
 };
 pub use certificate::{encode_certificate, encode_dijkstra_certificate};
 pub use governance::{

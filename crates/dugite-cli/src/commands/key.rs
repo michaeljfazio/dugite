@@ -363,20 +363,32 @@ impl KeyCmd {
                 )?;
                 let vk_bytes = if kind.starts_with("Kes") {
                     key.resize(dugite_crypto::kes::KES_SECRET_KEY_BUFFER_SIZE, 0);
-                    dugite_crypto::kes::kes_sk_to_pk(&key)?
+                    dugite_crypto::kes::kes_sk_to_pk(&key)?.to_vec()
                 } else if kind.starts_with("Vrf") {
                     let seed: [u8; 32] = key[..32].try_into()?;
-                    dugite_crypto::vrf::generate_vrf_keypair_from_secret(&seed).public_key
+                    dugite_crypto::vrf::generate_vrf_keypair_from_secret(&seed)
+                        .public_key
+                        .to_vec()
+                } else if kind.starts_with("Bls") {
+                    let (key, _) = dugite_crypto::leios::registration_key(&key)
+                        .ok_or_else(|| anyhow::anyhow!("not a BLS signing key"))?;
+                    key.to_vec()
                 } else {
                     PaymentSigningKey::from_bytes(&key)?
                         .verification_key()
                         .to_bytes()
+                        .to_vec()
                 };
 
                 let out_type = kind.replacen("SigningKey", "VerificationKey", 1);
+                // cardano-cli has a description for a BLS key only.
+                let description = match kind.starts_with("Bls") {
+                    true => key_file::BLS_VERIFICATION_DESCRIPTION,
+                    false => "",
+                };
                 let envelope = serde_json::json!({
                     "type": out_type,
-                    "description": "",
+                    "description": description,
                     "cborHex": hex::encode(cbor_wrap_bytes(&vk_bytes)),
                 });
                 std::fs::write(
