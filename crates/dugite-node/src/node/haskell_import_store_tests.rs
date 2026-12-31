@@ -73,15 +73,25 @@ fn to_import(dir: &Path, tables: &[u8]) -> PathBuf {
 }
 
 fn start(dir: &Path) -> anyhow::Result<Node> {
+    try_build_node(dir, lsm_storage())
+}
+
+/// As [`start`], with every output on disk as soon as the next one comes. That is for what an
+/// import leaves half done and for reading many runs: each output costs several disk syncs, over
+/// 2,000 for the state of [`old_database`].
+fn start_with_each_output_on_disk(dir: &Path) -> anyhow::Result<Node> {
     let mut storage = lsm_storage();
-    // Every output is on disk as soon as the next one comes.
     storage.utxo.memtable_size_mb = 0;
     try_build_node(dir, storage)
 }
 
 /// The slot (0 for genesis) and the outputs that a start on `dir` begins with.
 async fn start_of(dir: &Path) -> (u64, Utxos) {
-    let node = start(dir).expect("the node starts");
+    begun(start(dir)).await
+}
+
+async fn begun(node: anyhow::Result<Node>) -> (u64, Utxos) {
+    let node = node.expect("the node starts");
     assert!(store_paired(&node).await);
     let slot = node.ledger_state.read().await.tip.point.slot();
     let utxos = sorted_utxo(&node).await;
@@ -125,70 +135,88 @@ fn assert_step_was_met() {
 
 /// The ledger is the same as when the outputs were collected in memory, saved in the ledger
 /// snapshot and moved to the store by the start.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_ledger_is_the_one_of_an_import_by_way_of_memory() {
-    // With the reward update being computed, and complete.
-    for (state, copies) in [(OLD, 0), (OLD, 1), (NEW, 0), (NEW, 1)] {
-        let tables = match copies {
-            0 => state.3.to_vec(),
-            copies => tables_with_the_stake_of(state.3, copies).0,
-        };
-        let direct = database();
-        write_snapshot(&files_at(direct.path(), state.0), state.2, &tables);
-        let direct_node = start(direct.path()).unwrap();
+async fn the_ledger_is_the_one_of_an_import_by_way_of_memory(state: Snapshot, copies: u8) {
+    let tables = match copies {
+        0 => state.3.to_vec(),
+        copies => tables_with_the_stake_of(state.3, copies).0,
+    };
+    let direct = database();
+    write_snapshot(&files_at(direct.path(), state.0), state.2, &tables);
+    let direct_node = start_with_each_output_on_disk(direct.path()).unwrap();
 
-        let by_memory = database();
-        let files = files_at(by_memory.path(), state.0);
-        write_snapshot(&files, state.2, &tables);
-        let db = by_memory.path().join("db");
-        let (_, params, config) = configuration(super::era_tag_tests::triggers_up_to(
-            dugite_primitives::era::Era::Conway,
-        ));
-        let latest = db.join(super::start_point::LATEST_SNAPSHOT);
-        Node::import_haskell_ledger_snapshot(&files, &latest, &params, &config, None, &|_| Ok(()))
-            .unwrap();
-        assert!(!store_of(by_memory.path()).exists(), "control");
-        std::fs::remove_dir_all(db.join("haskell-ledger")).unwrap();
-        let memory_node = start(by_memory.path()).unwrap();
+    let by_memory = database();
+    let files = files_at(by_memory.path(), state.0);
+    write_snapshot(&files, state.2, &tables);
+    let db = by_memory.path().join("db");
+    let (_, params, config) = configuration(super::era_tag_tests::triggers_up_to(
+        dugite_primitives::era::Era::Conway,
+    ));
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    Node::import_haskell_ledger_snapshot(&files, &latest, &params, &config, None, &|_| Ok(()))
+        .unwrap();
+    assert!(!store_of(by_memory.path()).exists(), "control");
+    std::fs::remove_dir_all(db.join("haskell-ledger")).unwrap();
+    let memory_node = start(by_memory.path()).unwrap();
 
-        let utxos = sorted_utxo(&memory_node).await;
-        assert!(utxos.len() >= 8, "{}", utxos.len());
-        assert_eq!(sorted_utxo(&direct_node).await, utxos);
-        assert!(store_paired(&direct_node).await && store_paired(&memory_node).await);
-        for query in [DEBUG_NEW_EPOCH_STATE, DEBUG_CHAIN_DEP_STATE] {
-            let query = minicbor::to_vec([query]).unwrap();
-            let want = ask_node(&memory_node, &query).await;
-            assert!(want.len() > 100, "{}", want.len());
-            assert!(ask_node(&direct_node, &query).await == want, "{query:?}");
-        }
-        {
-            let a = direct_node.ledger_state.read().await;
-            let b = memory_node.ledger_state.read().await;
-            assert_eq!(a.tip, b.tip);
-            assert_eq!(a.tip.point.slot().unwrap().0, state.0);
-            let stake = |l: &dugite_ledger::LedgerState| {
-                let mut stake: Vec<_> = l
-                    .certs
-                    .stake_distribution
-                    .stake_map
-                    .iter()
-                    .filter(|(_, coin)| coin.0 > 0)
-                    .map(|(key, coin)| (*key, coin.0))
-                    .collect();
-                stake.sort();
-                stake
-            };
-            assert_eq!(stake(&a), stake(&b));
-            let pools = |l: &dugite_ledger::LedgerState| {
-                let s = &l.epochs.snapshots;
-                [&s.mark, &s.set, &s.go].map(|s| s.as_ref().map(|s| s.pool_stake.clone()))
-            };
-            assert_eq!(pools(&a), pools(&b));
-            assert_eq!(a.epochs.ptr_stake, b.epochs.ptr_stake);
-        }
-        close_node(direct_node).await;
-        close_node(memory_node).await;
+    let utxos = sorted_utxo(&memory_node).await;
+    assert!(utxos.len() >= 8, "{}", utxos.len());
+    assert_eq!(sorted_utxo(&direct_node).await, utxos);
+    assert!(store_paired(&direct_node).await && store_paired(&memory_node).await);
+    for query in [DEBUG_NEW_EPOCH_STATE, DEBUG_CHAIN_DEP_STATE] {
+        let query = minicbor::to_vec([query]).unwrap();
+        let want = ask_node(&memory_node, &query).await;
+        assert!(want.len() > 100, "{}", want.len());
+        assert!(ask_node(&direct_node, &query).await == want, "{query:?}");
     }
+    {
+        let a = direct_node.ledger_state.read().await;
+        let b = memory_node.ledger_state.read().await;
+        assert_eq!(a.tip, b.tip);
+        assert_eq!(a.tip.point.slot().unwrap().0, state.0);
+        let stake = |l: &dugite_ledger::LedgerState| {
+            let mut stake: Vec<_> = l
+                .certs
+                .stake_distribution
+                .stake_map
+                .iter()
+                .filter(|(_, coin)| coin.0 > 0)
+                .map(|(key, coin)| (*key, coin.0))
+                .collect();
+            stake.sort();
+            stake
+        };
+        assert_eq!(stake(&a), stake(&b));
+        let pools = |l: &dugite_ledger::LedgerState| {
+            let s = &l.epochs.snapshots;
+            [&s.mark, &s.set, &s.go].map(|s| s.as_ref().map(|s| s.pool_stake.clone()))
+        };
+        assert_eq!(pools(&a), pools(&b));
+        assert_eq!(a.epochs.ptr_stake, b.epochs.ptr_stake);
+    }
+    close_node(direct_node).await;
+    close_node(memory_node).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_is_the_one_of_an_import_by_way_of_memory_while_the_reward_update_is_computed() {
+    the_ledger_is_the_one_of_an_import_by_way_of_memory(OLD, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_is_the_one_of_an_import_by_way_of_memory_while_the_reward_update_is_computed_with_more_outputs(
+) {
+    the_ledger_is_the_one_of_an_import_by_way_of_memory(OLD, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_is_the_one_of_an_import_by_way_of_memory_with_a_complete_reward_update() {
+    the_ledger_is_the_one_of_an_import_by_way_of_memory(NEW, 0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_ledger_is_the_one_of_an_import_by_way_of_memory_with_a_complete_reward_update_and_more_outputs(
+) {
+    the_ledger_is_the_one_of_an_import_by_way_of_memory(NEW, 1).await;
 }
 
 /// The stake in the state is not that of the outputs that came with it. No start imports it,
@@ -251,7 +279,7 @@ async fn a_killed_import_leaves_no_store_that_a_start_would_use() {
             let to = [&killed, &without_files, &store].map(|d| d.path().to_path_buf());
             at_step(step, move || to.iter().for_each(|to| copy_image(&from, to)));
         }
-        let imported = start_of(run.path()).await;
+        let imported = begun(start_with_each_output_on_disk(run.path())).await;
         assert_step_was_met();
         assert_eq!((imported.0, imported.1.len()), (NEW.0, 8), "control");
 
