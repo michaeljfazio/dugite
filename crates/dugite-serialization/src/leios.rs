@@ -8,12 +8,13 @@
 //! endorser_block = { + transaction_hash : bytes .size 32 => size : uint .size 4 }
 //! ```
 
-use crate::cbor::encode_map_header;
-use crate::cbor::{encode_array_header, encode_bytes, encode_uint};
+use crate::cbor::{encode_array_close, encode_array_header, encode_array_open};
+use crate::cbor::{encode_bytes, encode_map_header, encode_uint};
 use crate::decode::era_dijkstra::decode_endorsed_transaction;
 use crate::decode::header_fields::{read_fixed_bytes, read_header_hash32};
 use crate::decode::helpers::{read_hash32, read_word16, read_word32};
 use crate::decode::reader::Reader;
+use crate::encode::block::encode_block_certs;
 use crate::error::SerializationError;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::blake2b_256;
@@ -119,6 +120,32 @@ pub fn decode_endorsed<'a>(
         transactions_size: references.iter().map(|r| u64::from(r.size)).sum(),
         transactions: decoded,
     })
+}
+
+/// The stored Dijkstra block `block`, which certifies an endorser block, with the transactions of
+/// that one, given as their bytes, in place of its own: it has none. So node-to-client clients get
+/// it (`inlineCertifiedEbTxs`, ouroboros-consensus 12.0.1 `MiniProtocol/ChainSync/Server.hs`).
+///
+/// The header stays as it is, so the body no longer has the hash and the size in it.
+pub fn inline_endorsed<'a>(
+    block: &[u8],
+    transactions: impl ExactSizeIterator<Item = &'a [u8]>,
+) -> Result<Vec<u8>, SerializationError> {
+    const DIJKSTRA: [u8; 2] = [0x82, 0x08];
+    let inner = block.strip_prefix(&DIJKSTRA).ok_or_else(|| {
+        SerializationError::CborDecode("only a Dijkstra block certifies an endorser block".into())
+    })?;
+    let parts = crate::split_block(inner)?;
+    let count = transactions.len();
+    let mut buf = DIJKSTRA.to_vec();
+    buf.extend(encode_array_header(2));
+    buf.extend_from_slice(&inner[parts.header_span]);
+    buf.extend(encode_array_header(3));
+    buf.extend(encode_array_open(count));
+    transactions.for_each(|tx| buf.extend_from_slice(tx));
+    encode_array_close(&mut buf, count);
+    encode_block_certs(&mut buf, &parts.certs);
+    Ok(buf)
 }
 
 #[cfg(test)]

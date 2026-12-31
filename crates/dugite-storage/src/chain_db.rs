@@ -12,6 +12,7 @@ use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_serialization::leios::inline_endorsed;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -805,6 +806,31 @@ impl ChainDB {
             None
         });
         !announced.is_some_and(|point| store.is_complete(point))
+    }
+
+    /// `block` as a client of this node gets it: with the transactions of the endorser block that
+    /// it certifies in place of its own, of which it has none. A client has no other way to see
+    /// them (`inlineCertifiedEbTxs`, ouroboros-consensus 12.0.1
+    /// `MiniProtocol/ChainSync/Server.hs`). Peers get the stored block.
+    ///
+    /// An error if the endorser block is not there: cardano-node drops the client then.
+    pub fn for_clients(&self, block: Vec<u8>) -> Result<Vec<u8>, ChainDBError> {
+        if !InHeader::of(&block)?.certifies {
+            return Ok(block);
+        }
+        let read = |e| EbStoreError::Read(format!("a stored block does not decode: {e}"));
+        let header = dugite_serialization::split_block(&block[2..])
+            .map_err(read)?
+            .header;
+        let hash = header.prev_hash;
+        let point = self.announced_by(&hash)?.ok_or_else(|| {
+            EbStoreError::Read(format!("block {hash} announces no endorser block"))
+        })?;
+        let store = self.leios.as_ref();
+        let closure = store.map_or(Ok(None), |store| store.closure(point))?;
+        let closure = closure.ok_or(EbStoreError::NotComplete(point))?;
+        let inlined = inline_endorsed(&block, closure.transactions());
+        Ok(inlined.map_err(read)?)
     }
 
     /// Whether a stored block that is not selected certifies an endorser block which is complete.

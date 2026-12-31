@@ -42,6 +42,14 @@ impl BlockProvider for ChainDBBlockProvider {
         })
     }
 
+    fn for_clients(&self, block: Vec<u8>) -> Result<Vec<u8>, BlockLookupError> {
+        tokio::task::block_in_place(|| {
+            let db = self.chain_db.blocking_read();
+            let block = db.for_clients(block);
+            block.map_err(|e| BlockLookupError(e.to_string()))
+        })
+    }
+
     fn has_block(&self, hash: &[u8; 32]) -> bool {
         let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
         tokio::task::block_in_place(|| {

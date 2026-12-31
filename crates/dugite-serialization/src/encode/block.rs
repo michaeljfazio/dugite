@@ -295,6 +295,12 @@ pub fn encode_dijkstra_block_body(
         buf.extend(encode_bool(tx.is_valid));
     }
     encode_array_close(&mut buf, transactions.len());
+    encode_block_certs(&mut buf, certs);
+    buf
+}
+
+/// What follows the transactions in a Dijkstra block body.
+pub(crate) fn encode_block_certs(buf: &mut Vec<u8>, certs: &DijkstraBlockCerts) {
     match &certs.leios {
         Some(cert) => {
             buf.extend(encode_array_header(2));
@@ -307,7 +313,6 @@ pub fn encode_dijkstra_block_body(
         Some(cert) => buf.extend(encode_bytes(cert)),
         None => buf.extend(encode_null()),
     }
-    buf
 }
 
 /// Encode the block-body transaction-bodies segment.

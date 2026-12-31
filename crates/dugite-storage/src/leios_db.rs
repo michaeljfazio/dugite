@@ -99,7 +99,7 @@ pub struct Closure {
 
 impl Closure {
     /// The bytes of each transaction, in order.
-    pub fn transactions(&self) -> impl Iterator<Item = &[u8]> {
+    pub fn transactions(&self) -> impl ExactSizeIterator<Item = &[u8]> {
         let mut rest = &self.bytes[..];
         self.references.iter().map(move |reference| {
             let (tx, after) = rest.split_at(reference.size as usize);
