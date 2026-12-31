@@ -37,13 +37,12 @@ use std::time::Instant;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use dugite_ledger::eras::endorser_block::{BeforeVote, EndorserBlockSource, NotValid};
-use dugite_ledger::LedgerState;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::leios::{LeiosPoint, LeiosVote};
 use dugite_primitives::time::SlotNo;
 use dugite_storage::EndorserBlocks;
 use parking_lot::Mutex;
-use tokio::sync::{watch, RwLock};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -54,7 +53,7 @@ use crate::forge::BlockProducerCredentials;
 use crate::node::endorser_blocks::Stored;
 use crate::node::forging_control::ForgingControl;
 use crate::node::header_shadow::Committee;
-use crate::node::visible_chain::OurTip;
+use crate::node::visible_chain::{OurTip, TipLedgers};
 
 /// `NotVotedReason`: why the node does not vote for an endorser block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +120,7 @@ struct Current {
 
 pub(crate) struct Voter {
     net: Arc<LeiosNet>,
-    ledger: Arc<RwLock<LedgerState>>,
+    ledgers: watch::Receiver<TipLedgers>,
     tip: watch::Receiver<OurTip>,
     forging: Arc<ForgingControl>,
     rounds: BTreeMap<LeiosPoint, Round>,
@@ -146,13 +145,13 @@ fn not_voted(point: LeiosPoint, why: &NotVoted) {
 impl Voter {
     pub(crate) fn new(
         net: Arc<LeiosNet>,
-        ledger: Arc<RwLock<LedgerState>>,
+        ledgers: watch::Receiver<TipLedgers>,
         tip: watch::Receiver<OurTip>,
         forging: Arc<ForgingControl>,
     ) -> Self {
         Self {
             net,
-            ledger,
+            ledgers,
             tip,
             forging,
             rounds: BTreeMap::new(),
@@ -267,10 +266,10 @@ impl Voter {
         self.current = wanted.map(|announcing| {
             let (point, _) = announcing;
             self.floor = self.floor.max(point.slot);
-            let (net, ledger) = (Arc::clone(&self.net), Arc::clone(&self.ledger));
+            let (net, ledgers) = (Arc::clone(&self.net), self.ledgers.clone());
             let round = &self.rounds[&point];
             let latest = round.committee.limits.announcement_period_ms;
-            let ready = make_ready(net, ledger, announcing, latest, round.window.from);
+            let ready = make_ready(net, ledgers, announcing, latest, round.window.from);
             Current {
                 announcing,
                 ready: Mutex::new(Box::pin(ready)),
@@ -351,7 +350,7 @@ impl Voter {
 /// `attemptToVote`: judge what the tip announces, and wait until the time to vote begins.
 pub(in crate::node) async fn make_ready(
     net: Arc<LeiosNet>,
-    ledger: Arc<RwLock<LedgerState>>,
+    mut ledgers: watch::Receiver<TipLedgers>,
     announcing: Announcing,
     latest_ms: u64,
     from: DateTime<Utc>,
@@ -380,21 +379,22 @@ pub(in crate::node) async fn make_ready(
         }
         None => None,
     };
-    let mut moves = net.shadow.changes();
-    let state = loop {
-        moves.mark_unchanged();
-        {
-            let ledger = ledger.read().await;
-            if OurTip::of(&ledger).announces == Some(announcing) {
-                break BeforeVote(ledger.clone_for_mempool());
-            }
-        }
-        // Either our tip has moved, and the voter drops this, or a fork switch is under way, which
-        // may end where it began.
-        if moves.changed().await.is_err() {
-            return std::future::pending().await;
-        }
+    // Of the tip that peers see (`withReadOnlyForkerAtPoint` at the announcing block), wherever
+    // the ledger is meanwhile. If it is not there yet, our tip has moved on, and the voter drops
+    // this, or the copy is about to be made.
+    let is_announcing = |ledgers: &TipLedgers| {
+        let newest = ledgers.newest.as_ref();
+        newest.is_some_and(|at| OurTip::of(&at.state).announces == Some(announcing))
     };
+    let newest = match ledgers.wait_for(is_announcing).await {
+        Ok(ledgers) => ledgers.newest.clone(),
+        Err(_) => None,
+    };
+    let Some(newest) = newest else {
+        return std::future::pending().await;
+    };
+    let state = BeforeVote(newest.state.clone_for_mempool());
+    drop(newest);
     let stop = CancellationToken::new();
     let _stops_when_dropped = stop.clone().drop_guard();
     let judged = blocking(move || {

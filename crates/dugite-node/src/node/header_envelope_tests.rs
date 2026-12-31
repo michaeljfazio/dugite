@@ -343,7 +343,9 @@ async fn a_block_whose_header_cannot_be_measured_is_refused() {
         on_its_way: Default::default(),
         block,
     };
-    h.tx.send(fetched).await.expect("channel open");
+    h.tx.send(super::forge_task::ToApply::Fetched(fetched))
+        .await
+        .expect("channel open");
     let received = h
         .node
         .fetched_blocks_rx
@@ -352,7 +354,7 @@ async fn a_block_whose_header_cannot_be_measured_is_refused() {
         .recv()
         .await
         .expect("block on channel");
-    h.node.apply_fetched_block(received).await;
+    h.node.apply_fetched_block(received.fetched()).await;
     assert_eq!(
         h.ledger_tip_point().await,
         Point::Specific(SlotNo(tip.0), tip.1),
@@ -554,7 +556,9 @@ async fn a_tpraos_header_is_judged_by_its_own_declared_major() {
         on_its_way: Default::default(),
         block: block.clone(),
     };
-    h.tx.send(fetched).await.expect("channel open");
+    h.tx.send(super::forge_task::ToApply::Fetched(fetched))
+        .await
+        .expect("channel open");
     let received = h
         .node
         .fetched_blocks_rx
@@ -563,7 +567,7 @@ async fn a_tpraos_header_is_judged_by_its_own_declared_major() {
         .recv()
         .await
         .expect("block on channel");
-    h.node.apply_fetched_block(received).await;
+    h.node.apply_fetched_block(received.fetched()).await;
     assert_eq!(header_failures(&h), before + 1);
     assert_eq!(h.ledger_tip_point().await, Point::Origin, "nothing applied");
 

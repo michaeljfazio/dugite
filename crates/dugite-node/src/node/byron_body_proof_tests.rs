@@ -294,7 +294,9 @@ async fn live_byron_substituted_body_is_refused_before_storage() {
             on_its_way: Default::default(),
             block,
         };
-        h.tx.send(fetched).await.expect("channel open");
+        h.tx.send(super::forge_task::ToApply::Fetched(fetched))
+            .await
+            .expect("channel open");
         let received = h
             .node
             .fetched_blocks_rx
@@ -303,7 +305,7 @@ async fn live_byron_substituted_body_is_refused_before_storage() {
             .recv()
             .await
             .expect("block");
-        h.node.apply_fetched_block(received).await;
+        h.node.apply_fetched_block(received.fetched()).await;
     }
     fn peer_faulted_once(h: &mut Harness) {
         let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");

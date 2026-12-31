@@ -829,13 +829,6 @@ with its first start, and an epoch change. The import of mainnet's ledger state 
 the result equals cardano-node's state. On preprod the whole way was run: import, first start,
 change of epoch, restarts. Try a mainnet upgrade on one relay first.
 
-**For block producers**
-
-- **At each epoch change the producer skips about 3 slots, at most 5** (issue #1774). It cannot
-  check whether it leads a slot while it applies the first block of the epoch. A block that was
-  due in one of these slots is lost. The figures come from an artificial ledger state of mainnet's
-  size. `dugite_forge_slots_missed_total` counts such slots.
-
 **For relays**
 
 - **While a node syncs the eras before Babbage, it does not check the signatures of headers when

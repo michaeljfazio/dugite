@@ -109,8 +109,7 @@ pub(crate) enum ClockStop {
 /// not replayed. Nothing in the node's run loop (block apply, mempool sweeps,
 /// peer management) can delay the clock, its rewind hold, or its fatal
 /// DETECTION. ACTING on a fatal still waits for the run-loop arm body in
-/// progress (the same bound as the leadership check; see the forging-task
-/// issue). The fatal `SystemClockMovedBack` is published on the same variable
+/// progress. The fatal `SystemClockMovedBack` is published on the same variable
 /// (Haskell throws it from the clock thread and the node shuts down).
 pub(crate) struct SlotClock {
     pub(crate) slot_rx: tokio::sync::watch::Receiver<SlotSignal>,
@@ -163,8 +162,8 @@ impl SlotSignal {
 /// How late the leadership checks begin, and how many slots go by without one. Only measured:
 /// no decision reads it.
 ///
-/// Haskell's forging thread waits for nothing but the slot. dugite's check runs on the task
-/// that applies blocks, so it is late by whatever that task is doing when the slot begins.
+/// The forger's task, as Haskell's forging thread, waits for nothing but the slot, except while a
+/// block of ours is being processed.
 #[derive(Default)]
 pub(crate) struct CheckTimes {
     /// The slot the clock published last, and when it began.
@@ -431,7 +430,8 @@ impl ForgeClock {
                 None => {
                     // `systemTimeWait`, then the first `getCurrentSlot'`.
                     let now = (self.clock)();
-                    if start.utc_time > now {
+                    let waited = start.utc_time > now;
+                    if waited {
                         let to_wait = (start.utc_time - now).to_std().unwrap_or(Duration::ZERO);
                         // Haskell traces this once, before it waits; a cancelled
                         // wait that restarts here must not trace it again.
@@ -449,7 +449,7 @@ impl ForgeClock {
                         slot_var: slot,
                         prev_time: time,
                         began,
-                        waited: false,
+                        waited,
                         wake_at: tokio::time::Instant::now() + delay,
                     });
                 }

@@ -45,7 +45,7 @@ async fn ends_the_session(why: &str, spoil: impl FnOnce(&TestBlock) -> Vec<u8>) 
         .await;
     let fetched = tokio::time::timeout(SOON, net.fetched.recv()).await;
     let fetched = fetched.expect("the block arrives").unwrap();
-    assert_eq!(*fetched.block.hash(), good.hash(), "control");
+    assert_eq!(*fetched.fetched().block.hash(), good.hash(), "control");
     assert_eq!(net.peer().await, (true, 0), "control");
 
     let spoilt = spoil(next);

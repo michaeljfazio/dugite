@@ -176,11 +176,21 @@ async fn of_the_size_of(h: &Harness, dir: &std::path::Path) {
 }
 
 /// Our block in the first slot after `tip` that we lead: how long after the start of that slot it
-/// is announced, and how many transactions it has.
+/// is announced, and how many transactions it has. They are chosen before the slot.
 async fn ours(h: &mut Harness, tip: (u64, Hash32)) -> (Duration, usize, (u64, Hash32)) {
     for slot in tip.0 + 1..tip.0 + 200 {
         let start = Instant::now();
-        h.node.try_forge_block_at(SlotNo(slot)).await;
+        h.node.copy_ledger_for_forger().await;
+        let copied = start.elapsed();
+        let forging = h.node.forging.clone();
+        let session = forging.begin().await.expect("credentials");
+        let start = Instant::now();
+        let forger = h.node.forger();
+        forger.prepare(&session, SlotNo(slot), &|| false).await;
+        let prepared = start.elapsed();
+        drop(session);
+        let start = Instant::now();
+        h.node.forge_on_copies_at(SlotNo(slot)).await;
         let took = start.elapsed();
         let Point::Specific(at, hash) = h.ledger_tip_point().await else {
             continue;
@@ -188,6 +198,7 @@ async fn ours(h: &mut Harness, tip: (u64, Hash32)) -> (Duration, usize, (u64, Ha
         if at.0 == slot {
             let stored = h.node.chain_db.read().await.get_block(&hash);
             let txs = h.decode(&stored.unwrap().unwrap()).unwrap().transactions;
+            println!("COST the copy {copied:?}, preparing {prepared:?}");
             return (took, txs.len(), (slot, hash));
         }
     }
@@ -472,4 +483,56 @@ async fn delay_of_a_forged_block_at_an_epoch_change() {
             tip.0
         );
     }
+}
+
+/// Our slot comes while a peer's block is applied, the first one of an epoch, on the accounts of
+/// a real ledger: how late the check is, and when the block is made and on the chain or lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement on a real ledger, meaningful in release only"]
+async fn delay_of_a_forged_block_during_an_epoch_change() {
+    use super::era_tag_tests::EPOCH_LENGTH;
+    let dir = std::env::var_os("DUGITE_LEDGER_DIR").map(std::path::PathBuf::from);
+    let dir = dir.expect("DUGITE_LEDGER_DIR");
+    let (mut h, tip, _) = node_with_a_full_pool(Kind::Payment(0), 100).await;
+    let (_, cbor) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, EPOCH_LENGTH, 2, tip.1)
+        .await;
+    let last = *h.deliver(&cbor).await.hash();
+    of_the_size_of(&h, &dir).await;
+    let (first, cbor) = h
+        .honest_leader_block(Era::Conway, PV, EPOCH_LENGTH, EPOCH_LENGTH + 200, 3, last)
+        .await;
+    let leads = super::forging_reload_tests::leader_slot(&h, first + 1).await;
+    h.node.copy_ledger_for_forger().await;
+    let mut forger = h.node.new_forger();
+    let forging = h.node.forging.clone();
+    let start = Instant::now();
+    let ours = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let session = forging.begin().await.expect("credentials");
+        let start = Instant::now();
+        let ours = forger.forge(&session, SlotNo(leads)).await;
+        (ours, start.elapsed())
+    });
+    h.deliver(&cbor).await;
+    println!("COST the peer's block: {:?}", start.elapsed());
+    let (ours, took) = ours.await.unwrap();
+    let ours = ours.expect("a slot of ours");
+    println!(
+        "COST ours is made in {took:?}, {} txs",
+        ours.transactions.len()
+    );
+    let (processed, _) = tokio::sync::oneshot::channel();
+    let hash = *ours.hash();
+    let own = super::forge_task::OwnBlock {
+        block: ours,
+        processed,
+    };
+    let start = Instant::now();
+    h.node.apply_own_block(own).await;
+    let won = h.ledger_tip_point().await.hash() == Some(&hash);
+    println!(
+        "COST the run loop has it for {:?}, on the chain: {won}",
+        start.elapsed()
+    );
 }

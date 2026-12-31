@@ -187,6 +187,7 @@ async fn forged_now(h: &Harness, slot: u64) -> Vec<Hash32> {
         basis.as_ref(),
         usize::MAX,
         &leaving,
+        &|| false,
     );
     ids(&forged)
 }

@@ -1002,6 +1002,7 @@ async fn a_tx_whose_balance_interval_does_not_hold_is_neither_pooled_nor_forged(
                 Some(&basis),
                 500,
                 &Default::default(),
+                &|| false,
             )
             .iter()
             .map(|tx| tx.hash)

@@ -159,6 +159,8 @@ As in cardano-node, every `SIGHUP` re-reads the credential files, the BLS key fi
 
 To demote a producer, move, rename or delete one of the files, send `SIGHUP`, and wait for `block forging is disabled` in the log. From that line on the node runs no leadership check and forges no block, one in progress included. To promote a standby, put the files in place and send `SIGHUP`. A rotated KES key and certificate are picked up the same way.
 
+Nor does the node make a block in the slot in which it starts, because it may have made one in that slot before. cardano-node checks that slot again.
+
 `dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. A block of its own that the node refuses, or cannot store, is an `ERROR` in the log and counts in `dugite_forge_failures_total`; the node goes on with the next slot. The blocks that its own header or ledger rules refused also count in `dugite_forged_blocks_refused_total`, apart from the headers of peers.
 
 From the Dijkstra era on a pool can vote on endorser blocks. Give the node the pool's BLS signing key with `--shelley-bls-key <FILE>`, and register its public key with the pool. The file has the text envelope that `cardano-cli node key-gen-BLS` writes, or a JSON array of several. While you replace a key, give both: the registration of the new one takes effect at an epoch boundary, and the node votes with each key that has a seat. The node does not check the permissions of this file, as cardano-node does not. Protect it like the KES key. A `SIGHUP` disables forging if the file cannot be read, whatever the reason.

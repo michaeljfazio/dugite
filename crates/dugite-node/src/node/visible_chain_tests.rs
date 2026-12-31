@@ -636,7 +636,7 @@ async fn the_forge_waits_for_the_visible_chain() {
             h.node.try_forge_block_at(SlotNo(slot)).await;
         }
         drop(guard);
-        let said = log.lines_with("not at the tip of the selected and validated");
+        let said = log.lines_with("no ledger state for the tip of the validated chain");
         assert_eq!(said.len(), 39, "in every slot");
         let after = (visible(&h).await, h.chain_db_tip_point().await);
         assert_eq!(after, before, "no block");

@@ -13,7 +13,6 @@
 
 use std::sync::atomic::Ordering;
 
-use dugite_ledger::ledger_seq::LedgerSeq;
 use dugite_ledger::state::ledger_view::{LedgerView, ParentState};
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::LedgerState;
@@ -29,10 +28,7 @@ use dugite_primitives::transaction::{
 use dugite_primitives::value::Lovelace;
 use dugite_uplc::term::{Constant, Term};
 
-use super::era_tag_tests::{
-    pool_credentials, pool_credentials_with_counter, Harness, EPOCH_LENGTH,
-};
-use super::forge_check::ForgeFacts;
+use super::era_tag_tests::{pool_credentials_with_counter, Harness, EPOCH_LENGTH};
 use super::forge_era_tests::signed_mint;
 use super::startup_replay_tests::{extend, lsm_storage, output_to, spender};
 
@@ -414,77 +410,6 @@ async fn the_horizon_is_counted_from_the_parent() {
     let ours = b.win(&competing).await;
 
     assert_eq!(hashes(&ours.transactions), [within.hash]);
-}
-
-/// The leader check may use the tip exactly where the parent gives the same answer. Shown on real
-/// blocks, for the slot of each one: inside an epoch both states give one nonce and one pool
-/// distribution, and the blocks that crossed a boundary are not claimed to.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_tip_answers_for_the_parent_only_inside_an_epoch() {
-    let mut b = Battle::new(1).await;
-    let pool = b.h.creds.pool_id;
-    let mut tip = b.parent;
-    let (mut inside, mut crossed) = (0, 0);
-    for position in 2..14 {
-        // Steps of 23 slots, so that some blocks cross an epoch boundary.
-        let before = b.h.ledger_epoch().await;
-        tip = extend(&mut b.h, tip.0 + 23, position, tip.1).await;
-        let ls = b.h.node.ledger_state.read().await;
-        let seq = b.h.node.ledger_seq.read().await;
-        let parent = ParentState::rebuild(&seq).expect("a block to undo");
-        let parent = parent.state();
-        assert_eq!(parent.epoch.0, before);
-        let keeps = keeps_leadership(&seq, &ls);
-        assert_eq!(keeps, ls.epoch == parent.epoch, "slot {}", tip.0);
-        if keeps {
-            inside += 1;
-            assert_eq!(
-                ls.epoch_nonce_for_slot(tip.0),
-                parent.epoch_nonce_for_slot(tip.0)
-            );
-            assert_eq!(
-                ls.pool_distribution_for_slot(tip.0, &pool),
-                parent.pool_distribution_for_slot(tip.0, &pool)
-            );
-            assert_ne!(
-                ls.consensus.evolving_nonce, parent.consensus.evolving_nonce,
-                "the two states do differ"
-            );
-        } else {
-            crossed += 1;
-        }
-        drop(seq);
-        drop(ls);
-        // The harness pool has its stake in the snapshots only, so a boundary computes a `mark`
-        // without it: give it back, or the pool leads nothing two epochs on.
-        let mut ls = b.h.node.ledger_state.write().await;
-        ls.epochs.snapshots.mark = ls.epochs.snapshots.set.clone();
-    }
-    assert!(
-        inside >= 5 && crossed >= 2,
-        "{inside} inside, {crossed} crossed"
-    );
-}
-
-/// As the leadership check asks it.
-fn keeps_leadership(seq: &LedgerSeq, ls: &LedgerState) -> bool {
-    let facts = ForgeFacts::of(ls, &pool_credentials().0.pool_id);
-    seq.newest_block_keeps_leadership(&facts.tip, facts.has_stake_snapshot)
-}
-
-/// Without a stake snapshot the distribution is read from the live delegations, which any block
-/// can change: then the tip never answers for the parent.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_tip_does_not_answer_without_a_stake_snapshot() {
-    let mut b = Battle::new(1).await;
-    b.compete(vec![]).await;
-    let mut ls = b.h.node.ledger_state.write().await;
-    let seq = b.h.node.ledger_seq.read().await;
-    assert!(keeps_leadership(&seq, &ls));
-    ls.epochs.snapshots.set = None;
-    assert!(keeps_leadership(&seq, &ls), "`mark` stands in");
-    ls.epochs.snapshots.mark = None;
-    assert!(!keeps_leadership(&seq, &ls));
 }
 
 /// Right after the LedgerSeq was anchored on the competing block nothing can say what came before

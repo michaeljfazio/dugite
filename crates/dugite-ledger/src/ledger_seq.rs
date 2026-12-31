@@ -1028,23 +1028,6 @@ impl LedgerSeq {
         })
     }
 
-    /// Whether a leader check at the newest block's slot gives the same answer on the state after
-    /// that block and on the state before it: the epoch nonce and the pool distribution change
-    /// only at an epoch boundary, and the block made none. Without a stake snapshot the
-    /// distribution is read from the live delegations, which any block can change.
-    ///
-    /// `tip` is the tip of the state after the newest block, and `has_stake_snapshot` whether
-    /// that state has a `set` or a `mark`. `false` whenever this cannot be told.
-    pub fn newest_block_keeps_leadership(&self, tip: &Point, has_stake_snapshot: bool) -> bool {
-        !self.incoherent
-            && self.tip_point() == *tip
-            && self
-                .deltas
-                .back()
-                .is_some_and(|newest| newest.epoch_transition.is_none())
-            && has_stake_snapshot
-    }
-
     /// Reconstruct the ledger state after applying the first `index + 1`
     /// deltas (0-indexed).
     ///

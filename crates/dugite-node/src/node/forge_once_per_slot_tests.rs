@@ -20,7 +20,8 @@ use dugite_primitives::era::Era;
 use dugite_primitives::time::SlotNo;
 
 use super::era_tag_tests::Harness;
-use super::forge_clock::{spawn_slot_clock, CheckTime, CheckTimes, ForgeClock};
+use super::forge_clock::{spawn_slot_clock, CheckTime, CheckTimes, ForgeClock, SlotSignal};
+use super::forge_task::ForgeTask;
 
 const PV: u64 = 10;
 /// `ceil(3k/f)` for the harness's k = 40, f = 1/2.
@@ -106,7 +107,7 @@ async fn a_slot_skipped_by_the_catch_up_gate_is_not_spent() {
         .try_forge_block_at(SlotNo(tip + 1 + STABILITY_WINDOW))
         .await;
     assert_eq!(leader_checks(&h), 0);
-    assert_eq!(h.node.leadership.last_slot, None);
+    assert_eq!(h.node.forger().leadership.last_slot, None);
 }
 
 fn missed(h: &Harness) -> u64 {
@@ -136,34 +137,42 @@ fn a_check_that_a_sighup_makes_due_has_no_delay() {
     assert!(times.check_begins(6).delay.is_some(), "control");
 }
 
-/// A check that waits for the ledger, as during the application of a block, shows by how
-/// much it is late.
+/// A check that waits, as for a block that is being written, shows by how much it is late.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_check_that_waits_for_the_ledger_shows_its_delay() {
-    const APPLY: Duration = Duration::from_millis(1300);
+async fn a_check_that_waits_shows_its_delay() {
+    const WRITE: Duration = Duration::from_millis(1300);
     let (mut h, tip) = forging_node().await;
+    h.node.copy_ledger_for_forger().await;
     let slot = SlotNo(tip + 1);
     let began = tokio::time::Instant::now();
-    h.node.leadership.times.slot_began(slot, Some(began));
-    let ledger = h.node.ledger_state.clone().write_owned().await;
+    h.node
+        .forger()
+        .leadership
+        .times
+        .slot_began(slot, Some(began));
+    let chain_db = h.node.chain_db.clone();
+    let (held, is_held) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
-        tokio::time::sleep(APPLY).await;
-        drop(ledger);
+        let _db = chain_db.write().await;
+        held.send(()).unwrap();
+        tokio::time::sleep(WRITE).await;
     });
-    h.node.try_forge_block_at(slot).await;
+    is_held.await.unwrap();
+    h.node.forge_on_copies_at(slot).await;
 
     let delay = &h.node.metrics.forge_check_delay;
     let last = delay.last_ms.load(Ordering::Relaxed);
-    assert!(last >= APPLY.as_millis() as u64, "{last}");
+    assert!(last >= WRITE.as_millis() as u64, "{last}");
     assert_eq!(delay.max_ms.load(Ordering::Relaxed), last);
     assert_delays_recorded(&h, 1);
 }
 
-/// The run loop's slot arm with the real slot clock: slots that begin while the loop does
-/// something else have no check, and are counted.
+/// The forger's task with the real slot clock: slots that begin while a check waits have none
+/// of their own, and are counted.
 #[tokio::test(flavor = "multi_thread")]
-async fn slots_that_begin_while_the_loop_is_busy_are_counted() {
-    let (mut h, tip) = forging_node().await;
+async fn slots_that_begin_while_the_forger_waits_are_counted() {
+    let (h, tip) = forging_node().await;
+    h.node.copy_ledger_for_forger().await;
     // Just before the end of slot `tip + 1`, and from there on with the real time.
     let (at_start, _) = super::empty_topology_tests::counted_clock(&h, tip + 1, 1).await;
     let (at_start, started) = (at_start(), tokio::time::Instant::now());
@@ -177,20 +186,45 @@ async fn slots_that_begin_while_the_loop_is_busy_are_counted() {
         Box::new(move || at_start + chrono::Duration::from_std(started.elapsed()).unwrap()),
         Box::new(|| None),
     ));
-    let mut checked = Vec::new();
-    for busy_ms in [0, 0, 2500] {
-        tokio::time::sleep(Duration::from_millis(busy_ms)).await;
-        let changed = clock.slot_rx.changed().await;
-        assert_eq!(h.node.on_slot_clock_change(changed, &mut clock).await, None);
-        checked.push(h.node.leadership.last_slot.expect("a slot was checked"));
+    let (to_run_loop, mut blocks) = tokio::sync::mpsc::channel(4);
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let task = ForgeTask {
+        forger: h.node.new_forger(),
+        clock: clock.slot_rx.clone(),
+        blocks: to_run_loop,
+        shutdown,
+    };
+    tokio::spawn(task.run());
+    // No block of ours is taken.
+    tokio::spawn(async move { while blocks.recv().await.is_some() {} });
+
+    // The node starts in a slot, or just before one.
+    clock.slot_rx.changed().await.expect("the clock runs");
+    let first = match *clock.slot_rx.borrow_and_update() {
+        SlotSignal::Slot(slot, None) => slot.0 + 1,
+        SlotSignal::Slot(slot, Some(_)) => slot.0,
+        ref other => panic!("{other:?}"),
+    };
+    let begun = || match *clock.slot_rx.borrow() {
+        SlotSignal::Slot(slot, _) => slot.0 + 1 - first,
+        ref other => panic!("{other:?}"),
+    };
+    while leader_checks(&h) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let without: u64 = checked.windows(2).map(|w| w[1] - w[0] - 1).sum();
-    assert!(without >= 1, "control: the loop was busy: {checked:?}");
-    assert_eq!(missed(&h), without, "{checked:?}");
-    // The clock started in the first slot; its check was not late.
-    if checked[0] == tip + 1 {
-        assert_delays_recorded(&h, 2);
-    }
+    assert_eq!(missed(&h), 0, "control");
+    let db = h.node.chain_db.write().await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    drop(db);
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let (checks, missed) = (leader_checks(&h), missed(&h));
+    let begun = begun();
+    assert!(missed >= 1, "{missed} of {begun}");
+    // The newest may have begun just now.
+    assert!(
+        (begun - 1..=begun).contains(&(checks + missed)),
+        "{checks} + {missed} of {begun}"
+    );
 }
 
 /// While the chain is too far behind no check is due, so none is missed.
@@ -201,7 +235,11 @@ async fn slots_in_which_no_check_was_due_are_not_missed() {
     let too_far = tip + 1 + 2 * STABILITY_WINDOW;
     h.node.try_forge_block_at(SlotNo(too_far)).await;
     h.node.try_forge_block_at(SlotNo(tip + 50)).await;
-    assert_eq!(h.node.leadership.last_slot, Some(tip + 50), "control");
+    assert_eq!(
+        h.node.forger().leadership.last_slot,
+        Some(tip + 50),
+        "control"
+    );
     assert_eq!(missed(&h), 0);
 
     h.node.try_forge_block_at(SlotNo(tip + 60)).await;

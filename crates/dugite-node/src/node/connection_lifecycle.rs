@@ -1694,7 +1694,7 @@ pub struct ConnectionLifecycleManager {
     candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
 
     /// Channel for BlockFetch tasks to send downloaded blocks to the main run loop.
-    fetched_blocks_tx: mpsc::Sender<FetchedBlock>,
+    fetched_blocks_tx: mpsc::Sender<crate::node::forge_task::ToApply>,
 
     /// Shared ChainDB — protocol tasks read chain state for intersection finding.
     chain_db: Arc<SharedChainDb>,
@@ -2017,7 +2017,7 @@ impl ConnectionLifecycleManager {
         peer_sharing: bool,
         connect_timeout: Duration,
         candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
-        fetched_blocks_tx: mpsc::Sender<FetchedBlock>,
+        fetched_blocks_tx: mpsc::Sender<crate::node::forge_task::ToApply>,
         chain_db: Arc<SharedChainDb>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
         ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
@@ -8445,7 +8445,7 @@ pub(crate) mod tests {
         // Not the first block again, which waits to be stored.
         assert_eq!(fast.asked_for().await, Some((40, 40)));
         assert!(!mid.asked_already() && !slow.asked_already());
-        assert_eq!(fetched.recv().await.unwrap().peer, slow.addr);
+        assert_eq!(fetched.recv().await.unwrap().fetched().peer, slow.addr);
     }
 
     /// A block that one peer delivered is not fetched from the others while it waits to
@@ -8472,7 +8472,7 @@ pub(crate) mod tests {
             MsgBatchDone,
         ])
         .await;
-        let waits = fetched.recv().await.unwrap();
+        let waits = fetched.recv().await.unwrap().fetched();
         assert_eq!(mid.asked_for().await, None);
         assert!(!fast.asked_already() && !slow.asked_already());
 
@@ -9198,7 +9198,7 @@ pub(crate) mod tests {
     /// preprod Byron era included.
     pub(crate) fn take_fetched_blocks(
         lc: &mut ConnectionLifecycleManager,
-    ) -> mpsc::Receiver<FetchedBlock> {
+    ) -> mpsc::Receiver<crate::node::forge_task::ToApply> {
         let (tx, rx) = mpsc::channel(4);
         lc.fetched_blocks_tx = tx;
         lc.byron_epoch_length = 21_600;
@@ -9442,7 +9442,7 @@ pub(crate) mod tests {
     /// Give the blocks that the BlockFetch workers download to the test.
     pub(crate) fn set_fetched_blocks_tx(
         lc: &mut ConnectionLifecycleManager,
-        tx: mpsc::Sender<FetchedBlock>,
+        tx: mpsc::Sender<crate::node::forge_task::ToApply>,
     ) {
         lc.fetched_blocks_tx = tx;
     }
@@ -9594,7 +9594,7 @@ pub(crate) mod tests {
     ) -> (
         ConnectionLifecycleManager,
         mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
-        mpsc::Receiver<FetchedBlock>,
+        mpsc::Receiver<crate::node::forge_task::ToApply>,
     ) {
         let (mut lc, failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
         lc.chain_db = node.chain_db.clone();

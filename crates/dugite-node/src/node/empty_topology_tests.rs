@@ -147,9 +147,11 @@ fn a_producer_with_an_empty_topology_forges() {
             let metrics = metrics.clone();
             move || metrics.leader_checks_total.load(Ordering::Relaxed) - checks_before
         };
+        h.node.wall_clock_slot_for_test = Some(tip + 1);
+        let steps = Arc::new(AtomicU64::new(0));
         h.node.slot_clock_now_for_test = Some(Box::new({
-            let checks = checks.clone();
-            move || origin + chrono::Duration::seconds(checks().min(FORGE_SLOTS - 1) as i64)
+            let steps = steps.clone();
+            move || origin + chrono::Duration::seconds(steps.load(Ordering::SeqCst) as i64)
         }));
         let rx = h.node.ledger_tip_slot_tx.subscribe();
 
@@ -157,14 +159,20 @@ fn a_producer_with_an_empty_topology_forges() {
         // check has run for every slot without one. The node publishes the tip
         // before it counts the block as forged, and `run` is dropped when this
         // returns, so wait for both.
+        //
+        // The clock moves on when its slot has been checked. The slot in which the node finds
+        // itself at its start is not: there it moves on after a while.
         let observe = async {
+            let (mut before, mut moved) = (0, std::time::Instant::now());
             loop {
-                let now = rx.borrow().map_or(0, |slot| slot.0);
-                if now <= tip {
-                    if checks() >= FORGE_SLOTS {
+                if checks() > before || moved.elapsed() > Duration::from_secs(1) {
+                    (before, moved) = (checks(), std::time::Instant::now());
+                    if steps.fetch_add(1, Ordering::SeqCst) + 1 >= FORGE_SLOTS {
                         return None;
                     }
-                } else if metrics.blocks_forged.load(Ordering::Relaxed) > forged_before {
+                }
+                let now = rx.borrow().map_or(0, |slot| slot.0);
+                if now > tip && metrics.blocks_forged.load(Ordering::Relaxed) > forged_before {
                     return Some(now);
                 }
                 tokio::time::sleep(POLL).await;
