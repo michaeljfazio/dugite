@@ -161,12 +161,32 @@ impl ForgingSession<'_> {
     }
 }
 
-/// The three credential files named on the command line.
+/// The credential files named on the command line.
 #[derive(Clone, Debug)]
 pub(crate) struct CredentialPaths {
     pub(crate) vrf: PathBuf,
     pub(crate) kes: PathBuf,
     pub(crate) opcert: PathBuf,
+    /// Optional: a pool without it does not vote on endorser blocks.
+    pub(crate) bls: Option<PathBuf>,
+}
+
+impl CredentialPaths {
+    pub(crate) fn load(&self) -> Result<BlockProducerCredentials> {
+        BlockProducerCredentials::load(&self.vrf, &self.kes, &self.opcert, self.bls.as_deref())
+    }
+}
+
+/// The hashes of the public keys, by which an operator can tell which keys are in use.
+pub(crate) fn log_voting_keys(credentials: &BlockProducerCredentials) {
+    if !credentials.voting_keys.is_empty() {
+        let keys = &credentials.voting_keys;
+        info!(
+            count = keys.len(),
+            ?keys,
+            "BLS keys to vote on endorser blocks with"
+        );
+    }
 }
 
 /// The outcome of one reload, cardano-node's three traces.
@@ -206,7 +226,7 @@ impl ForgingReloader {
             Ok(credentials) => credentials,
             Err(e) => match e.downcast_ref::<CredentialFileMissing>() {
                 Some(missing) => {
-                    info!(file = %missing.0.display(), "Forging credential file not found");
+                    info!(file = %missing.0.display(), "Forging credential file not found or not readable");
                     None
                 }
                 None => {
@@ -236,6 +256,7 @@ impl ForgingReloader {
             self.max_kes_evolutions,
         );
         warn_if_initiator_only(self.config.diffusion_mode);
+        log_voting_keys(&credentials);
         let (pool, opcert_seq, kes_period) = (
             credentials.pool_id,
             credentials.opcert_sequence,
@@ -259,11 +280,7 @@ impl ForgingReloader {
     /// checkpoints file.
     fn read_protocol_files(&self) -> Result<Option<BlockProducerCredentials>> {
         reread_genesis_files(&self.config, &self.config_dir)?;
-        let credentials = self
-            .paths
-            .as_ref()
-            .map(|p| BlockProducerCredentials::load(&p.vrf, &p.kes, &p.opcert))
-            .transpose()?;
+        let credentials = self.paths.as_ref().map(CredentialPaths::load).transpose()?;
         // Not used, as the genesis files are not: the node keeps those it
         // started with.
         crate::checkpoints::load_configured(

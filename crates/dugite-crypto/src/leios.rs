@@ -283,6 +283,44 @@ pub fn sign(secret: &[u8], message: &[u8]) -> Option<[u8; 48]> {
     Some(secret.sign(message, SIGNATURE_DST, &[]).compress())
 }
 
+/// A key that a pool votes with (`BlsSigningKey`). `Debug` shows the hash of its public key only.
+pub struct VotingKey {
+    secret: zeroize::Zeroizing<[u8; 32]>,
+    public_key: [u8; 192],
+}
+
+impl VotingKey {
+    /// The `type` of the text envelope of such a key.
+    pub const ENVELOPE_TYPE: &'static str =
+        "BlsSigningKey_bls12-381-BLS-Signature-Minimal-Signature-Size";
+
+    /// `None` unless `secret` is 32 bytes, big-endian, above 0 and below the order of the group.
+    /// (cardano-node reduces a larger number; no tool makes such a key.)
+    pub fn from_secret(secret: &[u8]) -> Option<Self> {
+        let key = blst::min_sig::SecretKey::from_bytes(secret).ok()?;
+        Some(Self {
+            secret: zeroize::Zeroizing::new(secret.try_into().ok()?),
+            public_key: key.sk_to_pk().serialize(),
+        })
+    }
+
+    /// The uncompressed public key, as a pool registers it.
+    pub fn public_key(&self) -> &[u8; 192] {
+        &self.public_key
+    }
+
+    /// The compressed signature of `message`.
+    pub fn sign(&self, message: &[u8]) -> [u8; 48] {
+        sign(&self.secret[..], message).expect("the secret key was read before")
+    }
+}
+
+impl std::fmt::Debug for VotingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VotingKey({})", hash_public_key(&self.public_key))
+    }
+}
+
 /// `genKeyDSIGN`: the secret key derived from a seed of 32 bytes or more.
 pub fn secret_of_seed(seed: &[u8]) -> [u8; 32] {
     blst::min_sig::SecretKey::key_gen(seed, &[])

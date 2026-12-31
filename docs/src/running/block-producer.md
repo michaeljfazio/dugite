@@ -149,7 +149,7 @@ Only the start makes this check. A `SIGHUP` that re-reads the credential files d
 
 > **The role of a node is fixed when it starts.** As in cardano-node, a node started with the three credential options is a block producer for the `PeerSharing` default (off) and for the topology notices, whether or not it forges, and a `SIGHUP` that starts or stops forging changes neither. A node started without them is a relay: no `SIGHUP` makes it forge, and it shares its peers by default. So start a node that is to be a producer with its key files, or restart it once with them.
 
-As in cardano-node, every `SIGHUP` re-reads the three credential files from the paths given on the command line:
+As in cardano-node, every `SIGHUP` re-reads the credential files, the BLS key file among them if there is one, from the paths given on the command line:
 
 | Credential files at the SIGHUP | Result |
 |--------------------------------|--------|
@@ -161,7 +161,9 @@ To demote a producer, move, rename or delete one of the files, send `SIGHUP`, an
 
 `dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. A block of its own that the node refuses, or cannot store, is an `ERROR` in the log and counts in `dugite_forge_failures_total`; the node goes on with the next slot. The blocks that its own header or ledger rules refused also count in `dugite_forged_blocks_refused_total`, apart from the headers of peers.
 
-An optional fourth flag, `--shelley-cold-key <FILE>`, points at the cold *signing* key and is used only to derive the pool ID for logging and the `dugite_pool_id_info` metric. It is not required for forging — and on a properly secured setup the cold key lives on an air-gapped machine, so most operators leave it unset.
+From the Dijkstra era on a pool can vote on endorser blocks. Give the node the pool's BLS signing key with `--shelley-bls-key <FILE>`, and register its public key with the pool. The file has the text envelope that `cardano-cli node key-gen-BLS` writes, or a JSON array of several. While you replace a key, give both: the registration of the new one takes effect at an epoch boundary, and the node votes with each key that has a seat. The node does not check the permissions of this file, as cardano-node does not. Protect it like the KES key. A `SIGHUP` disables forging if the file cannot be read, whatever the reason.
+
+Another optional flag, `--shelley-cold-key <FILE>`, points at the cold *signing* key and is used only to derive the pool ID for logging and the `dugite_pool_id_info` metric. It is not required for forging — and on a properly secured setup the cold key lives on an air-gapped machine, so most operators leave it unset.
 
 ## Block Producer Topology
 

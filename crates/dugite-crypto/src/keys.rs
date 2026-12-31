@@ -164,7 +164,8 @@ pub struct TextEnvelope {
     pub type_: String,
     pub description: String,
     #[serde(rename = "cborHex")]
-    pub cbor_hex: String,
+    /// Wiped when it is dropped, whoever drops it: it may be a signing key.
+    pub cbor_hex: zeroize::Zeroizing<String>,
 }
 
 impl TextEnvelope {
@@ -173,7 +174,7 @@ impl TextEnvelope {
         TextEnvelope {
             type_: "PaymentSigningKeyShelley_ed25519".to_string(),
             description: "Payment Signing Key".to_string(),
-            cbor_hex: hex::encode(cbor_bytes),
+            cbor_hex: hex::encode(cbor_bytes).into(),
         }
     }
 
@@ -182,7 +183,7 @@ impl TextEnvelope {
         TextEnvelope {
             type_: "PaymentVerificationKeyShelley_ed25519".to_string(),
             description: "Payment Verification Key".to_string(),
-            cbor_hex: hex::encode(cbor_bytes),
+            cbor_hex: hex::encode(cbor_bytes).into(),
         }
     }
 
@@ -191,7 +192,7 @@ impl TextEnvelope {
         TextEnvelope {
             type_: "StakeSigningKeyShelley_ed25519".to_string(),
             description: "Stake Signing Key".to_string(),
-            cbor_hex: hex::encode(cbor_bytes),
+            cbor_hex: hex::encode(cbor_bytes).into(),
         }
     }
 
@@ -200,7 +201,7 @@ impl TextEnvelope {
         TextEnvelope {
             type_: "StakeVerificationKeyShelley_ed25519".to_string(),
             description: "Stake Verification Key".to_string(),
-            cbor_hex: hex::encode(cbor_bytes),
+            cbor_hex: hex::encode(cbor_bytes).into(),
         }
     }
 }
@@ -228,6 +229,10 @@ impl TextEnvelope {
     /// The error says where the text is wrong and never repeats any of it: the file may hold a
     /// signing key, and serde_json's own text quotes the value that it did not expect.
     pub fn from_json(text: &str) -> Result<Self, String> {
+        Self::parse(text)
+    }
+
+    fn parse<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
         serde_json::from_str(text).map_err(|e| {
             let problem = if e.is_data() {
                 "not an object with the strings type, description and cborHex"
@@ -238,18 +243,37 @@ impl TextEnvelope {
         })
     }
 
+    /// The envelopes of a file that has one, or an array of them (`readBlsSigningKeys`,
+    /// cardano-node 12.0.1 `Protocol/Shelley.hs`).
+    pub fn several_from_file(path: &std::path::Path) -> Result<Vec<Self>, TextEnvelopeError> {
+        let file = path.display().to_string();
+        let content = match std::fs::read(path) {
+            Ok(content) => zeroize::Zeroizing::new(content),
+            Err(source) => return Err(TextEnvelopeError::Io { path: file, source }),
+        };
+        let parsed = match std::str::from_utf8(&content) {
+            Err(_) => Err("not UTF-8".to_string()),
+            Ok(text) if text.trim_start().starts_with('[') => Self::parse(text),
+            Ok(text) => Self::parse(text).map(|envelope| vec![envelope]),
+        };
+        parsed.map_err(|problem| TextEnvelopeError::Json {
+            path: file,
+            problem,
+        })
+    }
+
     /// Decode the `cborHex` field and unwrap the outer CBOR byte string header,
     /// returning the raw payload bytes.
     pub fn raw_cbor_bytes(&self) -> Result<Vec<u8>, TextEnvelopeError> {
-        let cbor = hex::decode(&self.cbor_hex).map_err(|_| TextEnvelopeError::Hex)?;
+        let cbor = hex::decode(self.cbor_hex.as_str()).map_err(|_| TextEnvelopeError::Hex)?;
         Ok(unwrap_cbor_bytestring(&cbor).to_vec())
     }
 
     /// [`Self::raw_cbor_bytes`] of an envelope that holds a secret: every copy of it made on
-    /// the way is overwritten, the text of the envelope included.
+    /// the way is overwritten, the text of the envelope included (as it is for one that is not read).
     pub fn into_secret_bytes(self) -> Result<zeroize::Zeroizing<Vec<u8>>, TextEnvelopeError> {
         use zeroize::Zeroizing;
-        let text = Zeroizing::new(self.cbor_hex);
+        let text = self.cbor_hex;
         let mut cbor = Zeroizing::new(vec![0; text.len() / 2]);
         hex::decode_to_slice(text.as_str(), &mut cbor[..]).map_err(|_| TextEnvelopeError::Hex)?;
         Ok(Zeroizing::new(unwrap_cbor_bytestring(&cbor).to_vec()))
@@ -438,7 +462,7 @@ mod small_order_tests {
         let envelope = TextEnvelope {
             type_: String::new(),
             description: String::new(),
-            cbor_hex: "zz".to_owned(),
+            cbor_hex: "zz".to_owned().into(),
         };
         let error = envelope.raw_cbor_bytes().unwrap_err();
         assert!(!format!("{error} {error:?}").contains('z'), "{error:?}");

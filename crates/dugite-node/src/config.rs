@@ -873,13 +873,11 @@ pub enum NodeRole {
 }
 
 impl NodeRole {
-    /// The role `POM.hs` `makeNodeConfiguration` (L867-872) picks from the protocol files.
-    pub fn from_protocol_files(
-        kes_key: Option<&Path>,
-        vrf_key: Option<&Path>,
-        operational_certificate: Option<&Path>,
-    ) -> Self {
-        if kes_key.is_some() || vrf_key.is_some() || operational_certificate.is_some() {
+    /// The role `POM.hs` `makeNodeConfiguration` (L867-872) picks from the protocol files: the
+    /// KES key, the VRF key, the operational certificate and, in 12.0.1, the BLS key
+    /// (cardano-config `Configuration.hs` L603).
+    pub fn from_protocol_files(files: [Option<&Path>; 4]) -> Self {
+        if files.iter().any(Option::is_some) {
             NodeRole::BlockProducer
         } else {
             NodeRole::Relay
@@ -906,17 +904,8 @@ impl NodeConfig {
     /// The configuration read the way `run_node` reads it: the node's role is recorded from
     /// its protocol-file arguments first (so this read and every later one, the SIGHUP reload
     /// included, give a producer a producer's peer-target defaults), then the file is loaded.
-    pub fn load_for_startup(
-        path: &Path,
-        kes_key: Option<&Path>,
-        vrf_key: Option<&Path>,
-        operational_certificate: Option<&Path>,
-    ) -> Result<Self> {
-        set_node_role(NodeRole::from_protocol_files(
-            kes_key,
-            vrf_key,
-            operational_certificate,
-        ));
+    pub fn load_for_startup(path: &Path, protocol_files: [Option<&Path>; 4]) -> Result<Self> {
+        set_node_role(NodeRole::from_protocol_files(protocol_files));
         Self::load(path)
     }
 }
@@ -3466,21 +3455,12 @@ DijkstraGenesisHash = "ee"
     #[test]
     fn any_protocol_file_makes_a_block_producer() {
         let f = Some(Path::new("k"));
-        assert_eq!(
-            NodeRole::from_protocol_files(None, None, None),
-            NodeRole::Relay
-        );
-        assert_eq!(
-            NodeRole::from_protocol_files(f, None, None),
-            NodeRole::BlockProducer
-        );
-        assert_eq!(
-            NodeRole::from_protocol_files(None, f, None),
-            NodeRole::BlockProducer
-        );
-        assert_eq!(
-            NodeRole::from_protocol_files(None, None, f),
-            NodeRole::BlockProducer
-        );
+        assert_eq!(NodeRole::from_protocol_files([None; 4]), NodeRole::Relay);
+        for i in 0..4 {
+            let mut files = [None; 4];
+            files[i] = f;
+            let role = NodeRole::from_protocol_files(files);
+            assert_eq!(role, NodeRole::BlockProducer);
+        }
     }
 }

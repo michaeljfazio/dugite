@@ -1335,6 +1335,8 @@ pub struct NodeArgs {
     pub shelley_vrf_key: Option<PathBuf>,
     /// Path to operational certificate (enables block production)
     pub shelley_operational_certificate: Option<PathBuf>,
+    /// Path to the BLS signing key or keys (enables voting on endorser blocks)
+    pub shelley_bls_key: Option<PathBuf>,
     /// Path to cold signing key (accepted for cardano-node compatibility)
     pub _shelley_cold_key: Option<PathBuf>,
     /// UTxO RPC server configuration (None = disabled) — issue #672.
@@ -4083,6 +4085,13 @@ impl Node {
 
         let block_producer = if provided.is_empty() {
             info!("Relay-only mode (no block producer keys)");
+            if args.shelley_bls_key.is_some() {
+                warn!(
+                    "--shelley-bls-key has no effect without --shelley-kes-key, \
+                     --shelley-vrf-key and --shelley-operational-certificate: \
+                     this node does not vote on endorser blocks"
+                );
+            }
             None
         } else if !missing.is_empty() {
             return Err(anyhow::anyhow!(
@@ -4105,14 +4114,19 @@ impl Node {
                 .ok_or_else(|| {
                     anyhow::anyhow!("Operational certificate path required for block production")
                 })?;
-            let creds =
-                crate::forge::BlockProducerCredentials::load(vrf_path, kes_path, opcert_path)
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "Failed to load block producer credentials: {e}. \
+            let creds = crate::forge::BlockProducerCredentials::load(
+                vrf_path,
+                kes_path,
+                opcert_path,
+                args.shelley_bls_key.as_deref(),
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to load block producer credentials: {e:#}. \
                      Check that the key files and operational certificate are valid."
-                        )
-                    })?;
+                )
+            })?;
+            forging_control::log_voting_keys(&creds);
             info!(
                 pool = %creds.pool_id,
                 opcert_seq = creds.opcert_sequence,
@@ -4157,6 +4171,7 @@ impl Node {
                 vrf: vrf.clone(),
                 kes: kes.clone(),
                 opcert: opcert.clone(),
+                bls: args.shelley_bls_key.clone(),
             }),
             _ => None,
         };

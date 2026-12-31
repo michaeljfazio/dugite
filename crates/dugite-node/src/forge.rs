@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use dugite_crypto::kes::KesHotKey;
-use dugite_crypto::keys::TextEnvelope;
+use dugite_crypto::keys::{TextEnvelope, TextEnvelopeError};
+use dugite_crypto::leios::VotingKey;
 use dugite_primitives::block::{
     Block, BlockHeader, DijkstraBlockCerts, OperationalCert, ProtocolVersion, VrfOutput,
 };
@@ -31,6 +32,8 @@ pub struct BlockProducerCredentials {
     pub opcert_sigma: Vec<u8>,
     /// Pool ID (hash of cold verification key)
     pub pool_id: Hash28,
+    /// The keys to vote on endorser blocks with. A pool without any does not vote.
+    pub voting_keys: Vec<VotingKey>,
 }
 
 /// A forging credential file is not there: cardano-api's `FileDoesNotExistError`,
@@ -41,7 +44,7 @@ pub struct CredentialFileMissing(pub std::path::PathBuf);
 
 impl std::fmt::Display for CredentialFileMissing {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "file not found: {}", self.0.display())
+        write!(f, "file not found or not readable: {}", self.0.display())
     }
 }
 
@@ -87,6 +90,31 @@ pub fn check_vrf_key_permissions(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `readBlsSigningKeys` (cardano-node 12.0.1 `Protocol/Shelley.hs`): the file has one text
+/// envelope, or an array of them, for a key that is being replaced beside its successor.
+///
+/// A file that cannot be read, for whatever reason, counts as one that is not there
+/// (`CredentialsReadError`, `Run.hs` `wasFileRemovedFromScope`). As for the KES key, there is no
+/// check of the file's permissions (`checkVRFFilePermissions` is for the VRF key alone).
+fn read_voting_keys(path: &Path) -> Result<Vec<VotingKey>> {
+    let file = path.display();
+    let envelopes = TextEnvelope::several_from_file(path).map_err(|e| match e {
+        TextEnvelopeError::Io { .. } => {
+            anyhow::Error::new(e).context(CredentialFileMissing(path.to_path_buf()))
+        }
+        _ => e.into(),
+    })?;
+    let keys = envelopes.into_iter().enumerate().map(|(i, envelope)| {
+        let read = || -> Result<VotingKey> {
+            envelope.expect_type(VotingKey::ENVELOPE_TYPE)?;
+            VotingKey::from_secret(&envelope.into_secret_bytes()?)
+                .context("cborHex is no BLS12-381 secret key")
+        };
+        read().with_context(|| format!("Key {i} of the BLS signing key file {file}"))
+    });
+    keys.collect()
+}
+
 /// `readFileTextEnvelope`: [`CredentialFileMissing`] unless `path` is an existing
 /// file (a directory, or a path that cannot be examined, is not one), then the
 /// envelope.
@@ -104,11 +132,16 @@ impl BlockProducerCredentials {
     /// as a second CBOR element), matching cardano-node behavior. The cold signing
     /// key is NOT needed at runtime.
     ///
-    /// The files are read in cardano-node's order, VRF key, certificate, KES key
+    /// The files are read in cardano-node's order, VRF key, BLS keys, certificate, KES key
     /// (`readLeaderCredentialsSingleton`, `opCertKesKeyCheck`, cardano-node
-    /// 11.2.4 `Protocol/Shelley.hs`): the first failure is the one reported, and
+    /// 12.0.1 `Protocol/Shelley.hs`): the first failure is the one reported, and
     /// a SIGHUP acts on which one it was.
-    pub fn load(vrf_skey_path: &Path, kes_skey_path: &Path, opcert_path: &Path) -> Result<Self> {
+    pub fn load(
+        vrf_skey_path: &Path,
+        kes_skey_path: &Path,
+        opcert_path: &Path,
+        bls_skey_path: Option<&Path>,
+    ) -> Result<Self> {
         // Load VRF signing key via text envelope.
         let vrf_env = read_credential_envelope(vrf_skey_path)
             .with_context(|| format!("Failed to read VRF skey: {}", vrf_skey_path.display()))?;
@@ -120,7 +153,7 @@ impl BlockProducerCredentials {
                     vrf_env.type_
                 )
             })?;
-        let vrf_key_bytes = vrf_env.raw_cbor_bytes()?;
+        let vrf_key_bytes = vrf_env.into_secret_bytes()?;
         // cardano-node generates 64-byte VRF secret key files: the first 32 bytes are
         // the secret seed (scalar) and the last 32 bytes are the public key.  Both 32-byte
         // (seed-only) and 64-byte (expanded) formats are accepted for compatibility with
@@ -139,6 +172,8 @@ impl BlockProducerCredentials {
         // Derive VRF public key from secret key
         let vrf_keypair = dugite_crypto::vrf::generate_vrf_keypair_from_secret(&vrf_skey);
         let vrf_vkey = vrf_keypair.public_key;
+
+        let voting_keys = bls_skey_path.map(read_voting_keys).transpose()?;
 
         // Load operational certificate via text envelope.
         // Opcert CBOR format: ([kes_vkey, sequence, kes_period, sigma], cold_vkey)
@@ -287,6 +322,7 @@ impl BlockProducerCredentials {
             opcert_kes_period,
             opcert_sigma,
             pool_id,
+            voting_keys: voting_keys.unwrap_or_default(),
         })
     }
 }
@@ -652,6 +688,7 @@ mod tests {
             opcert_kes_period: 0,
             opcert_sigma: vec![0u8; 64],
             pool_id: dugite_primitives::hash::blake2b_224(&cold_vkey),
+            voting_keys: Vec::new(),
         }
     }
 
@@ -678,6 +715,7 @@ mod tests {
             opcert_kes_period: 0,
             opcert_sigma: vec![0u8; 64],
             pool_id: dugite_primitives::hash::blake2b_224(&cold_vkey),
+            voting_keys: Vec::new(),
         }
     }
 
@@ -880,6 +918,68 @@ mod tests {
         (f, cbor_hex)
     }
 
+    /// Made by cardano-cli 12.0.1 `node key-gen-BLS`, for a test network that is gone.
+    const BLS_KEY: &str = r#"{
+        "type": "BlsSigningKey_bls12-381-BLS-Signature-Minimal-Signature-Size",
+        "description": "BLS12-381 signing key",
+        "cborHex": "58201253a4e9b63bc5b221d4da3bae52acefed15e9a16ac7dfe5fbe6b603e461868b"
+    }"#;
+    /// Blake2b-256 of the public key in the .vkey file that it wrote with it.
+    const BLS_KEY_HASH: &str = "28a0d5d924f4243eabd3c56b393db4f14c80344b1fc53d38e043ebdaf1b3af56";
+
+    fn voting_keys(content: &[u8]) -> anyhow::Result<Vec<VotingKey>> {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        read_voting_keys(file.path())
+    }
+
+    /// `readBlsSigningKeys`: one envelope, or an array of any length, in its order.
+    #[test]
+    fn a_bls_key_file_has_one_key_or_an_array() {
+        let hashes = |content: &str| -> Vec<String> {
+            let keys = voting_keys(content.as_bytes()).expect("the file is good");
+            let hash = |key: &VotingKey| dugite_crypto::leios::hash_public_key(key.public_key());
+            keys.iter().map(|key| hash(key).to_hex()).collect()
+        };
+        let other = BLS_KEY.replace("58201253", "58200253");
+        assert_eq!(hashes(BLS_KEY), [BLS_KEY_HASH]);
+        let two = hashes(&format!(" [{other}, {BLS_KEY}]"));
+        assert_eq!(two[1], BLS_KEY_HASH);
+        assert_ne!(two[0], BLS_KEY_HASH);
+        assert!(hashes("[]").is_empty());
+    }
+
+    /// One bad key refuses the file, and neither the error nor `Debug` shows any part of a key.
+    #[test]
+    fn a_bad_bls_key_file_is_refused_without_showing_it() {
+        let secret = &BLS_KEY[BLS_KEY.find("5820").unwrap()..][..68];
+        let zero = "0".repeat(64);
+        let too_large = "f".repeat(64);
+        let bad = [
+            BLS_KEY.replace("BlsSigningKey", "VrfSigningKey"),
+            BLS_KEY.replace("8b\"", "\""),
+            BLS_KEY.replace("8b\"", "8\""),
+            BLS_KEY.replace("8b\"", "8b00\""),
+            BLS_KEY.replace(&secret[4..], &zero),
+            BLS_KEY.replace(&secret[4..], &too_large),
+            BLS_KEY.replace("\"cborHex\"", "\"cbor\""),
+            BLS_KEY.replace("\"cborHex\": \"", "\"cborHex\": 1"),
+            format!("[{BLS_KEY}, null]"),
+            format!("[{BLS_KEY}"),
+            format!("\"{secret}\""),
+            String::new(),
+        ];
+        for content in bad {
+            let error = voting_keys(content.as_bytes()).expect_err(&content);
+            assert!(error.downcast_ref::<CredentialFileMissing>().is_none());
+            let shown = format!("{error:#} {error:?}");
+            assert!(!shown.contains(&secret[4..12]), "{shown}");
+        }
+        voting_keys(&[0xff, 0xfe]).expect_err("not UTF-8");
+        let key = voting_keys(BLS_KEY.as_bytes()).unwrap().remove(0);
+        assert_eq!(format!("{key:?}"), format!("VotingKey({BLS_KEY_HASH})"));
+    }
+
     /// Build a minimal KES skey JSON envelope containing `raw_key_bytes`.
     fn make_kes_skey_json(raw_key_bytes: &[u8]) -> tempfile::NamedTempFile {
         use std::io::Write;
@@ -940,8 +1040,12 @@ mod tests {
         let kes_file = make_kes_skey_json(&kes_sk_bytes);
         let opcert_file = make_opcert_json(&kes_vkey, &cold_vk);
 
-        let creds =
-            BlockProducerCredentials::load(vrf_file.path(), kes_file.path(), opcert_file.path())?;
+        let creds = BlockProducerCredentials::load(
+            vrf_file.path(),
+            kes_file.path(),
+            opcert_file.path(),
+            None,
+        )?;
         Ok(creds.vrf_skey)
     }
 
@@ -1186,7 +1290,7 @@ mod tests {
         let kes_file = make_kes_skey_json(raw_kes);
         let opcert_file = make_opcert_json(&kes_vkey, &cold_vk);
 
-        BlockProducerCredentials::load(vrf_file.path(), kes_file.path(), opcert_file.path())
+        BlockProducerCredentials::load(vrf_file.path(), kes_file.path(), opcert_file.path(), None)
     }
 
     /// The loaded KES key signs what `key` (612 bytes) signs.
@@ -1282,9 +1386,13 @@ mod tests {
         let kes_file = make_kes_skey_json(&kes_sk_608);
         let opcert_file = make_opcert_json(&kes_vkey, cold_vkey.as_slice().try_into().unwrap());
 
-        let creds =
-            BlockProducerCredentials::load(vrf_file.path(), kes_file.path(), opcert_file.path())
-                .expect("credentials must load from 608-byte KES key");
+        let creds = BlockProducerCredentials::load(
+            vrf_file.path(),
+            kes_file.path(),
+            opcert_file.path(),
+            None,
+        )
+        .expect("credentials must load from 608-byte KES key");
 
         let config = BlockProducerConfig::default();
         let epoch_nonce = Hash32::from_bytes([0x55u8; 32]);
