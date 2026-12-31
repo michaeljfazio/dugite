@@ -186,7 +186,9 @@ shopt -s nullglob
 RELEASE_ASSETS=("${TARBALLS_DIR}"/*.tar.gz "${TARBALLS_DIR}"/*.tar.zst)
 shopt -u nullglob
 
+# Not the latest release: the installation guide downloads the node from releases/latest.
 GH_TOKEN="${GITHUB_TOKEN}" gh release create "${RELEASE_TAG}" \
+    --latest=false \
     --repo "${GH_REPO}" \
     --title "Conformance corpus ${RELEASE_TAG}" \
     --notes "${RELEASE_BODY}" \

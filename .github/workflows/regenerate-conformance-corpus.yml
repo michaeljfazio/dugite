@@ -32,8 +32,9 @@ on:
   push:
     branches:
       - main
+    # Only the pins: they are what changes the vectors. A change of the scripts alone would publish
+    # the same corpus again under a new tag; the weekly run or a dispatch exercises it.
     paths:
-      - "scripts/regenerate-conformance-corpus/**"
       - "tests/conformance/upstream/sources.toml"
 
 permissions:
