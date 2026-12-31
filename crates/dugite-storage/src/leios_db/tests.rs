@@ -695,3 +695,106 @@ fn a_copy_has_every_endorser_block() {
         }
     }
 }
+
+/// Damage in one transaction says nothing about the others, which are read without it.
+#[test]
+fn of_a_final_one_only_what_is_asked_for_is_read() {
+    let eb = example(3, 3, &[40, 90, 7, 60]);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), 0);
+    let all: Vec<(usize, &[u8])> = eb.txs.iter().map(|tx| &tx[..]).enumerate().collect();
+    db.put_body(eb.point, &eb.body).unwrap();
+    db.put_transactions(eb.point, &all).unwrap();
+    db.promote(&[eb.point]).unwrap();
+    db.set_final(SlotNo(4));
+    while db.collect(2).unwrap() > 0 {}
+    let file = dir.path().join("leios/immutable/00000.eb");
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[eb.body.len() + 40] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    let asked = |indices: &[usize]| db.transactions(eb.point, indices);
+    let got = asked(&[0, 2, 3]).unwrap();
+    assert_eq!(got, Some([0, 2, 3].map(|i| eb.txs[i].clone()).to_vec()));
+    assert_eq!(db.body(eb.point), Ok(Some(eb.body.clone())));
+    assert_eq!(asked(&[0, 4]), Ok(None));
+    assert!(matches!(asked(&[0, 1]), Err(EbStoreError::Read(_))));
+}
+
+thread_local! {
+    static BEFORE_A_READ: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Transactions are about to be read for somebody who asked for some of them.
+pub(super) fn before_a_read() {
+    BEFORE_A_READ.with_borrow(|act| act.iter().for_each(|act| act()));
+}
+
+/// A peer can ask for thousands of small ones, which are as many reads.
+#[test]
+fn a_long_read_does_not_hold_up_a_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), 0);
+    let [eb, other] = [3, 5].map(|slot| example(slot, slot as u8, &[40, 90, 7, 60, 9]));
+    eb.put_all(&*db);
+    let _ = db.put_body(other.point, &other.body).unwrap();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (store, tx, seen) = (Arc::clone(&db), other.txs[0].clone(), reads.clone());
+    let store_one = move || {
+        assert!(!store.files.is_locked(), "a store would wait");
+        let put = store.put_transactions(other.point, &[(0, &tx)]);
+        assert_eq!(put, Ok(Progress::Incomplete));
+        seen.set(seen.get() + 1);
+    };
+    BEFORE_A_READ.set(Some(Box::new(store_one)));
+    let got = db.transactions(eb.point, &[0, 2, 4]);
+    BEFORE_A_READ.set(None);
+    assert_eq!(got, Ok(Some([0, 2, 4].map(|i| eb.txs[i].clone()).to_vec())));
+    assert_eq!(reads.get(), 3);
+}
+
+/// It was opened, and then became final or was deleted.
+#[test]
+fn an_open_one_is_read_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), 0);
+    let eb = example(3, 3, &[40, 90, 7]);
+    eb.put_all(&*db);
+    let open = db.files.lock().volatile.open_one(eb.point, &[0, 2]);
+    db.set_final(SlotNo(4));
+    assert_eq!(db.collect(2), Ok(1));
+    assert_eq!(db.transactions(eb.point, &[0, 2]), Ok(None));
+    let got = open.unwrap().transactions(&[0, 2]);
+    assert_eq!(got, Some([0, 2].map(|i| eb.txs[i].clone()).to_vec()));
+}
+
+/// Not a test of anything: prints what a request costs that a peer makes in groups or at once.
+#[test]
+#[ignore = "a measurement"]
+fn the_cost_of_a_request_of_a_final_one() {
+    let eb = example(3, 3, &[6_000; 1_800]);
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_at(
+        dir.path(),
+        Some(0),
+        Limits {
+            bytes: 1 << 30,
+            files: 9,
+        },
+    );
+    let all: Vec<(usize, &[u8])> = eb.txs.iter().map(|tx| &tx[..]).enumerate().collect();
+    db.put_body(eb.point, &eb.body).unwrap();
+    db.put_transactions(eb.point, &all).unwrap();
+    db.promote(&[eb.point]).unwrap();
+    db.set_final(SlotNo(4));
+    while db.collect(2).unwrap() > 0 {}
+    let indices: Vec<usize> = (0..83).map(|i| i * 21).collect();
+    for part in [32, 83] {
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            for part in indices.chunks(part) {
+                db.transactions(eb.point, part).unwrap().unwrap();
+            }
+        }
+        println!("83 of 1800, {part} at a time: {:?}", start.elapsed() / 10);
+    }
+}

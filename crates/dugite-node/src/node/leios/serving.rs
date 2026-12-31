@@ -187,28 +187,26 @@ impl EndorserBlockSource for Stored {
 }
 
 impl LeiosNet {
-    /// In parts, so that a request for a whole endorser block is refused before all of it is in
-    /// memory.
+    /// A request for too much is refused by the sizes in the body, before a transaction is read.
     fn read_transactions(&self, point: LeiosPoint, asked: &Bitmap) -> Result<Vec<Vec<u8>>, String> {
+        let unread = |e: String| format!("{point} could not be read: {e}");
+        let missing = || format!("it asked for transactions of {point} that we do not have");
+        let body = self.store.body(point).map_err(|e| unread(e.to_string()))?;
+        let body = body.ok_or_else(missing)?;
+        let references = dugite_serialization::leios::decode_endorser_block(&body);
+        let references = references.map_err(|e| unread(e.to_string()))?;
         let indices: Vec<usize> = asked.indices().collect();
-        let mut transactions = Vec::with_capacity(indices.len());
-        let mut bytes = 0;
-        for part in indices.chunks(32) {
-            let read = self.store.transactions(point, part);
-            let read = read.map_err(|e| format!("{point} could not be read: {e}"))?;
-            let read = read.ok_or_else(|| {
-                format!("it asked for transactions of {point} that we do not have")
-            })?;
-            bytes += read.iter().map(Vec::len).sum::<usize>();
-            if bytes > TRANSACTIONS_BYTE_LIMIT {
-                return Err(format!(
-                    "it asked for transactions of {point} of more than \
-                     {TRANSACTIONS_BYTE_LIMIT} bytes together"
-                ));
-            }
-            transactions.extend(read);
+        let sizes = indices.iter().map(|&index| references.get(index));
+        let sizes = sizes.map(|reference| Some(reference?.size as usize));
+        let bytes: usize = sizes.sum::<Option<usize>>().ok_or_else(missing)?;
+        if bytes > TRANSACTIONS_BYTE_LIMIT {
+            return Err(format!(
+                "it asked for transactions of {point} of more than \
+                 {TRANSACTIONS_BYTE_LIMIT} bytes together"
+            ));
         }
-        Ok(transactions)
+        let read = self.store.transactions(point, &indices);
+        read.map_err(|e| unread(e.to_string()))?.ok_or_else(missing)
     }
 
     /// The LeiosNotify server, until the client quits.
