@@ -887,7 +887,7 @@ use dugite_network::RollbackAnnouncement;
 use dugite_network::{BlockAnnouncement, TxValidator};
 
 use dugite_mempool::Mempool;
-use dugite_network::{TxIdAndSize, TxSource};
+use dugite_network::{TxIdAndSize, TxSource, TxWindow};
 use dugite_primitives::block::Block;
 use dugite_storage::SharedChainDb;
 
@@ -2590,7 +2590,8 @@ impl ConnectionLifecycleManager {
         let leios_peer = leios.as_ref().map(|(peer, _)| Arc::clone(peer));
         let chainsync_fn = self.make_chainsync_task(addr, number, leios_peer);
         let blockfetch_fn = self.make_blockfetch_task(addr, number);
-        let txsubmission_fn = self.make_txsubmission_task(addr);
+        let window = self.connections[&cid].tx_window();
+        let txsubmission_fn = self.make_txsubmission_task(addr, window);
         let leios = leios.map(|(peer, requests)| self.make_leios_tasks(addr, &peer, requests));
 
         let conn = self.connections.get_mut(&cid).unwrap();
@@ -5545,7 +5546,7 @@ impl ConnectionLifecycleManager {
     /// The TxSubmission2 protocol relays transactions between peers. As the
     /// initiator, we respond to the server's requests for transaction IDs
     /// and transaction bodies from our mempool via `TxSubmissionClient`.
-    fn make_txsubmission_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
+    fn make_txsubmission_task(&self, addr: SocketAddr, window: TxWindow) -> ProtocolTaskFn {
         let mempool = self.mempool.clone();
         let tx_validator = self.tx_validator.clone();
         let clean_end = self.clean_ends.get(&addr).cloned().unwrap_or_default();
@@ -5569,7 +5570,7 @@ impl ConnectionLifecycleManager {
                         debug!(%addr, "txsubmission2 task cancelled (outer guard)");
                         ClientProtocolOutcome::Ended
                     }
-                    result = dugite_network::TxSubmissionClient::run(&mut channel, &source, &clean_end.stop) => {
+                    result = dugite_network::TxSubmissionClient::run(&mut channel, &source, window, &clean_end.stop) => {
                         match result {
                             Ok(()) => {
                                 clean_end.one_is_done();
@@ -10195,7 +10196,7 @@ pub(crate) mod tests {
         );
 
         let cancel = CancellationToken::new();
-        let task_fn = lc.make_txsubmission_task(addr);
+        let task_fn = lc.make_txsubmission_task(addr, TxWindow::OfTheProtocol);
 
         let cancel_clone = cancel.clone();
         let handle = tokio::spawn(task_fn(channel, cancel_clone));
@@ -10246,7 +10247,7 @@ pub(crate) mod tests {
         );
 
         let cancel = CancellationToken::new();
-        let task_fn = lc.make_txsubmission_task(addr);
+        let task_fn = lc.make_txsubmission_task(addr, TxWindow::OfTheProtocol);
 
         let cancel_clone = cancel.clone();
         let handle = tokio::spawn(task_fn(channel, cancel_clone));

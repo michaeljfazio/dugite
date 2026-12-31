@@ -2302,7 +2302,7 @@ pub use protocol::keepalive::client::{KeepAliveClient, DEFAULT_KEEPALIVE_INTERVA
 pub use protocol::keepalive::server::KeepAliveServer;
 pub use protocol::local_state_query::server::QueryHandler;
 pub use protocol::peersharing::client::PeerSharingClient;
-pub use protocol::txsubmission::client::{TxSource, TxSubmissionClient};
+pub use protocol::txsubmission::client::{TxSource, TxSubmissionClient, TxWindow};
 pub use protocol::txsubmission::server::TxSubmissionServer;
 pub use protocol::txsubmission::{TxAdmission, TxIdAndSize};
 
