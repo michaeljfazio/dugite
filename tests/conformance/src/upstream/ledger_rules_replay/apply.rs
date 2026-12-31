@@ -26,10 +26,13 @@
 //! evolution and the tip update. Those are the effects `project::NOT_COMPARED`
 //! excludes or the comparison does not read; nothing here re-implements a rule.
 
+use std::sync::Arc;
+
 use dugite_ledger::plutus::SlotConfig;
 use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::era::Era;
+use dugite_primitives::genesis::DijkstraGenesis;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::time::{BlockNo, SlotNo};
@@ -81,6 +84,10 @@ pub fn import_state(imp: ImpState) -> Result<(LedgerState, Option<u64>), String>
     state.epochs.prev_protocol_params.active_slots_coeff = IMP_ACTIVE_SLOTS_COEFF.clone();
     state.finalise_genesis_derived_windows();
     state.node_network = Some(NetworkId::Testnet);
+    // Haskell runs the NEWEPOCH rule alone, which stays in Conway also when it enacts protocol
+    // version 12. dugite's boundary is the node's: it goes on into Dijkstra, and its translation
+    // needs the genesis of that era, as the node has it. `without_the_translation` takes it back.
+    state.dijkstra_genesis = Some(Arc::new(DijkstraGenesis::shipped_for_tests()));
     state.max_lovelace_supply = IMP_MAX_LOVELACE_SUPPLY;
 
     if kind == RuleKind::NewEpoch {
@@ -259,7 +266,37 @@ pub fn apply_newepoch(mut state: LedgerState, signal_epoch: u64) -> Applied {
     // boundary, which is a verdict on the harness's block and not on the rule.
     let mut b = block(signal_epoch * IMP_EPOCH_LENGTH, vec![]);
     b.era = state.era_due_at_next_boundary();
+    if b.era == Era::Dijkstra {
+        // The block is not part of the rule either. The first one after the fork names version 12
+        // at least (`HeaderProtVerTooLow`, `Dijkstra/Rules/Bbody.hs`).
+        b.header.protocol_version.major = 12;
+        return without_the_translation(run(&mut state, &b));
+    }
     run(&mut state, &b)
+}
+
+/// The state before the translation from Conway to Dijkstra, which is not part of the NEWEPOCH
+/// rule: without the parameters that `upgradeDijkstraPParams` adds (`Dijkstra/PParams.hs`). They
+/// have to be exactly those of the genesis, so nothing else is taken out of the comparison.
+fn without_the_translation(applied: Applied) -> Applied {
+    let Applied::Accepted(mut state) = applied else {
+        return applied;
+    };
+    let genesis = DijkstraGenesis::shipped_for_tests();
+    let epochs = &mut state.epochs;
+    for params in [
+        &mut epochs.protocol_params,
+        &mut epochs.prev_protocol_params,
+    ] {
+        let mut upgraded = params.clone();
+        genesis.upgrade(&mut upgraded);
+        if *params != upgraded {
+            return Applied::Harness("the parameters are not those of the Dijkstra genesis".into());
+        }
+        params.dijkstra = None;
+        params.cost_models.plutus_v4 = None;
+    }
+    Applied::Accepted(state)
 }
 
 fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
