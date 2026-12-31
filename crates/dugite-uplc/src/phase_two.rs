@@ -190,6 +190,17 @@ pub enum ContextError {
     /// `AlonzoContextError (TimeTranslationPastHorizon text)`: the validity interval
     /// ends past the era's safe-zone horizon.
     TimeTranslationPastHorizon { slot: u64, horizon: u64 },
+    /// `BabbageContextError (ByronTxOutInContext source)` of a sub-transaction. That of the top
+    /// level is [`PhaseTwoError::ByronTxOutInContext`].
+    ByronTxOutInContext(TxOutSource),
+    /// `SubTxContextError txId error`: a guard of the top level is shown every sub-transaction,
+    /// and this one has no context.
+    InSubTransaction {
+        /// The id of the sub-transaction.
+        tx_id: [u8; 32],
+        /// Why.
+        error: Box<ContextError>,
+    },
 }
 
 impl std::fmt::Display for ContextError {
@@ -251,6 +262,14 @@ impl std::fmt::Display for ContextError {
                 "V3/V4 ScriptContext: the tx reads what it spends ({}) \
                  (ReferenceInputsNotDisjointFromInputs)",
                 both.join(", ")
+            ),
+            ContextError::ByronTxOutInContext(source) => {
+                write!(f, "{}", PhaseTwoError::ByronTxOutInContext(source.clone()))
+            }
+            ContextError::InSubTransaction { tx_id, error } => write!(
+                f,
+                "sub-transaction {} (SubTxContextError): {error}",
+                hex::encode(tx_id)
             ),
             ContextError::GuardScriptHashesNotSupported => write!(
                 f,
@@ -350,6 +369,31 @@ pub enum PhaseTwoError {
 }
 
 impl PhaseTwoError {
+    /// The refusal to translate the transaction for a script, if that is what this is; else the
+    /// error itself.
+    pub fn into_context_error(self) -> Result<ContextError, Self> {
+        match self {
+            PhaseTwoError::Context(error) => Ok(error),
+            PhaseTwoError::ByronTxOutInContext(source) => {
+                Ok(ContextError::ByronTxOutInContext(source))
+            }
+            PhaseTwoError::TimeTranslationPastHorizon { slot, horizon } => {
+                Ok(ContextError::TimeTranslationPastHorizon { slot, horizon })
+            }
+            PhaseTwoError::InSubTransaction { tx_id, error } => match error.into_context_error() {
+                Ok(error) => Ok(ContextError::InSubTransaction {
+                    tx_id,
+                    error: Box::new(error),
+                }),
+                Err(error) => Err(PhaseTwoError::InSubTransaction {
+                    tx_id,
+                    error: Box::new(error),
+                }),
+            },
+            other => Err(other),
+        }
+    }
+
     /// Whether this is the CEK reporting a bug in dugite-uplc itself
     /// ([`crate::UplcError::Internal`]), which `run_cek` wraps as a
     /// `ScriptEvaluationFailed*`. It says nothing about the script: Haskell has
@@ -600,6 +644,8 @@ struct Collected<'a> {
     redeemers: Vec<Vec<ResolvedRedeemer<'a>>>,
     /// By level.
     caches: Vec<TxInfoCache>,
+    /// The scripts and outputs that every level is resolved against.
+    provided: std::rc::Rc<Provided<'a>>,
 }
 
 /// Gives `run` the redeemers of every level, once the context of each script could be made.
@@ -609,41 +655,8 @@ fn with_collected<R>(
     major_pv: u32,
     run: impl FnOnce(&mut Collected) -> Result<R, PhaseTwoError>,
 ) -> Result<R, PhaseTwoError> {
-    // The levels of a Dijkstra transaction, the top level first: the order of its scripts
-    // (`Dijkstra/Rules/Utxos.hs`).
-    let subs: Vec<Transaction> = if decoded.tx.era >= dugite_primitives::era::Era::Dijkstra {
-        let subs = decoded.tx.body.sub_transactions.iter();
-        subs.map(|sub| sub.as_transaction(decoded.tx.is_valid))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if subs
-        .iter()
-        .chain([&decoded.tx])
-        .all(|level| level.witness_set.redeemers.is_empty())
-    {
-        return run(&mut Collected {
-            levels: Vec::new(),
-            redeemers: Vec::new(),
-            caches: Vec::new(),
-        });
-    }
-    let levels: Vec<&Transaction> = std::iter::once(&decoded.tx).chain(&subs).collect();
-    let provided = std::rc::Rc::new(Provided::new(&decoded.tx, &decoded.utxos));
-    let redeemers: Vec<Vec<ResolvedRedeemer>> = levels
-        .iter()
-        .map(|level| resolve_level(level, std::rc::Rc::clone(&provided), major_pv))
-        .collect::<Result<_, _>>()?;
-
-    // Amortizes the per-language `TxInfo` build across every redeemer of
-    // this tx that shares a language (#838) — see
-    // `crate::eval_redeemer::TxInfoCache`'s doc comment. Without this, a
-    // Plutus-dense tx rebuilds (and re-resolves every OTHER redeemer while
-    // doing so) the same TxInfo once per redeemer, which is O(n²) in the
-    // redeemer count.
-    let mut caches = vec![TxInfoCache::new()];
-    caches.extend((0..subs.len()).map(TxInfoCache::of_sub));
+    let subs = sub_levels(&decoded.tx);
+    let mut collected = Collected::resolve(decoded, &subs, |redeemers| redeemers, major_pv)?;
     // COLLECT every script context BEFORE running any script. Haskell's
     // `collectPlutusScriptsWithContext` builds all `PlutusWithContext` first
     // (`Alonzo/Plutus/Evaluate.hs:142-184`) and `CollectErrors` rejects the tx whatever
@@ -657,60 +670,219 @@ fn with_collected<R>(
     // translation error reported is the FIRST failing script's. `ltiScriptsUsed` follows
     // `getConwayScriptsNeeded` (`Conway/UTxO.hs:67-73`): spending, withdrawing,
     // certifying, minting, voting, proposing, each by ascending redeemer index.
-    for level in 0..levels.len() {
-        let mut collect_order: Vec<&ResolvedRedeemer> = redeemers[level].iter().collect();
-        collect_order.sort_by_key(|r| (collect_purpose_rank(&r.tag), r.index));
-        for r in collect_order {
-            let language = match r.language {
-                ScriptLanguage::PlutusV1 => 1,
-                ScriptLanguage::PlutusV2 => 2,
-                ScriptLanguage::PlutusV3 => 3,
-                ScriptLanguage::PlutusV4 => 4,
-            };
-            if language == 4 {
-                let make = |level: usize, cache: &mut TxInfoCache| {
-                    let redeemers = &redeemers[level];
-                    cache.build_v4(levels[level], redeemers, &provided, slot_config, major_pv)
-                };
-                make(level, &mut caches[level])?;
-                if level == 0 && r.tag == dugite_primitives::transaction::RedeemerTag::Guarding {
-                    let (top, rest) = caches.split_at_mut(1);
-                    for (index, cache) in rest.iter_mut().enumerate() {
-                        make(index + 1, cache).map_err(|error| {
-                            PhaseTwoError::InSubTransaction {
-                                tx_id: subs[index].hash.0,
-                                error: Box::new(error),
-                            }
-                        })?;
-                    }
-                    let infos = rest.iter().filter_map(|cache| cache.v4.as_ref());
-                    let subs: Vec<_> = subs.iter().zip(infos).collect();
-                    top[0].build_top(levels[0], &subs, &r.script_hash, slot_config)?;
-                }
-            } else if level > 0 {
-                return Err(PhaseTwoError::Context(
-                    ContextError::UnsupportedScriptInSubTx {
-                        language,
-                        tx_id: levels[level].hash.to_hex(),
-                    },
-                ));
-            } else {
-                crate::eval_redeemer::collect_redeemer_context(
-                    levels[0],
-                    &decoded.utxos,
-                    r,
-                    slot_config,
-                    &mut caches[0],
-                    major_pv,
-                )?;
-            }
+    for level in 0..collected.levels.len() {
+        let redeemers = &collected.redeemers[level];
+        let mut collect_order: Vec<usize> = (0..redeemers.len()).collect();
+        collect_order
+            .sort_by_key(|&i| (collect_purpose_rank(&redeemers[i].tag), redeemers[i].index));
+        for i in collect_order {
+            collected.make_context(decoded, level, i, slot_config, major_pv)?;
         }
     }
-    run(&mut Collected {
-        levels,
-        redeemers,
-        caches,
-    })
+    run(&mut collected)
+}
+
+/// The sub-transactions of a Dijkstra transaction as transactions of their own.
+fn sub_levels(tx: &Transaction) -> Vec<Transaction> {
+    if tx.era < dugite_primitives::era::Era::Dijkstra {
+        return Vec::new();
+    }
+    let subs = tx.body.sub_transactions.iter();
+    subs.map(|sub| sub.as_transaction(tx.is_valid)).collect()
+}
+
+impl<'a> Collected<'a> {
+    /// The levels, the top level first: the order of its scripts (`Dijkstra/Rules/Utxos.hs`).
+    /// Without a redeemer there are none. `of_a_sub` is given what became of the redeemers of
+    /// each sub-transaction.
+    fn resolve(
+        decoded: &'a DecodedPhaseTwoInputs,
+        subs: &'a [Transaction],
+        of_a_sub: impl Fn(
+            Result<Vec<ResolvedRedeemer<'a>>, PhaseTwoError>,
+        ) -> Result<Vec<ResolvedRedeemer<'a>>, PhaseTwoError>,
+        major_pv: u32,
+    ) -> Result<Self, PhaseTwoError> {
+        let provided = std::rc::Rc::new(Provided::new(&decoded.tx, &decoded.utxos));
+        let mut collected = Collected {
+            levels: Vec::new(),
+            redeemers: Vec::new(),
+            caches: Vec::new(),
+            provided: std::rc::Rc::clone(&provided),
+        };
+        if subs
+            .iter()
+            .chain([&decoded.tx])
+            .all(|level| level.witness_set.redeemers.is_empty())
+        {
+            return Ok(collected);
+        }
+        collected.levels = std::iter::once(&decoded.tx).chain(subs).collect();
+        for (index, level) in collected.levels.iter().enumerate() {
+            let redeemers = resolve_level(level, std::rc::Rc::clone(&provided), major_pv);
+            collected.redeemers.push(if index == 0 {
+                redeemers?
+            } else {
+                of_a_sub(redeemers)?
+            });
+        }
+        // Amortizes the per-language `TxInfo` build across every redeemer of
+        // this tx that shares a language (#838) — see
+        // `crate::eval_redeemer::TxInfoCache`'s doc comment. Without this, a
+        // Plutus-dense tx rebuilds (and re-resolves every OTHER redeemer while
+        // doing so) the same TxInfo once per redeemer, which is O(n²) in the
+        // redeemer count.
+        collected.caches.push(TxInfoCache::new());
+        let caches = (0..subs.len()).map(TxInfoCache::of_sub);
+        collected.caches.extend(caches);
+        Ok(collected)
+    }
+
+    /// Makes what the script of one redeemer of a level is shown.
+    fn make_context(
+        &mut self,
+        decoded: &DecodedPhaseTwoInputs,
+        level: usize,
+        redeemer: usize,
+        slot_config: &SlotConfig,
+        major_pv: u32,
+    ) -> Result<(), PhaseTwoError> {
+        let r = &self.redeemers[level][redeemer];
+        let language = match r.language {
+            ScriptLanguage::PlutusV1 => 1,
+            ScriptLanguage::PlutusV2 => 2,
+            ScriptLanguage::PlutusV3 => 3,
+            ScriptLanguage::PlutusV4 => 4,
+        };
+        if language == 4 {
+            let make = |level: usize, cache: &mut TxInfoCache| {
+                let redeemers = &self.redeemers[level];
+                let provided = &self.provided;
+                cache.build_v4(
+                    self.levels[level],
+                    redeemers,
+                    provided,
+                    slot_config,
+                    major_pv,
+                )
+            };
+            make(level, &mut self.caches[level])?;
+            if level == 0 && r.tag == dugite_primitives::transaction::RedeemerTag::Guarding {
+                let (top, rest) = self.caches.split_at_mut(1);
+                let subs = &self.levels[1..];
+                for (index, cache) in rest.iter_mut().enumerate() {
+                    make(index + 1, cache).map_err(|error| PhaseTwoError::InSubTransaction {
+                        tx_id: subs[index].hash.0,
+                        error: Box::new(error),
+                    })?;
+                }
+                let infos = rest.iter().filter_map(|cache| cache.v4.as_ref());
+                let subs: Vec<_> = subs.iter().copied().zip(infos).collect();
+                top[0].build_top(self.levels[0], &subs, &r.script_hash, slot_config)?;
+            }
+            Ok(())
+        } else if level > 0 {
+            Err(PhaseTwoError::Context(
+                ContextError::UnsupportedScriptInSubTx {
+                    language,
+                    tx_id: self.levels[level].hash.to_hex(),
+                },
+            ))
+        } else {
+            crate::eval_redeemer::collect_redeemer_context(
+                self.levels[0],
+                &decoded.utxos,
+                r,
+                slot_config,
+                &mut self.caches[0],
+                major_pv,
+            )
+        }
+    }
+}
+
+/// What became of one redeemer, as [`evaluate_each_redeemer`] gives it.
+#[derive(Debug)]
+pub struct RedeemerEvaluation {
+    /// The redeemer's purpose.
+    pub tag: dugite_primitives::transaction::RedeemerTag,
+    /// The redeemer's index.
+    pub index: u32,
+    /// What the script used, or why there is no such thing.
+    pub result: Result<ExBudget, PhaseTwoError>,
+    /// The script's trace output.
+    pub logs: Vec<String>,
+}
+
+/// Runs the scripts of the top level's redeemers, each whatever becomes of the others: a report, not
+/// a verdict. So does `evalTxExUnitsWithLogs` (cardano-ledger 12.0.1 `Alonzo/Plutus/Evaluate.hs`
+/// L316-397): the redeemers of the sub-transactions are not run, and matter only for what a guard is
+/// shown. Unlike there, a script may use no more than its redeemer declares.
+///
+/// An error is about all of them: an input that cannot be decoded, a redeemer of the top level that
+/// has no script or purpose.
+pub fn evaluate_each_redeemer(
+    era: Option<dugite_primitives::era::Era>,
+    tx_cbor: &[u8],
+    utxos: &[(Vec<u8>, Vec<u8>)],
+    cost_models_cbor: Option<&[u8]>,
+    max_units: (u64, u64),
+    slot_config: SlotConfig,
+    major_pv: u32,
+) -> Result<Vec<RedeemerEvaluation>, PhaseTwoError> {
+    use dugite_primitives::transaction::RedeemerTag;
+    let decoded = decode_phase_two_inputs(era, tx_cbor, utxos, cost_models_cbor)?;
+    let subs = sub_levels(&decoded.tx);
+    let unresolved = std::cell::RefCell::new(None);
+    let of_a_sub = |redeemers: Result<_, PhaseTwoError>| {
+        Ok(redeemers.unwrap_or_else(|error| {
+            *unresolved.borrow_mut() = Some(error.to_string());
+            Vec::new()
+        }))
+    };
+    let mut collected = Collected::resolve(&decoded, &subs, of_a_sub, major_pv)?;
+    let count = collected.redeemers.first().map_or(0, Vec::len);
+    let units = |value: u64, max: u64| i64::try_from(value.min(max)).unwrap_or(i64::MAX);
+    let mut evaluations = Vec::with_capacity(count);
+    for i in 0..count {
+        let guards = collected.redeemers[0][i].tag == RedeemerTag::Guarding;
+        let made = match &*unresolved.borrow() {
+            // A guard is shown the redeemers of the sub-transactions.
+            Some(why) if guards => Err(PhaseTwoError::Internal(why.clone())),
+            _ => collected.make_context(&decoded, 0, i, &slot_config, major_pv),
+        };
+        let r = &collected.redeemers[0][i];
+        let budget = ExBudget {
+            cpu: units(r.declared_ex_units.1, max_units.0),
+            mem: units(r.declared_ex_units.0, max_units.1),
+        };
+        let outcome = made.and_then(|()| {
+            crate::eval_redeemer::eval_resolved_redeemer(
+                &decoded.tx,
+                &decoded.utxos,
+                r,
+                &slot_config,
+                budget,
+                decoded.cost_models.as_ref(),
+                major_pv,
+                &mut collected.caches[0],
+            )
+        });
+        let (result, logs) = match outcome {
+            Ok(outcome) => (Ok(outcome.consumed), outcome.logs),
+            Err(PhaseTwoError::ScriptEvaluationFailedWithLogs { error, logs }) => {
+                (Err(PhaseTwoError::ScriptEvaluationFailed(error)), logs)
+            }
+            Err(error) => (Err(error), Vec::new()),
+        };
+        evaluations.push(RedeemerEvaluation {
+            tag: r.tag.clone(),
+            index: r.index,
+            result,
+            logs,
+        });
+    }
+    Ok(evaluations)
 }
 
 /// A script's context, as [`script_contexts`] gives it.

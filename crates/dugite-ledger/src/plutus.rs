@@ -769,14 +769,11 @@ fn run_single_phase2_eval(
         Err(dugite_uplc::phase_two::PhaseTwoError::ByronTxOutInContext(source)) => {
             Err(PlutusError::ByronTxOutInContext(source))
         }
-        Err(dugite_uplc::phase_two::PhaseTwoError::Context(c)) => Err(PlutusError::ContextError(c)),
-        Err(dugite_uplc::phase_two::PhaseTwoError::TimeTranslationPastHorizon {
-            slot,
-            horizon,
-        }) => Err(PlutusError::ContextError(
-            dugite_uplc::phase_two::ContextError::TimeTranslationPastHorizon { slot, horizon },
-        )),
         Err(e) => {
+            let e = match e.into_context_error() {
+                Ok(error) => return Err(PlutusError::ContextError(error)),
+                Err(e) => e,
+            };
             let error_msg = match &e {
                 dugite_uplc::phase_two::PhaseTwoError::ScriptEvaluationFailedWithLogs {
                     error,
@@ -915,16 +912,16 @@ pub struct RedeemerReport {
     pub ex_units_cpu: u64,
     pub ex_units_mem: u64,
     pub logs: Vec<String>,
+    /// Why the script fails or cannot be run; the units are 0 then.
+    pub error: Option<String>,
 }
 
-/// Run Phase-2 evaluation and surface per-redeemer reports.
+/// Runs the scripts of a transaction and reports what became of each redeemer.
 ///
-/// Same semantics as [`evaluate_plutus_scripts`] (declared-budget
-/// enforcement, slot-config translation, panic-safe). The only
-/// difference is that this variant exposes the typed
-/// `dugite_uplc::phase_two::RedeemerResult` list back to the caller so
-/// `SubmitService.EvalTx` can populate per-redeemer
-/// `ex_units` / `traces` / `errors` fields on the wire.
+/// The budgets, the slot configuration and a panic are treated as in
+/// [`evaluate_plutus_scripts`], but a script that fails, or that cannot be given a context, does so
+/// in its own report: `SubmitService.EvalTx` fills the per-redeemer `ex_units`, `traces` and
+/// `errors` with them.
 ///
 /// The reports are of the top level's redeemers, as those of cardano-ledger's `evalTxExUnits`: a
 /// report has no place for the sub-transaction of the others.
@@ -958,7 +955,7 @@ pub fn evaluate_plutus_scripts_with_reports(
         safe_zone_horizon_slot: slot_config.safe_zone_horizon_slot,
     };
     let eval_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dugite_uplc::phase_two::eval_phase_two_raw_for_era(
+        dugite_uplc::phase_two::evaluate_each_redeemer(
             Some(tx.era),
             tx_cbor,
             &utxo_pairs,
@@ -966,34 +963,14 @@ pub fn evaluate_plutus_scripts_with_reports(
             max_tx_ex_units,
             dugite_slot_config,
             protocol_major,
-            false,
-            &mut (),
         )
     }));
     let results = match eval_outcome {
-        Ok(Ok(r)) => r,
-        Ok(Err(dugite_uplc::phase_two::PhaseTwoError::ByronTxOutInContext(source))) => {
-            return Err(PlutusError::ByronTxOutInContext(source));
-        }
-        Ok(Err(dugite_uplc::phase_two::PhaseTwoError::Context(c))) => {
-            return Err(PlutusError::ContextError(c));
-        }
-        Ok(Err(dugite_uplc::phase_two::PhaseTwoError::TimeTranslationPastHorizon {
-            slot,
-            horizon,
-        })) => {
-            return Err(PlutusError::ContextError(
-                dugite_uplc::phase_two::ContextError::TimeTranslationPastHorizon { slot, horizon },
-            ));
-        }
+        Ok(Ok(results)) => results,
         Ok(Err(e)) => {
-            // Same partition as `run_single_phase2_eval` (#733/#734).
-            let msg = format!("eval_phase_two_raw error: {e}");
-            return Err(if e.is_script_evaluation_failure() {
-                PlutusError::EvalFailed(msg)
-            } else {
-                PlutusError::CollectError(msg)
-            });
+            return Err(PlutusError::CollectError(format!(
+                "eval_phase_two_raw error: {e}"
+            )));
         }
         Err(payload) => {
             return Err(PlutusError::CollectError(format!(
@@ -1004,13 +981,19 @@ pub fn evaluate_plutus_scripts_with_reports(
     };
     Ok(results
         .into_iter()
-        .filter(|r| r.sub_index.is_none())
-        .map(|r| RedeemerReport {
-            tag: r.tag,
-            index: r.index,
-            ex_units_cpu: r.consumed.cpu.max(0) as u64,
-            ex_units_mem: r.consumed.mem.max(0) as u64,
-            logs: r.logs,
+        .map(|r| {
+            let (used, error) = match r.result {
+                Ok(used) => (used, None),
+                Err(e) => (Default::default(), Some(e.to_string())),
+            };
+            RedeemerReport {
+                tag: r.tag,
+                index: r.index,
+                ex_units_cpu: used.cpu.max(0) as u64,
+                ex_units_mem: used.mem.max(0) as u64,
+                logs: r.logs,
+                error,
+            }
         })
         .collect())
 }

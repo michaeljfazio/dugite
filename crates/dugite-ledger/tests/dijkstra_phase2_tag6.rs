@@ -153,7 +153,7 @@ fn run(native: &[u8], at: Where, runner: Runner) -> Result<(), String> {
                 evaluate_plutus_scripts_with_reports(tx, &utxo, None, budget, &slot_config, 12)
                     .map_err(|e| e.to_string())?;
             assert_eq!(reports.len(), 1, "one redeemer evaluated");
-            Ok(())
+            reports[0].error.clone().map_or(Ok(()), Err)
         }
         Runner::CaptureAndParallel | Runner::CaptureAndPooled => {
             let item = capture_phase2_work_item(0, tx, &utxo, None, budget, slot_config, 12);

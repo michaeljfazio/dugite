@@ -225,8 +225,107 @@ fn redeemer_tag_to_wire(tag: &str) -> Option<u8> {
         "reward" | "rewarding" | "withdrawal" => Some(3),
         "vote" | "voting" => Some(4),
         "propose" | "proposing" => Some(5),
+        "guarding" => Some(6),
         _ => None,
     }
+}
+
+/// A context error with what cardano-node writes of it. The votes, proposals, deposits, intervals
+/// and guards are those of the transaction: the error of the ledger does not carry them.
+/// `None` if the ledger names something that is not there.
+fn context_translation_error(
+    error: &dugite_ledger::validation::ContextError,
+    tx: &Transaction,
+) -> Option<dugite_network::ContextTranslationError> {
+    use dugite_ledger::validation::ContextError as K;
+    use dugite_ledger::validation::TxOutSource;
+    use dugite_network::ContextTranslationError as C;
+    use dugite_primitives::credentials::Credential;
+    use dugite_serialization as cbor;
+    let source = |source: &TxOutSource| match source {
+        TxOutSource::FromInput { tx_id, index } => dugite_network::ContextTxOutSource::FromInput {
+            tx_id: *tx_id,
+            index: *index,
+        },
+        TxOutSource::FromOutput { index } => {
+            dugite_network::ContextTxOutSource::FromOutput { index: *index }
+        }
+    };
+    let body = &tx.body;
+    Some(match error {
+        K::InlineDatumsNotSupported(output) => C::InlineDatumsNotSupported(source(output)),
+        K::VotingProceduresFieldNotSupported => C::VotingProceduresFieldNotSupported {
+            cbor: cbor::encode_voting_procedures(&body.voting_procedures),
+        },
+        K::ProposalProceduresFieldNotSupported => C::ProposalProceduresFieldNotSupported {
+            cbor: cbor::encode_proposal_procedures(&body.proposal_procedures),
+        },
+        K::TreasuryDonationFieldNotSupported(coin) => C::TreasuryDonationFieldNotSupported(*coin),
+        K::CurrentTreasuryFieldNotSupported(coin) => C::CurrentTreasuryFieldNotSupported(*coin),
+        K::TimeTranslationPastHorizon { slot, horizon } => C::TimeTranslationPastHorizon(format!(
+            "PastHorizon: slot {slot} is at or past the horizon {horizon}"
+        )),
+        K::DirectDepositsNotSupported => C::DirectDepositsNotSupported {
+            cbor: cbor::encode_direct_deposits(&body.direct_deposits),
+        },
+        K::AccountBalanceIntervalsNotSupported => C::AccountBalanceIntervalsNotSupported {
+            cbor: cbor::encode_account_balance_intervals(&body.account_balance_intervals),
+        },
+        K::StartingAccountBalanceIntervalsNotSupported => {
+            C::StartingAccountBalanceIntervalsNotSupported {
+                cbor: cbor::encode_account_balance_intervals(
+                    &body.starting_account_balance_intervals,
+                ),
+            }
+        }
+        K::GuardScriptHashesNotSupported => {
+            let mut hashes: Vec<[u8; 28]> = Vec::new();
+            for guard in &body.guards {
+                if let Credential::Script(hash) = guard {
+                    if !hashes.contains(&hash.0) {
+                        hashes.push(hash.0);
+                    }
+                }
+            }
+            C::GuardScriptHashesNotSupported(hashes)
+        }
+        K::RequiredTopLevelGuardsNotSupported => {
+            let mut guards: Vec<&Credential> = body
+                .required_top_level_guards
+                .iter()
+                .map(|g| &g.0)
+                .collect();
+            guards.sort_by(|a, b| a.cmp_ledger(b));
+            guards.dedup();
+            let form = |guard: &Credential| match guard {
+                Credential::VerificationKey(hash) => (0, hash.0),
+                Credential::Script(hash) => (1, hash.0),
+            };
+            C::RequiredTopLevelGuardsNotSupported(guards.into_iter().map(form).collect())
+        }
+        K::PointerPresentInOutput(output) => C::PointerPresentInOutput(source(output)),
+        K::ByronTxOutInContext(output) => C::ByronTxOutInContext(source(output)),
+        K::ReferenceInputsNotDisjointFromInputs(both) => not_disjoint(both)?,
+        K::UnsupportedScriptInSubTx { language, tx_id } => C::UnsupportedScriptInSubTx {
+            language: *language,
+            tx_id: hex::decode(tx_id).ok()?.try_into().ok()?,
+        },
+        K::InSubTransaction { tx_id, error } => C::SubTx {
+            tx_id: *tx_id,
+            error: Box::new(context_translation_error(error, tx)?),
+        },
+    })
+}
+
+/// `both` are inputs as the ledger's errors write them: the id in hex, `#` and the index.
+fn not_disjoint(both: &[String]) -> Option<dugite_network::ContextTranslationError> {
+    let input = |text: &String| {
+        let (id, index) = text.split_once('#')?;
+        Some((hex::decode(id).ok()?.try_into().ok()?, index.parse().ok()?))
+    };
+    let both: Option<Vec<([u8; 32], u32)>> = both.iter().map(input).collect();
+    let both = both.filter(|both| !both.is_empty())?;
+    Some(dugite_network::ContextTranslationError::ReferenceInputsNotDisjointFromInputs(both))
 }
 
 /// #1025: build the full `Vec<TxValidationError>` for a rejected tx,
@@ -461,51 +560,29 @@ pub fn enrich_validation_errors(
     // A V1/V2 context cannot hold votes or proposals, and Haskell's error carries the
     // transaction's OWN `VotingProcedures` / `OSet ProposalProcedure`: they are re-read
     // from the transaction here rather than copied into every ledger error.
+    //
+    // The scripts of a sub-transaction are collected with those of the top level
+    // (`plutusScriptsWithContextDijkstraStAnnTx`, cardano-ledger 12.0.1 `Dijkstra/UTxO.hs`
+    // L310-329), so an error of theirs is not among the failures of the sub-transactions. The
+    // first level with an error gives the only one.
+    let mut told = false;
     for (i, e) in errors.iter().enumerate() {
-        if let VE::Phase2ContextError(c) = e {
-            use dugite_ledger::validation::ContextError as K;
-            use dugite_network::ContextTranslationError as C;
-            let error = match c {
-                K::InlineDatumsNotSupported(src) => C::InlineDatumsNotSupported(match src {
-                    dugite_ledger::validation::TxOutSource::FromInput { tx_id, index } => {
-                        dugite_network::ContextTxOutSource::FromInput {
-                            tx_id: *tx_id,
-                            index: *index,
-                        }
-                    }
-                    dugite_ledger::validation::TxOutSource::FromOutput { index } => {
-                        dugite_network::ContextTxOutSource::FromOutput { index: *index }
-                    }
-                }),
-                K::VotingProceduresFieldNotSupported => C::VotingProceduresFieldNotSupported {
-                    cbor: dugite_serialization::encode_voting_procedures(
-                        &tx.body.voting_procedures,
-                    ),
-                },
-                K::ProposalProceduresFieldNotSupported => C::ProposalProceduresFieldNotSupported {
-                    cbor: dugite_serialization::encode_proposal_procedures(
-                        &tx.body.proposal_procedures,
-                    ),
-                },
-                K::TreasuryDonationFieldNotSupported(c) => C::TreasuryDonationFieldNotSupported(*c),
-                K::CurrentTreasuryFieldNotSupported(c) => C::CurrentTreasuryFieldNotSupported(*c),
-                // Dijkstra's own have no encoding here; the text says them.
-                K::DirectDepositsNotSupported
-                | K::AccountBalanceIntervalsNotSupported
-                | K::StartingAccountBalanceIntervalsNotSupported
-                | K::RequiredTopLevelGuardsNotSupported
-                | K::GuardScriptHashesNotSupported
-                | K::PointerPresentInOutput(_)
-                // The ledger reports it by a variant of its own.
-                | K::ReferenceInputsNotDisjointFromInputs(_)
-                | K::UnsupportedScriptInSubTx { .. } => continue,
-                K::TimeTranslationPastHorizon { slot, horizon } => C::TimeTranslationPastHorizon(
-                    format!("PastHorizon: slot {slot} is at or past the horizon {horizon}"),
-                ),
-            };
+        let of_a_sub = match e {
+            VE::InSubTransaction { error, .. } => Some(&**error),
+            _ => None,
+        };
+        let error = match of_a_sub.unwrap_or(e) {
+            VE::Phase2ContextError(c) => context_translation_error(c, tx),
+            VE::ReferenceInputsNotDisjointFromInputs(both) if of_a_sub.is_some() => {
+                not_disjoint(both)
+            }
+            _ => continue,
+        };
+        let Some(error) = error else { continue };
+        if tx.body.sub_transactions.is_empty() || !std::mem::replace(&mut told, true) {
             mapped.push(TxValidationError::BadTranslation { error });
-            consumed[i] = true;
         }
+        consumed[i] = true;
     }
 
     // ── ConwayWdrlNotDelegatedToDRep (LEDGER tag 4) ──
@@ -689,7 +766,7 @@ pub fn enrich_validation_errors(
     // that points at nothing at all (index past the end) is just an extra redeemer:
     // Haskell has no separate predicate for it, so dugite's out-of-range check and
     // its extra-redeemer check describe the SAME redeemer and are merged here.
-    // An unknown purpose name (Dijkstra's guarding) abandons the aggregate.
+    // An unknown purpose name abandons the aggregate.
     {
         let mut purposes: Vec<(u8, u32)> = Vec::new();
         let mut idx: Vec<usize> = Vec::new();
@@ -1052,10 +1129,12 @@ pub fn convert_validation_error_at_pv(
     // and the two differ in tag AND payload shape (13 flattens the Mismatch via
     // ToGroup; 18 nests it and adds a third field). dugite emitted 13 at every
     // PV, which is wrong on preview/PV11 — the #978 inversion.
+    // The ledger calls the hash that the transaction declares `expected`, and the one it computes
+    // `actual`; Haskell's `mismatchSupplied` is the declared one.
     if let VE::ScriptDataHashMismatch { expected, actual } = &e {
         return TxValidationError::ScriptIntegrityHashMismatchUTXOW {
-            supplied: Some(actual.clone()),
-            expected: Some(expected.clone()),
+            supplied: Some(expected.clone()),
+            expected: Some(actual.clone()),
             // Haskell's `originalBytes <$> scriptIntegrity` — the preimage, not a
             // hash. dugite's Phase-1 error carries only hashes, so SNothing.
             expected_bytes: None,
@@ -1181,7 +1260,11 @@ pub fn convert_validation_error(
             max_steps,
         },
         VE::ScriptDataHashMismatch { expected, actual } => {
-            TxValidationError::ScriptDataHashMismatch { expected, actual }
+            // The names mean the opposite here: see `convert_validation_error_at_pv`.
+            TxValidationError::ScriptDataHashMismatch {
+                expected: actual,
+                actual: expected,
+            }
         }
         VE::UnexpectedScriptDataHash => TxValidationError::UnexpectedScriptDataHash,
         VE::MissingScriptDataHash => TxValidationError::MissingScriptDataHash,

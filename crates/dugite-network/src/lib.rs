@@ -1029,6 +1029,29 @@ pub enum ContextTranslationError {
     /// diagnostic: Haskell's wording (the rendered `PastHorizon` exception) is not
     /// reproduced.
     TimeTranslationPastHorizon(String),
+    /// `BabbageContextError (ByronTxOutInContext source)`, in a sub-transaction. That of the top
+    /// level is [`TxValidationError::ByronTxOutInContext`].
+    ByronTxOutInContext(ContextTxOutSource),
+    /// `ReferenceInputsNotDisjointFromInputs (NonEmpty TxIn)`, in a sub-transaction. That of the top
+    /// level is [`TxValidationError::ReferenceInputsNotDisjointFromInputs`].
+    ReferenceInputsNotDisjointFromInputs(Vec<([u8; 32], u32)>),
+    /// The first of those that only Dijkstra has: `SubTxContextError TxId error`.
+    SubTx { tx_id: [u8; 32], error: Box<Self> },
+    /// `PointerPresentInOutput TxOutSource`.
+    PointerPresentInOutput(ContextTxOutSource),
+    /// `UnsupportedScriptInSubTx Language TxId`; 1 is PlutusV1.
+    UnsupportedScriptInSubTx { language: u8, tx_id: [u8; 32] },
+    /// `DirectDepositsNotSupported DirectDeposits`; `cbor` is the transaction's own encoding.
+    DirectDepositsNotSupported { cbor: Vec<u8> },
+    /// `AccountBalanceIntervalsNotSupported (AccountBalanceIntervals era)`, as above.
+    AccountBalanceIntervalsNotSupported { cbor: Vec<u8> },
+    /// `StartingAccountBalanceIntervalsNotSupported (AccountBalanceIntervals era)`, as above.
+    StartingAccountBalanceIntervalsNotSupported { cbor: Vec<u8> },
+    /// `GuardScriptHashesNotSupported (NonEmpty ScriptHash)`, in the order of the guards.
+    GuardScriptHashesNotSupported(Vec<[u8; 28]>),
+    /// `RequiredTopLevelGuardsNotSupported (NonEmptySet (Credential Guard))`: 0 for a key, 1 for a
+    /// script, in the order of the set.
+    RequiredTopLevelGuardsNotSupported(Vec<(u8, [u8; 28])>),
 }
 
 #[derive(Debug, Clone)]
@@ -1214,7 +1237,9 @@ pub enum TxValidationError {
         max_steps: u64,
     },
     ScriptDataHashMismatch {
+        /// The hash computed from the transaction.
         expected: String,
+        /// The hash that the transaction declares.
         actual: String,
     },
     UnexpectedScriptDataHash,
