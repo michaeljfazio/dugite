@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       area:
-        description: "Capture only a specific area (leave blank for all)"
+        description: "Capture only this area, as an artifact of the run: no release, no adoption PR (leave blank for all)"
         required: false
         default: ""
       ouroboros_consensus_sha:
@@ -28,6 +28,14 @@ on:
         description: "Override plutus tag (leave blank to use sources.toml)"
         required: false
         default: ""
+      ledger_rules_sha:
+        description: "Override the cardano-ledger SHA of the ledger-rules area (leave blank to use sources.toml)"
+        required: false
+        default: ""
+      ledger_rules_eras:
+        description: "Eras of the ledger-rules vectors to keep, separated by spaces (leave blank for Conway)"
+        required: false
+        default: ""
 
   push:
     branches:
@@ -43,7 +51,9 @@ permissions:
 jobs:
   regenerate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    # The full run takes about 100 minutes. ledger-rules alone with two eras has twice as much to
+    # pack, and packing Conway takes 28 of them.
+    timeout-minutes: ${{ github.event.inputs.area != '' && 240 || 120 }}
 
     steps:
       - name: Checkout
@@ -56,6 +66,7 @@ jobs:
           CL_SHA: ${{ github.event.inputs.cardano_ledger_sha }}
           CN_SHA: ${{ github.event.inputs.cardano_node_sha }}
           PL_TAG: ${{ github.event.inputs.plutus_tag }}
+          LR_SHA: ${{ github.event.inputs.ledger_rules_sha }}
         run: |
           TOML="tests/conformance/upstream/sources.toml"
           apply_override() {
@@ -84,6 +95,23 @@ jobs:
           apply_override cardano-ledger      sha  "${CL_SHA}"
           apply_override cardano-node        sha  "${CN_SHA}"
           apply_override plutus              tag  "${PL_TAG}"
+          apply_override ledger-rules        sha  "${LR_SHA}"
+
+      # Two eras of ledger-rules vectors and a cold cabal store need tens of GB.
+      # The list is that of cardano-ledger's own CI.
+      - name: Free up disk space
+        run: |
+          sudo rm -rf \
+            /opt/google/chrome \
+            /opt/microsoft/msedge \
+            /opt/microsoft/powershell \
+            /usr/local/julia* \
+            /usr/local/lib/android \
+            /usr/local/share/chromium \
+            /usr/local/share/powershell \
+            /usr/share/dotnet \
+            /usr/share/swift
+          df -h /
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -169,6 +197,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           INPUT_AREA: ${{ github.event.inputs.area }}
+          LEDGER_RULES_KEEP_ERAS: ${{ github.event.inputs.ledger_rules_eras }}
         run: |
           ARGS=()
           if [[ -n "${INPUT_AREA}" ]]; then
@@ -179,7 +208,20 @@ jobs:
           RELEASE_TAG="$(ls target/conformance-corpus/ | sort | tail -1)"
           echo "release_tag=${RELEASE_TAG}" >> "${GITHUB_OUTPUT}"
 
+      # One area is not a corpus: main must not adopt it, and the newest corpus release must stay
+      # a whole one. It is kept as an artifact of this run and nothing else is published.
+      - name: Upload the single area as an artifact
+        if: github.event.inputs.area != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.regenerate.outputs.release_tag }}-${{ github.event.inputs.area }}
+          path: target/conformance-corpus/${{ steps.regenerate.outputs.release_tag }}/tarballs/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
       - name: Verify release assets
+        if: github.event.inputs.area == ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -237,7 +279,7 @@ jobs:
       # which needed a parser change in the same commit — so a human (and CI)
       # must validate before it lands.
       - name: Open corpus-adoption PR
-        if: success()
+        if: github.event.inputs.area == ''
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
