@@ -15670,6 +15670,8 @@ mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
 #[cfg(test)]
+mod leios_client_tests;
+#[cfg(test)]
 mod leios_ledger_tests;
 #[cfg(test)]
 mod linked_task_tests;
