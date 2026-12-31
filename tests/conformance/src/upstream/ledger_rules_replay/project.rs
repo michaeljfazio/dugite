@@ -748,6 +748,12 @@ pub fn from_haskell(imp: &ImpState, scope: Scope) -> Projection {
             .entry("snapshots")
             .or_default()
             .insert("fee".into(), nes.snapshots.fee.to_string());
+        if let Some(epoch) = nes.snapshots.mark_epoch {
+            p.groups
+                .entry("snapshots")
+                .or_default()
+                .insert("mark/epoch".into(), epoch.0.to_string());
+        }
         let bm = p.groups.entry("blocks_made").or_default();
         for (id, n) in &nes.blocks_made_prev {
             bm.insert(format!("prev/{}", id.to_hex()), n.to_string());
@@ -1080,6 +1086,12 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
             .entry("snapshots")
             .or_default()
             .insert("fee".into(), st.epochs.snapshots.ss_fee.0.to_string());
+        if let Some(mark) = &st.epochs.snapshots.mark {
+            p.groups
+                .entry("snapshots")
+                .or_default()
+                .insert("mark/epoch".into(), mark.epoch.0.to_string());
+        }
         let bm = p.groups.entry("blocks_made").or_default();
         for (id, n) in st.epochs.snapshots.bprev_blocks_by_pool.iter() {
             bm.insert(format!("prev/{}", id.to_hex()), n.to_string());

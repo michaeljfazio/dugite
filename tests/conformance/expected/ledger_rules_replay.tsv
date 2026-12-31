@@ -9,20 +9,20 @@
 # issue #1197: ledger: mark snapshot keeps delegations of zero-stake credentials
 
 # 14 vector(s), issue -: AGREED_REJECT validator=Phase2CollectError pre=none
-LEDGER/test_8482	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
-LEDGER/test_8488	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
-LEDGER/test_8494	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
-LEDGER/test_8500	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
-LEDGER/test_8503	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
-LEDGER/test_8506	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
-LEDGER/test_8509	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
-LEDGER/test_8512	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
-LEDGER/test_8515	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
-LEDGER/test_8518	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
-LEDGER/test_8524	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
-LEDGER/test_8530	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
-LEDGER/test_8536	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
-LEDGER/test_8542	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
+LEDGER/test_8482	AGREED_REJECT validator=Phase2CollectError pre=none #55698bfab07b	-
+LEDGER/test_8488	AGREED_REJECT validator=Phase2CollectError pre=none #55698bfab07b	-
+LEDGER/test_8494	AGREED_REJECT validator=Phase2CollectError pre=none #424654646b7a	-
+LEDGER/test_8500	AGREED_REJECT validator=Phase2CollectError pre=none #424654646b7a	-
+LEDGER/test_8503	AGREED_REJECT validator=Phase2CollectError pre=none #9422c3d9fc93	-
+LEDGER/test_8506	AGREED_REJECT validator=Phase2CollectError pre=none #9422c3d9fc93	-
+LEDGER/test_8509	AGREED_REJECT validator=Phase2CollectError pre=none #7c5f02a919c7	-
+LEDGER/test_8512	AGREED_REJECT validator=Phase2CollectError pre=none #7c5f02a919c7	-
+LEDGER/test_8515	AGREED_REJECT validator=Phase2CollectError pre=none #4e25353ac1d1	-
+LEDGER/test_8518	AGREED_REJECT validator=Phase2CollectError pre=none #4e25353ac1d1	-
+LEDGER/test_8524	AGREED_REJECT validator=Phase2CollectError pre=none #54a399487de3	-
+LEDGER/test_8530	AGREED_REJECT validator=Phase2CollectError pre=none #54a399487de3	-
+LEDGER/test_8536	AGREED_REJECT validator=Phase2CollectError pre=none #05f1cc6c5750	-
+LEDGER/test_8542	AGREED_REJECT validator=Phase2CollectError pre=none #05f1cc6c5750	-
 
 # 12 vector(s), issue -: AGREED_REJECT validator=TtlExpired pre=none
 LEDGER/test_7931	AGREED_REJECT validator=TtlExpired pre=none #b4d1334daf8c	-
@@ -265,7 +265,7 @@ LEDGER/test_6104	AGREED_REJECT validator=ProposalReturnAccountDoesNotExist pre=n
 LEDGER/test_6645	AGREED_REJECT validator=RefScriptsSizeTooBig pre=none #ba28e7f0eaae	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none
-LEDGER/test_8415	AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none #5976888775b0	-
+LEDGER/test_8415	AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none #ef016b1ab212	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none
 LEDGER/test_5152	AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none #aaaf68f66859	-
