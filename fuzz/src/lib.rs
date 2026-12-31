@@ -45,6 +45,7 @@
 //! fixtures remain the oracle.
 
 pub mod handshake;
+pub mod leios;
 pub mod local_protocols;
 /// Node modules compiled directly into this crate — see `node::n2c_query`.
 pub mod node;

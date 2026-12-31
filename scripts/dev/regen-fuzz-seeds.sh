@@ -245,6 +245,32 @@ seed_messages lsq_query_dispatch queries "82038101820381028203810382038200820082
 seed_messages lsq_query_dispatch release-acquire "8105820080820381018107"
 
 # ---------------------------------------------------------------------------
+# LeiosNotify and LeiosFetch, as cardano-node 12.0.1 sent them.
+# ---------------------------------------------------------------------------
+LEIOS=crates/dugite-network/tests/fixtures/cardano-node-12.0.1-leios
+for f in "$LEIOS"/notify-*; do seed_raw "$f" "$(basename "$f")" leios_notify_msg; done
+for f in "$LEIOS"/fetch-*; do seed_raw "$f" "$(basename "$f")" leios_fetch_msg; done
+for f in "$LEIOS"/fetch-{body-of,6,57}-*; do seed_raw "$f" "$(basename "$f")" leios_endorser_block; done
+# MsgDone, MsgQuit, MsgCanceled and MsgRequestNext.
+seed_messages leios_notify_msg done "8100"
+seed_messages leios_notify_msg quit "8101"
+seed_messages leios_notify_msg canceled "8102"
+seed_messages leios_notify_msg request-next "8103"
+seed_messages leios_fetch_msg done "8100"
+# A vote has 86 bytes here; the message has 3 before the first.
+two="$(xxd -p "$LEIOS/notify-two-votes" | tr -d '\n')"
+seed_messages leios_vote first-of-two "${two:6:172}"
+seed_messages leios_vote second-of-two "${two:178:172}"
+seed_messages leios_vote one "$(xxd -p "$LEIOS/notify-one-vote" | tr -d '\n' | cut -c7-)"
+# The certificates at the end of three blocks: 53 bytes of Leios, and none of Peras.
+sed -n 's/.*"certifying": "[0-9a-f]*\([0-9a-f]\{108\}\)".*/\1/p' \
+    crates/dugite-ledger/tests/fixtures/leios_certificates_12_0_1.json |
+    while read -r certs; do
+        n=$((${n:-0} + 1))
+        seed_messages leios_certificate "block-$n" "$certs"
+    done
+
+# ---------------------------------------------------------------------------
 # Handshake messages. The input is the message itself for both targets.
 # ---------------------------------------------------------------------------
 seed_handshake() {
