@@ -211,7 +211,7 @@ pub fn encode_message(msg: &ChainSyncMessage) -> Vec<u8> {
 /// `[era, #6.24(bstr)]` for every Shelley-based era, `[0, [[isEbb, size], #6.24(bstr)]]` for
 /// Byron (`SerialisedHeader` in ouroboros-consensus's HFC N2N codec). The era index is a
 /// `Word8`. What the payload decodes to is the caller's business; the envelope is checked here.
-fn decode_hfc_wrapped_header_shape(dec: &mut Decoder<'_>) -> Result<(), String> {
+pub(super) fn decode_hfc_wrapped_header_shape(dec: &mut Decoder<'_>) -> Result<(), String> {
     let bad =
         |what: &str| format!("ChainSync RollForward: header is not [era, #6.24(bstr)]: {what}");
     let tag24_bytes = |dec: &mut Decoder<'_>| -> Result<(), String> {

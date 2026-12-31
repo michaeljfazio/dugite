@@ -10,6 +10,9 @@
 pub mod blockfetch;
 pub mod chainsync;
 pub mod keepalive;
+mod leios;
+pub mod leios_fetch;
+pub mod leios_notify;
 
 pub mod peersharing;
 pub mod txsubmission;
@@ -150,6 +153,10 @@ pub const PROTOCOL_N2N_TXSUBMISSION: u16 = 4;
 pub const PROTOCOL_N2N_KEEPALIVE: u16 = 8;
 /// N2N PeerSharing — peer address exchange.
 pub const PROTOCOL_N2N_PEERSHARING: u16 = 10;
+/// N2N LeiosNotify, from NodeToNodeV_16 — announcements, offers and votes of endorser blocks.
+pub const PROTOCOL_N2N_LEIOSNOTIFY: u16 = 18;
+/// N2N LeiosFetch, from NodeToNodeV_16 — endorser blocks and their transactions.
+pub const PROTOCOL_N2N_LEIOSFETCH: u16 = 19;
 
 // ─── N2C Protocol IDs ───
 
@@ -194,6 +201,53 @@ mod byte_limit_tests {
             _after_slot: u64,
         ) -> Result<Option<ServedBlock>, BlockLookupError> {
             Ok(None)
+        }
+    }
+
+    struct NoLeios;
+
+    impl leios_notify::client::NotificationHandler for NoLeios {
+        async fn notified(&mut self, _: leios_notify::Notification) -> Result<(), ProtocolError> {
+            Ok(())
+        }
+    }
+
+    impl leios_notify::server::NotificationSource for NoLeios {
+        async fn next(&mut self) -> leios_notify::Notification {
+            std::future::pending().await
+        }
+    }
+
+    impl leios_fetch::client::ReplyHandler for NoLeios {
+        async fn body(
+            &mut self,
+            _: dugite_primitives::leios::LeiosPoint,
+            _: Vec<u8>,
+        ) -> Result<(), ProtocolError> {
+            Ok(())
+        }
+
+        async fn transactions(
+            &mut self,
+            _: dugite_primitives::leios::LeiosPoint,
+            _: leios_fetch::Bitmap,
+            _: Vec<Vec<u8>>,
+        ) -> Result<(), ProtocolError> {
+            Ok(())
+        }
+    }
+
+    impl leios_fetch::server::EndorserBlockSource for NoLeios {
+        async fn body(&self, _: dugite_primitives::leios::LeiosPoint) -> Result<Vec<u8>, String> {
+            Err(String::new())
+        }
+
+        async fn transactions(
+            &self,
+            _: dugite_primitives::leios::LeiosPoint,
+            _: leios_fetch::Bitmap,
+        ) -> Result<Vec<Vec<u8>>, String> {
+            Err(String::new())
         }
     }
 
@@ -291,6 +345,18 @@ mod byte_limit_tests {
             run.await.unwrap_err()
         })
         .await;
+        refuses_more_than(65_535, "StIdle", &[], async |channel| {
+            let mut none = NoLeios;
+            leios_notify::server::run(channel, &mut none)
+                .await
+                .unwrap_err()
+        })
+        .await;
+        refuses_more_than(65_535, "StIdle", &[], async |channel| {
+            let run = leios_fetch::server::run(channel, &NoLeios);
+            run.await.unwrap_err()
+        })
+        .await;
         let init = txsubmission::encode_message(&txsubmission::TxSubmissionMessage::MsgInit);
         for (limit, state, before) in [
             (65_535, "StInit", vec![]),
@@ -344,6 +410,38 @@ mod byte_limit_tests {
             client.run(channel).await.unwrap_err()
         })
         .await;
+        refuses_more_than(1_536, "StBusy", &[], async |channel| {
+            let (mut none, stop) = (NoLeios, CancellationToken::new());
+            let run = leios_notify::client::run(channel, &mut none, &stop);
+            run.await.unwrap_err()
+        })
+        .await;
+        let point = dugite_primitives::leios::LeiosPoint {
+            slot: dugite_primitives::time::SlotNo(1),
+            hash: dugite_primitives::hash::Hash32::ZERO,
+        };
+        let some = leios_fetch::Bitmap::new([0]).unwrap();
+        for (limit, state, request) in [
+            (
+                600_010,
+                "StBlock",
+                leios_fetch::client::Request::Body(point),
+            ),
+            (
+                550_000,
+                "StBlockTxs",
+                leios_fetch::client::Request::Transactions(point, some),
+            ),
+        ] {
+            refuses_more_than(limit, state, &[], async |channel| {
+                let (ask, mut requests) = mpsc::channel(1);
+                ask.send(request.clone()).await.unwrap();
+                let (mut none, stop) = (NoLeios, CancellationToken::new());
+                let run = leios_fetch::client::run(channel, &mut requests, &mut none, &stop);
+                run.await.unwrap_err()
+            })
+            .await;
+        }
         refuses_more_than(5_752, "StBusy", &[], async |channel| {
             let ask = peersharing::client::PeerSharingClient::request_peers(channel, 8);
             ask.await.unwrap_err()

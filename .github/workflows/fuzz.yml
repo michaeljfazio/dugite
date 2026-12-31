@@ -77,6 +77,8 @@ jobs:
           - block_fetch_msg
           - tx_submission2_msg
           - keepalive_msg
+          - leios_fetch_msg
+          - leios_notify_msg
           - peer_sharing_msg
           # Phase 2 — consensus primitives
           - vrf_verify
