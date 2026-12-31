@@ -11,6 +11,7 @@ use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::state::BlockValidationMode;
 use dugite_ledger::validation::Phase2Basis;
 use dugite_network::TxAdmission;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::SlotNo;
@@ -215,6 +216,90 @@ async fn a_peers_failing_transaction_pays_its_collateral_in_our_block() {
     assert_eq!(flags, [(id(&fails), false), (id(&passes), true)]);
 
     let block = block_on(&ls, slot, forged);
+    ls.apply_block(&block, BlockValidationMode::ValidateAll)
+        .expect("the block applies");
+    let unspent = |i, tag| ls.utxo.utxo_set.contains(&txin(i, tag));
+    assert_eq!((unspent(0, 0x10), unspent(0, 0x11)), (true, false));
+    assert_eq!((unspent(1, 0x10), unspent(1, 0x11)), (false, true));
+}
+
+/// A Dijkstra transaction says only in its block whether it is valid (cardano-ledger 12.0.1
+/// `Dijkstra/Tx.hs`). One of a peer whose script fails is pooled as invalid, goes to our peers
+/// without a flag, and is marked in our block, which applies with full validation: the collateral
+/// is spent, the inputs are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peers_failing_dijkstra_transaction_is_marked_in_our_block_only() {
+    let dijkstra = Era::Dijkstra.to_era_index() as u16;
+    let mut p = params();
+    p.protocol_version_major = 12;
+    let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+    p.dijkstra = Some(genesis.pparams);
+    let mut ledger = ledger_with_funds(8, 0, 0, &p);
+    ledger.era = Era::Dijkstra;
+    let slot = with_tip_in_epoch_4(&mut ledger);
+    let f = fixture(ledger);
+    let history = &f.validator.era_history;
+    let started = history
+        .write()
+        .await
+        .record_era_transition(Era::Dijkstra, 2);
+    started.expect("valid transition");
+
+    let without_flag = |bytes: Vec<u8>| {
+        let end = bytes.len() - 2;
+        assert_eq!((bytes[0], &bytes[end..]), (0x84, &[VALID, 0xf6][..]));
+        [&[0x83], &bytes[1..end], &[0xf6]].concat()
+    };
+    let fails = without_flag(failing(0, SCRIPT, &p));
+    let passes = without_flag(tx_bytes(1, SCRIPT, &p));
+    let id = |bytes: &[u8]| {
+        let tx = dugite_serialization::decode_transaction(dijkstra, bytes);
+        tx.expect("decodes").hash
+    };
+    let refused = f.validator.validate_tx_for_mempool(dijkstra, &fails);
+    refused.expect_err("a client keeps its collateral");
+    for (bytes, is_valid) in [(&fails, false), (&passes, true)] {
+        let admission = super::connection_lifecycle::admit_n2n_tx(
+            "127.0.0.1:3001".parse().unwrap(),
+            dijkstra as u8,
+            *id(bytes).as_bytes(),
+            bytes,
+            &f.mempool,
+            &f.metrics,
+            &f.validator,
+        );
+        assert_eq!(admission.await, TxAdmission::Accepted);
+        let pooled = f.mempool.get_tx(&id(bytes)).expect("pooled");
+        assert_eq!(pooled.is_valid, is_valid);
+        assert_eq!(f.mempool.get_tx_cbor(&id(bytes)).as_ref(), Some(bytes));
+    }
+
+    let mut ls = f.validator.ledger.read().await.clone();
+    let basis = Phase2Basis::of(&ls.epochs.protocol_params);
+    let view = LedgerView::tip(&ls);
+    let config = slot_config();
+    let forged = forge_snapshot(&f.mempool, &view, &config, SlotNo(slot), Some(&basis), 500);
+    let mut block = block_on(&ls, slot, forged);
+    let body =
+        dugite_serialization::encode_dijkstra_block_body(&block.transactions, &Default::default());
+    let header = &mut block.header;
+    header.body_size = body.len() as u64;
+    header.body_hash = dugite_primitives::hash::blake2b_256(&body);
+    header.issuer_vkey = vec![0; 32];
+    header.vrf_vkey = vec![0; 32];
+    header.vrf_result.output = vec![0; 64];
+    header.vrf_result.proof = vec![0; 80];
+    header.operational_cert.hot_vkey = vec![0; 32];
+    header.operational_cert.sigma = vec![0; 64];
+
+    // As the others get it, from its bytes.
+    let bytes = dugite_serialization::encode_block(&block, &[0; 448]);
+    let block = dugite_serialization::decode_block(&bytes).expect("decodes");
+    let flags = block.transactions.iter().map(|tx| (tx.hash, tx.is_valid));
+    assert_eq!(
+        flags.collect::<Vec<_>>(),
+        [(id(&fails), false), (id(&passes), true)]
+    );
     ls.apply_block(&block, BlockValidationMode::ValidateAll)
         .expect("the block applies");
     let unspent = |i, tag| ls.utxo.utxo_set.contains(&txin(i, tag));
