@@ -16,6 +16,9 @@ use dugite_conformance::upstream::{cardano_base, fixtures, ledger_rules_replay, 
 mod ledger_rules_bites;
 #[path = "ledger_rules_checks/contract.rs"]
 mod ledger_rules_contract;
+// The same replay on Dijkstra states and transactions that a cardano-node 12.0.1 recorded.
+#[path = "ledger_rules_checks/recorded_dijkstra.rs"]
+mod ledger_rules_recorded_dijkstra;
 
 // ── Status banner (always runs) ───────────────────────────────────────────────
 

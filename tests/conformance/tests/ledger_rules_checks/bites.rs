@@ -398,11 +398,13 @@ fn newepoch_every_compared_field_kind_turns_the_per_vector_check_red() {
 fn copy(v: &ImpVector) -> ImpVector {
     ImpVector {
         rule: v.rule.clone(),
+        era: v.era,
         ctx_cbor: v.ctx_cbor.clone(),
         env_cbor: v.env_cbor.clone(),
         st_cbor: v.st_cbor.clone(),
         sig_cbor: v.sig_cbor.clone(),
         st_out_cbor: v.st_out_cbor.clone(),
+        failures_cbor: v.failures_cbor.clone(),
     }
 }
 

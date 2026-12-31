@@ -34,7 +34,7 @@
 
 use std::collections::BTreeMap;
 
-use dugite_ledger::state::{FuturePParams, StakeSnapshot};
+use dugite_ledger::state::{FuturePParams, RegisteredBlsKey, StakeSnapshot};
 use dugite_ledger::LedgerState;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
@@ -42,8 +42,8 @@ use dugite_primitives::transaction::{
     Anchor, DRep, OutputDatum, Relay, TransactionOutput, Vote, Voter,
 };
 use dugite_serialization::haskell_snapshot::{
-    decode_proposals_with_roots, govstate, HaskellCommitteeAuth, HaskellDRep, HaskellRelay,
-    HaskellSnapShot, HaskellStakePoolState, HaskellVote,
+    decode_proposals_with_roots, govstate, HaskellBlsKey, HaskellCommitteeAuth, HaskellDRep,
+    HaskellRelay, HaskellSnapShot, HaskellStakePoolState, HaskellVote,
 };
 use sha2::{Digest, Sha256};
 
@@ -163,6 +163,13 @@ pub const NOT_COMPARED: &[(&str, &str, &str)] = &[
         "newepoch",
         "dugite has no field that holds it (it is re-derived from the mark snapshot on demand), \
          so there is nothing to read on the dugite side",
+    ),
+    (
+        "lsLastEbAnnouncement, nesLastTickSlotNo",
+        "both",
+        "neither rule changes them (cardano-ledger 12.0.1: BBODY, EB and TICK do, \
+         `Dijkstra/Rules/{Bbody,Eb}.hs`, `Shelley/Rules/Tick.hs`), and the block that the replay \
+         applies does",
     ),
     (
         "stashedAVVMAddresses",
@@ -360,6 +367,31 @@ fn pool_str(s: &HaskellStakePoolState, with_deposit: bool) -> String {
     )
 }
 
+fn active_bls(public_key: &[u8], registered_in: u64) -> String {
+    format!("{}@{registered_in}", hex::encode(public_key))
+}
+
+/// `spsBlsKey`, `spssBlsKey` or `sppBlsKey`, from Dijkstra on.
+fn haskell_bls(key: &HaskellBlsKey) -> String {
+    match key {
+        HaskellBlsKey::State {
+            public_key,
+            registered_in,
+        } => active_bls(public_key, registered_in.0),
+        HaskellBlsKey::Certified(key) => format!("{key:?}"),
+    }
+}
+
+fn dugite_bls(key: &RegisteredBlsKey) -> String {
+    match key {
+        RegisteredBlsKey::Active {
+            public_key,
+            registered_in,
+        } => active_bls(public_key, registered_in.0),
+        RegisteredBlsKey::Future(key) => format!("{key:?}"),
+    }
+}
+
 fn drep_str_h(d: &HaskellDRep) -> String {
     match d {
         HaskellDRep::KeyHash(h) => format!("key:{}", h.to_hex()),
@@ -431,6 +463,24 @@ fn snap_pool_str(vrf: &Hash32, pledge: u64, cost: u64, mn: u64, md: u64, rwd: &[
     )
 }
 
+/// A seat of a Leios committee: its weight as a reduced fraction, and the public key.
+type Seat<'a> = ((u64, u64), Option<&'a [u8]>);
+
+/// The Leios part of the snapshots, from Dijkstra on: what `mark` says of a committee
+/// (`msLeiosCommitteeSize`, `msLeiosMaxKeyAge`) and the one of `set` (`ssLeiosCommittee`).
+fn put_leios(g: &mut Group, mark: (u16, u32), set: Vec<Seat<'_>>) {
+    if mark != (0, 0) {
+        g.insert(
+            "mark/leios".into(),
+            format!("size={}|age={}", mark.0, mark.1),
+        );
+    }
+    for (i, ((n, d), key)) in set.into_iter().enumerate() {
+        let key = key.map_or("-".into(), hex::encode);
+        g.insert(format!("set/leios/{i}"), format!("{n}/{d}|{key}"));
+    }
+}
+
 fn haskell_snap(name: &str, s: &HaskellSnapShot, g: &mut Group) {
     for ((tag, h), c) in &s.stake {
         g.insert(format!("{name}/stake/{}", cred_key(*tag, h)), c.to_string());
@@ -450,6 +500,9 @@ fn haskell_snap(name: &str, s: &HaskellSnapShot, g: &mut Group) {
                 &p.reward_account.to_address(IMP_NETWORK),
             ),
         );
+        if let Some(key) = &p.bls_key {
+            g.insert(format!("{name}/poolbls/{}", id.to_hex()), haskell_bls(key));
+        }
     }
 }
 
@@ -473,6 +526,9 @@ fn dugite_snap(name: &str, s: &Option<StakeSnapshot>, g: &mut Group) {
                 &p.reward_account,
             ),
         );
+        if let Some(key) = &p.bls_key {
+            g.insert(format!("{name}/poolbls/{}", id.to_hex()), dugite_bls(key));
+        }
     }
 }
 
@@ -563,6 +619,24 @@ pub fn from_haskell(imp: &ImpState, scope: Scope) -> Projection {
             format!("fpool/{}", id.to_hex()),
             pool_str(s, false),
         );
+    }
+    for (pools, shape) in [
+        (&cs.pstate.stake_pools, "poolbls"),
+        (&cs.pstate.future_pool_params, "fpoolbls"),
+    ] {
+        for (id, key) in pools
+            .iter()
+            .filter_map(|(id, s)| Some((id, s.bls_key.as_ref()?)))
+        {
+            put(
+                "pstate",
+                format!("{shape}/{}", id.to_hex()),
+                haskell_bls(key),
+            );
+        }
+    }
+    for h in &cs.pstate.bls_key_hashes {
+        put("pstate", format!("bls/{}", h.to_hex()), "held".into());
     }
     for (id, e) in &cs.pstate.retirements {
         put("pstate", format!("retire/{}", id.to_hex()), e.0.to_string());
@@ -733,6 +807,18 @@ pub fn from_haskell(imp: &ImpState, scope: Scope) -> Projection {
             "mark",
             &nes.snapshots.mark,
             p.groups.entry("snapshots").or_default(),
+        );
+        put_leios(
+            p.groups.entry("snapshots").or_default(),
+            (
+                nes.snapshots.mark_leios_committee_size,
+                nes.snapshots.mark_leios_max_key_age,
+            ),
+            nes.snapshots
+                .set_leios_committee
+                .iter()
+                .map(|seat| (seat.weight, seat.public_key.as_deref()))
+                .collect(),
         );
         haskell_snap(
             "set",
@@ -909,6 +995,27 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
             ),
         );
     }
+    for (id, r) in st.certs.pool_params.iter() {
+        if let Some(key) = &r.bls_key {
+            put(
+                "pstate",
+                format!("poolbls/{}", id.to_hex()),
+                dugite_bls(key),
+            );
+        }
+    }
+    for (id, r) in &st.certs.future_pool_params {
+        if let Some(key) = &r.bls_key {
+            put(
+                "pstate",
+                format!("fpoolbls/{}", id.to_hex()),
+                dugite_bls(key),
+            );
+        }
+    }
+    for h in st.certs.bls_key_hashes.iter() {
+        put("pstate", format!("bls/{}", h.to_hex()), "held".into());
+    }
     for (id, e) in &st.certs.pending_retirements {
         put("pstate", format!("retire/{}", id.to_hex()), e.0.to_string());
     }
@@ -1071,6 +1178,30 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
             "mark",
             &st.epochs.snapshots.mark,
             p.groups.entry("snapshots").or_default(),
+        );
+        let snapshots = &st.epochs.snapshots;
+        let committee = snapshots.set.as_ref().map(StakeSnapshot::leios_committee);
+        let gcd = |mut a: u64, mut b: u64| {
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a.max(1)
+        };
+        put_leios(
+            p.groups.entry("snapshots").or_default(),
+            snapshots.mark.as_ref().map_or((0, 0), |mark| {
+                (mark.leios_committee_size, mark.leios_max_key_age)
+            }),
+            committee
+                .iter()
+                .flat_map(|seats| seats.iter())
+                .map(|seat| {
+                    // `sumAllActiveStake` is 1 when nothing is staked (`State/Stake.hs` L157-159).
+                    let (n, d) = (seat.stake.0, seat.total_active_stake.0.max(1));
+                    let by = gcd(n, d);
+                    ((n / by, d / by), seat.public_key.as_deref())
+                })
+                .collect(),
         );
         dugite_snap(
             "set",

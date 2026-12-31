@@ -25,6 +25,8 @@ pub struct CompareResult {
     pub diffs: Vec<PathDiff>,
     /// Groups compared (present on both sides).
     pub compared: Vec<&'static str>,
+    /// How many fields were compared: the paths of those groups, on either side.
+    pub fields: usize,
     /// Groups carried by one side only — never counted as matched.
     pub not_comparable: Vec<&'static str>,
 }
@@ -109,9 +111,11 @@ pub fn path_shape(path: &str) -> String {
         .join("/")
 }
 
-fn diff_group(name: &'static str, d: &Group, h: &Group, out: &mut Vec<PathDiff>) {
+/// Returns how many paths were compared.
+fn diff_group(name: &'static str, d: &Group, h: &Group, out: &mut Vec<PathDiff>) -> usize {
     let keys: BTreeSet<&String> = d.keys().chain(h.keys()).collect();
-    for k in keys {
+    for k in &keys {
+        let k = *k;
         let (dv, hv) = (d.get(k), h.get(k));
         if dv != hv {
             out.push(PathDiff {
@@ -122,6 +126,7 @@ fn diff_group(name: &'static str, d: &Group, h: &Group, out: &mut Vec<PathDiff>)
             });
         }
     }
+    keys.len()
 }
 
 /// Compare `dugite` (what dugite holds) against `haskell` (what Haskell holds).
@@ -135,7 +140,7 @@ pub fn compare_projections(dugite: &Projection, haskell: &Projection) -> Compare
         match (dugite.groups.get(g), haskell.groups.get(g)) {
             (Some(d), Some(h)) => {
                 r.compared.push(g);
-                diff_group(g, d, h, &mut r.diffs);
+                r.fields += diff_group(g, d, h, &mut r.diffs);
             }
             (None, None) => {}
             _ => r.not_comparable.push(g),

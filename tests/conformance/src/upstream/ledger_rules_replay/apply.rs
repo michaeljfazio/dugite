@@ -26,10 +26,12 @@
 //! evolution and the tip update. Those are the effects `project::NOT_COMPARED`
 //! excludes or the comparison does not read; nothing here re-implements a rule.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use dugite_ledger::plutus::SlotConfig;
 use dugite_ledger::{BlockValidationMode, LedgerState};
+use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::era::Era;
 use dugite_primitives::genesis::DijkstraGenesis;
@@ -56,6 +58,7 @@ const IMP_NETWORK_MAGIC: u64 = 123_456;
 pub fn import_state(imp: ImpState) -> Result<(LedgerState, Option<u64>), String> {
     let ImpState {
         kind,
+        era,
         nes,
         utxo,
         env_slot,
@@ -67,7 +70,7 @@ pub fn import_state(imp: ImpState) -> Result<(LedgerState, Option<u64>), String>
         RuleKind::Ledger => env_slot.unwrap_or(0).saturating_sub(1),
         RuleKind::NewEpoch => reconstruct_tip_slot(nes.epoch.0, nes.reward_update.is_some()),
     };
-    let hs = to_haskell_ledger_state(nes, tip_slot, Hash32::from_bytes(TIP_HASH));
+    let hs = to_haskell_ledger_state(nes, era, tip_slot, Hash32::from_bytes(TIP_HASH));
     let mut state = LedgerState::from_haskell_snapshot(&hs);
 
     // Genesis-derived configuration, in the node's order.
@@ -103,7 +106,19 @@ pub fn import_state(imp: ImpState) -> Result<(LedgerState, Option<u64>), String>
     Ok((state, env_slot))
 }
 
-fn block(slot: u64, txs: Vec<dugite_primitives::transaction::Transaction>) -> Block {
+/// The protocol version that the header of a block in `era` names. In Conway that of the ImpSpec
+/// (`withImpInitConformance`). In Dijkstra the highest there is (`MaxVersion`, cardano-ledger-binary
+/// 12.0.1 `Version.hs` L63): some vectors enact version 13, and a header may not name less than the
+/// chain is at (`HeaderProtVerTooLow`, `Dijkstra/Rules/Bbody.hs`), which these rules do not look at.
+fn header_protocol_major(era: Era) -> u64 {
+    if era == Era::Dijkstra {
+        13
+    } else {
+        11
+    }
+}
+
+fn block(era: Era, slot: u64, txs: Vec<dugite_primitives::transaction::Transaction>) -> Block {
     Block {
         header: BlockHeader {
             header_hash: Hash32::from_bytes([0xB1; 32]),
@@ -131,16 +146,16 @@ fn block(slot: u64, txs: Vec<dugite_primitives::transaction::Transaction>) -> Bl
                 sigma: vec![],
             },
             protocol_version: ProtocolVersion {
-                major: 11,
+                major: header_protocol_major(era),
                 minor: 0,
             },
             kes_signature: vec![],
         },
         transactions: txs,
-        era: Era::Conway,
+        era,
         raw_cbor: None,
         byron: None,
-        dijkstra: None,
+        dijkstra: (era == Era::Dijkstra).then(Default::default),
     }
 }
 
@@ -148,9 +163,9 @@ fn block(slot: u64, txs: Vec<dugite_primitives::transaction::Transaction>) -> Bl
 pub enum Applied {
     /// dugite's `apply_block` accepted; the post state.
     Accepted(Box<LedgerState>),
-    /// `apply_block` returned an error; its class. This is dugite refusing the
-    /// block, which is a verdict.
-    Rejected(String),
+    /// `apply_block` returned an error: the name of the `LedgerError` variant, and its text.
+    /// This is dugite refusing the block, which is a verdict.
+    Rejected(String, String),
     /// The harness could not run the signal (panic). Never a verdict: it is
     /// neither a match nor a recordable divergence.
     Harness(String),
@@ -192,7 +207,61 @@ pub struct LedgerRun {
     /// The validator's verdict on the pre-state (`None` if the harness could not
     /// obtain one).
     pub validator: Option<ValidatorVerdict>,
+    /// What a node of this ledger would answer to a refused transaction: the predicate failures,
+    /// each in its CBOR, in the order of the answer. Empty when the validator accepts.
+    pub failures: Vec<Vec<u8>>,
     pub applied: Applied,
+}
+
+/// The members of a CBOR list, each as its own bytes.
+pub fn list_members(cbor: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let mut d = minicbor::Decoder::new(cbor);
+    let members = members(&mut d).map_err(|e| format!("not a list: {e}"))?;
+    if d.position() != cbor.len() {
+        return Err("bytes after the list".into());
+    }
+    Ok(members)
+}
+
+fn members(d: &mut minicbor::Decoder<'_>) -> Result<Vec<Vec<u8>>, minicbor::decode::Error> {
+    let len = d.array()?;
+    let mut members = Vec::new();
+    loop {
+        if len.is_some_and(|len| members.len() as u64 == len) {
+            return Ok(members);
+        }
+        if len.is_none() && d.datatype()? == minicbor::data::Type::Break {
+            d.skip()?;
+            return Ok(members);
+        }
+        let start = d.position();
+        d.skip()?;
+        members.push(d.input()[start..d.position()].to_vec());
+    }
+}
+
+/// LEDGER's failures in an `ApplyTxErr`, `[[era, [failure, ..]]]`.
+///
+/// In Conway they are the failures of the reply. Dijkstra's MEMPOOL has its own
+/// (`Dijkstra/Rules/Mempool.hs`, `EncCBOR (DijkstraMempoolPredFailure era)`): `[1, failure]` holds
+/// one of LEDGER. dugite's encoder uses its `[2, text]` for what it has no form for; that stays as
+/// it is, and no failure of LEDGER is equal to it.
+fn failures_of_reply(era: Era, reply: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let one = |mut list: Vec<Vec<u8>>, len: usize| {
+        (list.len() == len)
+            .then(|| list.pop())
+            .flatten()
+            .ok_or_else(|| "not the reply to a refused transaction".to_string())
+    };
+    let tagged = one(list_members(reply)?, 1)?;
+    let failures = list_members(&one(list_members(&tagged)?, 2)?)?;
+    Ok(failures
+        .into_iter()
+        .map(|failure| match failure.strip_prefix(&[0x82, 0x01]) {
+            Some(of_ledger) if era == Era::Dijkstra => of_ledger.to_vec(),
+            _ => failure,
+        })
+        .collect())
 }
 
 /// Apply a LEDGER signal (a `Tx`) to `state`.
@@ -204,12 +273,21 @@ pub struct LedgerRun {
 /// Phase-1 failure and applies the transaction anyway (#1131), so its `Ok` says
 /// nothing about validity. `apply_block` supplies only the post-state.
 pub fn apply_ledger(mut state: LedgerState, vec: &ImpVector, env_slot: Option<u64>) -> LedgerRun {
-    // `Tx era` is `array(4) [body, witnesses, isValid, auxiliary_data]`.
-    let tx = match dugite_serialization::decode_transaction(6, &vec.sig_cbor) {
+    // Conway's `Tx era` is `array(4) [body, witnesses, isValid, auxiliary_data]`, Dijkstra's
+    // `[body, witnesses, auxiliary_data, isValid]`: with the flag it has only the form of a block
+    // (`Dijkstra/Tx.hs`, `EncCBOR (DijkstraTopTxRaw era)`).
+    let dijkstra = vec.era == Era::Dijkstra;
+    let tx = if dijkstra {
+        dugite_serialization::decode::rules::dijkstra_transaction_in_block(&vec.sig_cbor)
+    } else {
+        dugite_serialization::decode_transaction(6, &vec.sig_cbor)
+    };
+    let tx = match tx {
         Ok(tx) => tx,
         Err(e) => {
             return LedgerRun {
                 validator: None,
+                failures: vec![],
                 applied: Applied::TxDecodeRejected(e.to_string()),
             }
         }
@@ -228,24 +306,38 @@ pub fn apply_ledger(mut state: LedgerState, vec: &ImpVector, env_slot: Option<u6
             Some(&state.slot_config),
             ctx,
         )
+        .map_err(|errs| {
+            let verdict = ValidatorVerdict {
+                classes: errs.iter().map(variant_name).collect(),
+                details: errs.iter().map(|e| e.to_string()).collect(),
+            };
+            // The conversion and the encoder of the node (`LocalTxSubmission`).
+            let rejection = dugite_tx_admission::rejection_from_validation_errors(
+                errs,
+                &tx,
+                &state.utxo.utxo_set,
+                state.epochs.protocol_params.protocol_version_major,
+            );
+            let reply = encode_apply_tx_err(&rejection, if dijkstra { 7 } else { 6 });
+            (verdict, failures_of_reply(vec.era, &reply))
+        })
     }));
-    let validator = match validator {
-        Ok(Ok(())) => ValidatorVerdict::default(),
-        Ok(Err(errs)) => ValidatorVerdict {
-            classes: errs.iter().map(variant_name).collect(),
-            details: errs.iter().map(|e| e.to_string()).collect(),
-        },
-        Err(p) => {
-            return LedgerRun {
-                validator: None,
-                applied: Applied::Harness(format!("validator panicked: {}", panic_message(&p))),
-            }
-        }
+    let harness = |why: String| LedgerRun {
+        validator: None,
+        failures: vec![],
+        applied: Applied::Harness(why),
+    };
+    let (validator, failures) = match validator {
+        Ok(Ok(())) => (ValidatorVerdict::default(), vec![]),
+        Ok(Err((verdict, Ok(failures)))) => (verdict, failures),
+        Ok(Err((_, Err(e)))) => return harness(format!("the encoded rejection: {e}")),
+        Err(p) => return harness(format!("validator panicked: {}", panic_message(&p))),
     };
 
-    let applied = run(&mut state, &block(slot, vec![tx]));
+    let applied = run(&mut state, &block(vec.era, slot, vec![tx]));
     LedgerRun {
         validator: Some(validator),
+        failures,
         applied,
     }
 }
@@ -264,13 +356,13 @@ pub fn apply_newepoch(mut state: LedgerState, signal_epoch: u64) -> Applied {
     // ledger itself says the boundary adopts. A fixed Conway tag is rejected as
     // `WrongBlockEra` once the imported pulser enacts a hard fork at this
     // boundary, which is a verdict on the harness's block and not on the rule.
-    let mut b = block(signal_epoch * IMP_EPOCH_LENGTH, vec![]);
-    b.era = state.era_due_at_next_boundary();
-    if b.era == Era::Dijkstra {
-        // The block is not part of the rule either. The first one after the fork names version 12
-        // at least (`HeaderProtVerTooLow`, `Dijkstra/Rules/Bbody.hs`).
-        b.header.protocol_version.major = 12;
-        return without_the_translation(run(&mut state, &b));
+    // Nor is its header (`header_protocol_major`).
+    let before = state.era;
+    let era = state.era_due_at_next_boundary();
+    let b = block(era, signal_epoch * IMP_EPOCH_LENGTH, vec![]);
+    if before != era && era == Era::Dijkstra {
+        let vrf_keys = state.certs.vrf_key_hashes.keys().copied().collect();
+        return without_the_translation(run(&mut state, &b), &vrf_keys);
     }
     run(&mut state, &b)
 }
@@ -278,11 +370,30 @@ pub fn apply_newepoch(mut state: LedgerState, signal_epoch: u64) -> Applied {
 /// The state before the translation from Conway to Dijkstra, which is not part of the NEWEPOCH
 /// rule: without the parameters that `upgradeDijkstraPParams` adds (`Dijkstra/PParams.hs`). They
 /// have to be exactly those of the genesis, so nothing else is taken out of the comparison.
-fn without_the_translation(applied: Applied) -> Applied {
+///
+/// The boundary after the translation is Dijkstra's too, and its SNAP writes the size of the Leios
+/// committee and the age of its keys into the new snapshot (`Dijkstra/Rules/Snap.hs` L128), where
+/// Conway's writes 0 (`Shelley/Rules/Snap.hs` L86). They are taken back in the same way.
+///
+/// The translation also counts the VRF keys of the pools anew (`populateVRFKeyHashes`,
+/// `Dijkstra/Translation.hs` L118), "since the bookkeeping of the Conway era does not maintain them
+/// reliably". Conway's boundary only takes keys out of that map (`Shelley/Rules/PoolReap.hs`
+/// L214-216; its HARDFORK counts at version 11 alone, `Conway/Rules/HardFork.hs` L75-76), so a key
+/// that was not in it `before` is of the translation.
+fn without_the_translation(applied: Applied, before: &HashSet<Hash32>) -> Applied {
     let Applied::Accepted(mut state) = applied else {
         return applied;
     };
+    state
+        .certs
+        .vrf_key_hashes
+        .retain(|key, _| before.contains(key));
     let genesis = DijkstraGenesis::shipped_for_tests();
+    let own = state.epochs.protocol_params.dijkstra.as_ref();
+    let of_snap = (
+        own.map_or(0, |own| own.leios_committee_size),
+        state.leios_max_key_age(),
+    );
     let epochs = &mut state.epochs;
     for params in [
         &mut epochs.protocol_params,
@@ -295,6 +406,12 @@ fn without_the_translation(applied: Applied) -> Applied {
         }
         params.dijkstra = None;
         params.cost_models.plutus_v4 = None;
+    }
+    if let Some(mark) = &mut state.epochs.snapshots.mark {
+        if (mark.leios_committee_size, mark.leios_max_key_age) != of_snap {
+            return Applied::Harness("the snapshot is not that of Dijkstra's SNAP".into());
+        }
+        (mark.leios_committee_size, mark.leios_max_key_age) = (0, 0);
     }
     Applied::Accepted(state)
 }
@@ -315,7 +432,7 @@ fn run(state: &mut LedgerState, b: &Block) -> Applied {
     match r {
         Ok(Ok(())) => Applied::Accepted(Box::new(state.clone())),
         // `LedgerError`'s variant name: stable, carries no hashes or amounts.
-        Ok(Err(e)) => Applied::Rejected(variant_name(&e)),
+        Ok(Err(e)) => Applied::Rejected(variant_name(&e), e.to_string()),
         Err(p) => Applied::Harness(format!("apply_block panicked: {}", panic_message(&p))),
     }
 }

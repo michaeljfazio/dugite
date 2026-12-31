@@ -54,6 +54,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use dugite_primitives::era::Era;
+
 use crate::upstream::fixtures::workspace_root;
 use crate::upstream::ledger_rules_replay::replay::{decode_reject_observed, HaskellRule, Verdict};
 
@@ -203,21 +205,30 @@ pub fn is_decode_reject(observed: &str) -> bool {
     observed.starts_with("DECODE_REJECT")
 }
 
-/// The number of LEDGER and NEWEPOCH vectors each pinned corpus holds. A corpus
+/// `(era, LEDGER vectors, NEWEPOCH vectors)`.
+pub type EraCount = (Era, usize, usize);
+
+/// The number of LEDGER and NEWEPOCH vectors of each era that each pinned corpus holds. A corpus
 /// with fewer (a truncated download) fails instead of passing on what is left; a
 /// new corpus tag must be added here with its counts.
-pub const CORPUS_COUNTS: &[(&str, usize, usize)] = &[
-    ("conformance-corpus-v20261128-084556", 7478, 530),
+pub const CORPUS_COUNTS: &[(&str, &[EraCount])] = &[
+    (
+        "conformance-corpus-v20261128-084556",
+        &[(Era::Conway, 7478, 530)],
+    ),
     // Conway vectors only (Dijkstra excluded at capture: 8880 LEDGER, 591 NEWEPOCH).
-    ("conformance-corpus-v20261217-144327", 7992, 559),
+    (
+        "conformance-corpus-v20261217-144327",
+        &[(Era::Conway, 7992, 559)],
+    ),
 ];
 
-/// `(LEDGER, NEWEPOCH)` vector counts pinned for `tag`.
-pub fn pinned_counts(tag: &str) -> Option<(usize, usize)> {
+/// The vector counts pinned for `tag`.
+pub fn pinned_counts(tag: &str) -> Option<&'static [EraCount]> {
     CORPUS_COUNTS
         .iter()
-        .find(|(t, _, _)| *t == tag)
-        .map(|(_, l, n)| (*l, *n))
+        .find(|(t, _)| *t == tag)
+        .map(|(_, counts)| *counts)
 }
 
 /// One recorded entry.
@@ -421,7 +432,7 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
 /// when a result fits no issue (regeneration then fails; it never invents one).
 pub fn entry_for(id: &str, verdict: &Verdict) -> Result<Option<Entry>, String> {
     match verdict {
-        Verdict::Match => Ok(None),
+        Verdict::Match | Verdict::SameReject => Ok(None),
         Verdict::HarnessError(e) => Err(format!("{id}: harness error: {e}")),
         Verdict::DecodeReject(o) => {
             decode_reject_check(id, &manifest_tag()?, o)
@@ -505,8 +516,8 @@ pub fn gate(expected: &Expected, id: &str, verdict: &Verdict) -> Gate {
                 decode_reject_check(id, &expected.corpus_tag, o).expect_err("checked above"),
             )
         }
-        (Verdict::Match, None) => Gate::Ok,
-        (Verdict::Match, Some(r)) => Gate::NowMatches {
+        (Verdict::Match | Verdict::SameReject, None) => Gate::Ok,
+        (Verdict::Match | Verdict::SameReject, Some(r)) => Gate::NowMatches {
             recorded: r.clone(),
         },
         (Verdict::Diverges(o) | Verdict::AgreedReject(o) | Verdict::DecodeReject(o), None) => {

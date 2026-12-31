@@ -41,6 +41,12 @@ use crate::error::SerializationError;
 
 type Res<T> = Result<T, SerializationError>;
 
+/// A Dijkstra transaction in the form of a block, `[body, witness_set, auxiliary_data / nil,
+/// is_valid]`, and nothing after it.
+pub fn dijkstra_transaction_in_block(cbor: &[u8]) -> Res<Transaction> {
+    dijkstra::decode_endorsed_transaction(cbor)
+}
+
 std::thread_local! {
     /// The era a rule-level decode is made under (see [`with_era`]).
     static RULE_ERA: std::cell::Cell<Option<Era>> = const { std::cell::Cell::new(None) };

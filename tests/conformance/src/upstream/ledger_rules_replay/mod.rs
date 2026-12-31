@@ -10,10 +10,10 @@
 //!   linked to an open issue. See `imp_state.rs`, `apply.rs`, `replay.rs`, `compare.rs`.
 //!   * LEDGER accept/reject is dugite's VALIDATOR's verdict, not `apply_block`'s
 //!     (which applies Phase-1-invalid transactions of a confirmed block, #1131). A
-//!     vector with no `st_out` (Haskell rejected; the dump does not say which
-//!     predicate) is an `AGREED_REJECT` carrying dugite's reason when the validator
-//!     rejects, and a divergence when it accepts. A panic or decode failure is a
-//!     harness error.
+//!     vector that Haskell rejected with its predicate failures in the dump (12.0.1) must
+//!     be rejected with the same failures. One without them (11.2) is an `AGREED_REJECT`
+//!     carrying dugite's reason when the validator rejects, and a divergence when it
+//!     accepts. A panic or decode failure is a harness error.
 //!   * NEWEPOCH exercises ratification, enactment and proposal expiry through the
 //!     DRep pulser the import maps (`cgsDRepPulsingState`), the future parameters and
 //!     the committee's `SNothing` state. The import must accept the reward update
@@ -38,7 +38,9 @@
 //! conformance machinery to dump ALL test cases when `CONFORMANCE_CBOR_DUMP_PATH`
 //! is set (not just Haskell/Agda divergences).
 //!
-//! Two ImpSpec files are patched by `patch-impspec-core.py`:
+//! At the cardano-ledger of cardano-node 12.0.1 one file is patched,
+//! `Conformance/ImpTest.hs`, and only LEDGER and NEWEPOCH are captured. At that of 11.2 two files
+//! are patched by `patch-impspec-core.py`:
 //!
 //! 1. **`ExecSpecRule/Core.hs` — `testConformance`** (QuickCheck path)
 //!    — captures ENACT, DELEG, GOVCERT, POOL, CERT, CERTS, GOV
@@ -49,19 +51,22 @@
 //! The inputs come from ImpSpec's constrained-generator framework (authoritative).
 //! The expected outputs (`st_out`) are the Haskell STS results (authoritative).
 //!
-//! ## Vector format (5 files per test-case directory; st_out is optional)
+//! ## Vector format (the first 4 files are in every test-case directory)
 //!
 //! ```text
 //! <fixtures>/ledger-rules/<Rule>/<test_name>/
 //!   conformance_dump_ctx.cbor     -- ExecContext (0xF6 CBOR null for NEWEPOCH)
 //!   conformance_dump_env.cbor     -- Environment (0xF6 CBOR null for NEWEPOCH)
-//!   conformance_dump_st.cbor      -- State (NewEpochState array(7); LedgerState array(2) for LEDGER)
+//!   conformance_dump_st.cbor      -- State (NewEpochState; LedgerState for LEDGER)
 //!   conformance_dump_sig.cbor     -- Signal (EpochNo for NEWEPOCH; tx CBOR for LEDGER)
 //!   conformance_dump_st_out.cbor  -- Haskell expected final state (absent when STS rejects)
+//!   conformance_dump_failures.cbor -- The predicate failures, when LEDGER rejects (12.0.1)
+//!   conformance_dump_era.txt      -- `Conway` or `Dijkstra`; absent is Conway
 //! ```
 //!
-//! For LEDGER, `st` is a bare `LedgerState` (`array(2)`) and `env` a `LedgerEnv`;
-//! for NEWEPOCH, `st` is a bare `NewEpochState` (`array(7)`). The UTxO is inline.
+//! For LEDGER, `st` is a bare `LedgerState` (`array(2)`, `array(3)` at 12.0.1) and `env` a
+//! `LedgerEnv`; for NEWEPOCH, `st` is a bare `NewEpochState` (`array(7)`, other fields at 12.0.1).
+//! The UTxO is inline.
 //!
 //! Each test-case directory under a rule directory is decoded as one `ImpVector`.
 //! See `vector.rs` for the decoder, `bridge.rs` for the decode-only checks,
@@ -79,6 +84,8 @@ pub mod vector;
 
 use std::path::Path;
 use std::sync::OnceLock;
+
+use dugite_primitives::era::Era;
 
 use crate::upstream::ledger_rules_replay::expected::{gate, Entry, Expected, UPDATE_ENV};
 use crate::upstream::ledger_rules_replay::replay::{
@@ -186,18 +193,42 @@ pub const DETAIL_ENV: &str = "DUGITE_REPLAY_DETAIL";
 
 /// Print the evidence behind a verdict.
 pub fn report_detail(id: &str, r: &Replay) {
-    eprintln!("[detail] {id}: {:?}", r.verdict);
+    // Written in one piece: the vectors are replayed in parallel.
+    let mut out = String::new();
+    out.push_str(&format!("[detail] {id}: {:?}\n", r.verdict));
+    if let Some((ours, theirs)) = &r.reasons {
+        for (side, failures) in [("dugite ", ours), ("haskell", theirs)] {
+            for failure in failures {
+                out.push_str(&format!(
+                    "[detail]   {side} failure: {}\n",
+                    hex::encode(failure)
+                ));
+            }
+        }
+    }
+    if let Some(v) = &r.validator {
+        for (class, error) in v.classes.iter().zip(&v.details) {
+            out.push_str(&format!("[detail]   dugite error: {class}: {error}\n"));
+        }
+    }
+    if let Some(refusal) = &r.refusal {
+        out.push_str(&format!("[detail]   dugite refuses the block: {refusal}\n"));
+    }
     if let Some(post) = &r.post {
-        eprintln!("[detail]   post-state differences ({}):", post.diffs.len());
-        eprint!("{}", post.render(30));
+        out.push_str(&format!(
+            "[detail]   post-state differences ({}):\n",
+            post.diffs.len()
+        ));
+        out.push_str(&post.render(30));
     }
     if !r.pre.diffs.is_empty() {
-        eprintln!(
-            "[detail]   import (pre-state) differences ({}):",
+        out.push_str(&format!(
+            "[detail]   import (pre-state) differences ({}):\n",
             r.pre.diffs.len()
-        );
-        eprint!("{}", r.pre.render(30));
+        ));
+        out.push_str(&r.pre.render(30));
     }
+    eprint!("{out}");
 }
 
 fn committed_expected() -> &'static Result<Expected, String> {
@@ -264,11 +295,18 @@ pub fn check_one_test_dir_with(test_dir: &Path, hook: Option<PostHook<'_>>) -> V
     }
 }
 
+/// Set to `1` to make the report test print what every vector gives, by era and rule, without
+/// judging it: the first look at a corpus that `manifest.toml` does not pin yet, such as the
+/// artifact of a capture (`DUGITE_UPSTREAM_FIXTURES_DIR`). Never set in CI.
+pub const SURVEY_ENV: &str = "DUGITE_REPLAY_SURVEY";
+
 /// Per-rule tallies for the replayed rules.
 #[derive(Default)]
 struct Tally {
     applied: usize,
     matched: usize,
+    /// Haskell refused and dugite refuses with the same predicate failures.
+    same_reject: usize,
     diverged: usize,
     agreed_reject: usize,
     decode_reject: usize,
@@ -276,16 +314,53 @@ struct Tally {
     /// node's wire decoder refuses those bytes, so no rule result is compared.
     decode_reject_rule_accepted: usize,
     harness_errors: usize,
+    counts: Counts,
+}
+
+/// What was compared, in comparisons: a vector gives one of its post-state or one of its failure
+/// lists, and the first has as many fields as the state.
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    states: usize,
+    states_different: usize,
+    fields: usize,
+    fields_different: usize,
+    reasons: usize,
+    reasons_different: usize,
+}
+
+impl Counts {
+    fn of(r: &replay::Replay) -> Self {
+        let mut c = Self::default();
+        if let Some(post) = &r.post {
+            (c.states, c.states_different) = (1, usize::from(!post.matches()));
+            (c.fields, c.fields_different) = (post.fields, post.diffs.len());
+        }
+        if r.reasons.is_some() {
+            let differ = matches!(&r.verdict, Verdict::Diverges(o) if o.starts_with("REASON_"));
+            (c.reasons, c.reasons_different) = (1, usize::from(differ));
+        }
+        c
+    }
+
+    fn add(&mut self, other: Self) {
+        self.states += other.states;
+        self.states_different += other.states_different;
+        self.fields += other.fields;
+        self.fields_different += other.fields_different;
+        self.reasons += other.reasons;
+        self.reasons_different += other.reasons_different;
+    }
 }
 
 /// Coarse class of an observed result, for the summary: the text before the
-/// first space for rejections, `STATE_MISMATCH <groups>` for state diffs.
+/// digest, `STATE_MISMATCH <groups>` for state diffs.
 fn class_of(observed: &str) -> String {
     if let Some(rest) = observed.strip_prefix("STATE_MISMATCH ") {
         let post = rest.split_whitespace().next().unwrap_or("");
         format!("STATE_MISMATCH {post}")
     } else {
-        observed.to_string()
+        observed.split(" #").next().unwrap_or(observed).to_string()
     }
 }
 
@@ -295,7 +370,7 @@ enum Outcome {
     Replayed {
         rule: String,
         verdict: Verdict,
-        compared: Vec<&'static str>,
+        counts: Counts,
         pre_groups: Vec<&'static str>,
     },
     /// A decode-only rule that passed.
@@ -315,10 +390,14 @@ fn run_one(test_dir: &Path) -> Outcome {
     // `replay_vector` runs each replay on a fresh thread (see its doc), so the
     // verdict does not depend on what this worker thread replayed before.
     if let Some(replay) = replay_vector(&vec) {
+        let agrees = matches!(replay.verdict, Verdict::Match | Verdict::SameReject);
+        if !agrees && std::env::var(DETAIL_ENV).as_deref() == Ok("1") {
+            report_detail(&id, &replay);
+        }
         return Outcome::Replayed {
-            rule: vec.rule.clone(),
+            rule: format!("{:?} {}", vec.era, vec.rule),
             verdict: replay.verdict.clone(),
-            compared: replay.pre.compared.clone(),
+            counts: Counts::of(&replay),
             pre_groups: replay.pre.groups(),
         };
     }
@@ -377,7 +456,8 @@ pub fn run_apply_checks(dir: &Path) {
         Ok(e) => e,
         Err(e) => panic!("[ledger-rules] {e}"),
     };
-    let mut per_rule: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut per_rule: std::collections::BTreeMap<(Era, String), usize> = Default::default();
+    let mut failures = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     for d in collect_test_case_dirs(dir)
         .into_iter()
@@ -385,24 +465,29 @@ pub fn run_apply_checks(dir: &Path) {
     {
         let id = vector_id(&d);
         let rule = id.split('/').next().unwrap_or("").to_string();
-        if ids.insert(id) {
-            *per_rule.entry(rule).or_default() += 1;
+        match vector::era_of(&d) {
+            Err(e) => failures.push(format!("{id}: {e}")),
+            Ok(era) => *per_rule.entry((era, rule)).or_default() += 1,
         }
+        ids.insert(id);
     }
-    let mut failures = Vec::new();
     match expected::pinned_counts(&expected.corpus_tag) {
         None => failures.push(format!(
             "no vector counts are pinned for corpus `{}` (expected.rs CORPUS_COUNTS)",
             expected.corpus_tag
         )),
-        Some((ledger, newepoch)) => {
-            for (rule, want) in [("LEDGER", ledger), ("NEWEPOCH", newepoch)] {
-                let got = per_rule.get(rule).copied().unwrap_or(0);
-                if got != want {
-                    failures.push(format!(
-                        "{rule}: the corpus holds {got} vectors but {want} are pinned — a short or changed corpus"
-                    ));
-                }
+        Some(counts) => {
+            let pinned: std::collections::BTreeMap<_, _> = counts
+                .iter()
+                .flat_map(|(era, ledger, newepoch)| {
+                    [("LEDGER", ledger), ("NEWEPOCH", newepoch)]
+                        .map(|(rule, n)| ((*era, rule.to_string()), *n))
+                })
+                .collect();
+            if per_rule != pinned {
+                failures.push(format!(
+                    "the corpus holds {per_rule:?} vectors but {pinned:?} are pinned — a short or changed corpus"
+                ));
             }
         }
     }
@@ -414,17 +499,13 @@ pub fn run_apply_checks(dir: &Path) {
         }
     }
     eprintln!("[ledger-rules] ── contract (per-vector tests replay and gate each vector) ──");
-    for (rule, n) in &per_rule {
-        let entries = expected
-            .entries
-            .keys()
-            .filter(|k| k.starts_with(&format!("{rule}/")))
-            .count();
-        eprintln!(
-            "[ledger-rules]   {rule}: {n} vectors, {entries} recorded entries, {} plain matches",
-            n.saturating_sub(entries)
-        );
+    for ((era, rule), n) in &per_rule {
+        eprintln!("[ledger-rules]   {era:?} {rule}: {n} vectors");
     }
+    eprintln!(
+        "[ledger-rules]   {} recorded entries, all others match",
+        expected.entries.len()
+    );
     let mut by_issue: std::collections::BTreeMap<&str, usize> = Default::default();
     for e in expected.entries.values() {
         *by_issue.entry(e.issue.as_str()).or_default() += 1;
@@ -490,18 +571,19 @@ fn run_checks(dir: &Path, selection: Selection) {
 
     let replayed = selection == Selection::Replayed;
     let update = replayed && std::env::var(UPDATE_ENV).as_deref() == Ok("1");
-    if update
+    let survey = replayed && !update && std::env::var(SURVEY_ENV).as_deref() == Ok("1");
+    if (update || survey)
         && (std::env::var_os("CI").is_some()
             || std::env::var("DUGITE_REQUIRE_UPSTREAM").as_deref() == Ok("1"))
     {
         panic!(
-            "[ledger-rules] refusing to rewrite the expected-results file: CI or \
-             DUGITE_REQUIRE_UPSTREAM=1 is set. Regeneration is a local, reviewed act."
+            "[ledger-rules] refusing to rewrite the expected-results file, or to survey without \
+             judging: CI or DUGITE_REQUIRE_UPSTREAM=1 is set. Both are local, reviewed acts."
         );
     }
     // Updating records what was observed instead of judging it; a vector the
     // harness could not run still fails the run (see the `HarnessError` arm).
-    let expected = if !replayed || update {
+    let expected = if !replayed || update || survey {
         None
     } else {
         match committed_expected() {
@@ -536,7 +618,8 @@ fn run_checks(dir: &Path, selection: Selection) {
     let mut failures: Vec<String> = Vec::new();
     let mut tallies: std::collections::BTreeMap<String, Tally> = Default::default();
     let mut observed: std::collections::BTreeMap<String, Entry> = Default::default();
-    let mut classes: std::collections::BTreeMap<String, usize> = Default::default();
+    // Class -> how many, and the first of them.
+    let mut classes: std::collections::BTreeMap<String, (usize, String)> = Default::default();
     let mut seen_ids: std::collections::BTreeSet<String> = Default::default();
     let mut pre_lossy: std::collections::BTreeMap<&'static str, usize> = Default::default();
 
@@ -552,18 +635,19 @@ fn run_checks(dir: &Path, selection: Selection) {
             Outcome::Replayed {
                 rule,
                 verdict,
-                compared,
+                counts,
                 pre_groups,
             } => {
                 seen_ids.insert(id.clone());
-                let _ = compared;
                 for g in pre_groups {
                     *pre_lossy.entry(g).or_default() += 1;
                 }
                 let t = tallies.entry(rule.clone()).or_default();
                 t.applied += 1;
+                t.counts.add(counts);
                 match &verdict {
                     Verdict::Match => t.matched += 1,
+                    Verdict::SameReject => t.same_reject += 1,
                     Verdict::AgreedReject(_) => t.agreed_reject += 1,
                     // An unlisted (or unreviewed) decode rejection is a harness error.
                     Verdict::DecodeReject(o) => {
@@ -580,9 +664,10 @@ fn run_checks(dir: &Path, selection: Selection) {
                     }
                     Verdict::Diverges(o) => {
                         t.diverged += 1;
-                        *classes
+                        classes
                             .entry(format!("{rule} :: {}", class_of(o)))
-                            .or_default() += 1;
+                            .or_insert((0, id.clone()))
+                            .0 += 1;
                     }
                     Verdict::HarnessError(_) => t.harness_errors += 1,
                 }
@@ -650,18 +735,29 @@ fn run_checks(dir: &Path, selection: Selection) {
         );
         for (rule, t) in &tallies {
             eprintln!(
-                "[ledger-rules]   {rule}: applied {} · matched {} · agreed-reject {} · decode-reject {} · decode-reject (rule accepted, not compared) {} · diverged {} · harness errors {}",
+                "[ledger-rules]   {rule}: applied {} · matched {} · same reject {} · agreed-reject {} · decode-reject {} · decode-reject (rule accepted, not compared) {} · diverged {} · harness errors {}",
                 t.applied,
                 t.matched,
+                t.same_reject,
                 t.agreed_reject,
                 t.decode_reject,
                 t.decode_reject_rule_accepted,
                 t.diverged,
                 t.harness_errors
             );
+            let c = t.counts;
+            eprintln!(
+                "[ledger-rules]     comparisons: post-states {} ({} differ) · their fields {} ({} differ) · failure lists {} ({} differ)",
+                c.states,
+                c.states_different,
+                c.fields,
+                c.fields_different,
+                c.reasons,
+                c.reasons_different
+            );
         }
-        for (class, n) in &classes {
-            eprintln!("[ledger-rules]   diverged  {n:>5}  {class}");
+        for (class, (n, first)) in &classes {
+            eprintln!("[ledger-rules]   diverged  {n:>5}  {class}  (first: {first})");
         }
         eprintln!(
             "[ledger-rules] groups compared, post-state: {}",
@@ -694,6 +790,19 @@ fn run_checks(dir: &Path, selection: Selection) {
         );
     }
 
+    if survey {
+        eprintln!(
+            "[ledger-rules] SURVEY: nothing was judged. {} vector(s) would fail; the first:\n{}",
+            failures.len(),
+            failures
+                .iter()
+                .take(40)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        return;
+    }
     if !failures.is_empty() {
         let shown: Vec<_> = failures.iter().take(40).cloned().collect();
         panic!(
