@@ -530,15 +530,27 @@ async fn a_start_that_cuts_the_selection_selects_the_best_stored_chain() {
 }
 
 /// More forks with a refused block than one selection goes through, all longer than the
-/// one good fork, stored while the LoE held them back. Returns the node, the good fork's
-/// tip and the blocks that will be refused.
-async fn more_refused_forks_than_the_cap() -> (Harness, (u64, Hash32), Vec<Hash32>) {
+/// one good fork, stored while the LoE held them back.
+struct RefusedForks {
+    /// The tip of the node's chain.
+    ours: (u64, Hash32),
+    /// The tip of the good fork.
+    good: (u64, Hash32),
+    /// The blocks that will be refused.
+    refused: Vec<Hash32>,
+}
+
+async fn more_refused_forks_than_the_cap() -> (Harness, RefusedForks) {
     let (mut h, a) = harness().await;
+    h.enable_forging().await;
+    // A switch goes back to `a`: the stake of the forging pool must be there too.
+    h.node.reanchor_ledger_seq("test: a forging pool").await;
     let x = extend(&mut h, a.0 + 1, 2, a.1).await;
-    publish_loe(&h, &[a, x]);
-    // F2, and on it F3 and as many forks with a refused block 3 and a block 4.
-    let f = forge_chain(&mut h, x.0 + 20, a.1, 2..=3).await;
-    let mut from = f[1].at.0 + 1;
+    let ours = extend(&mut h, x.0 + 1, 3, x.1).await;
+    publish_loe(&h, &[a, x, ours]);
+    // F2, and on it F3 and F4, and as many forks with a refused block 3 and blocks 4 and 5.
+    let f = forge_chain(&mut h, ours.0 + 20, a.1, 2..=4).await;
+    let mut from = f[2].at.0 + 1;
     let mut stored: Vec<Vec<u8>> = f.iter().map(|b| b.cbor.clone()).collect();
     let mut refused = Vec::new();
     for _ in 0..super::MAX_RESELECT_ROUNDS + 4 {
@@ -549,32 +561,42 @@ async fn more_refused_forks_than_the_cap() -> (Harness, (u64, Hash32), Vec<Hash3
         let hash = *h.decode(&bad).unwrap().hash();
         stored.push(bad);
         refused.push(hash);
-        stored.push(
-            forge_chain(&mut h, slot + 1, hash, 4..=4)
-                .await
-                .remove(0)
-                .cbor,
-        );
+        let after = forge_chain(&mut h, slot + 1, hash, 4..=5).await;
+        stored.extend(after.into_iter().map(|b| b.cbor));
         from = slot + 1;
     }
     for cbor in &stored {
         h.deliver(cbor).await;
     }
-    assert_tip(&h, x, "control: the LoE holds the forks back").await;
+    assert_tip(&h, ours, "control: the LoE holds the forks back").await;
     h.node.loe_out.store(Arc::new(LoeState::Disabled));
     h.node.reselect.take();
-    (h, f[1].at, refused)
+    let good = f[2].at;
+    (
+        h,
+        RefusedForks {
+            ours,
+            good,
+            refused,
+        },
+    )
+}
+
+/// The node is on its chain again, with everything it has.
+async fn assert_back(h: &Harness, ours: (u64, Hash32)) {
+    assert_tip(h, ours, "back on our chain").await;
+    assert_eq!(h.node.chain_db.read().await.visible_tip(), point(ours));
 }
 
 /// The node stays on its chain, looks again after a while with no new block, and
 /// reaches the good one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selection_that_ends_at_the_cap_goes_on_later() {
-    let (mut h, good, refused) = more_refused_forks_than_the_cap().await;
+    let (mut h, forks) = more_refused_forks_than_the_cap().await;
+    let (good, refused) = (forks.good, forks.refused);
 
     h.node.reprocess_stored_blocks().await;
-    assert_ne!(h.ledger_tip_point().await, point(good), "control: the cap");
-    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+    assert_back(&h, forks.ours).await;
     assert!(
         !h.node.reselect.is_pending(),
         "not at once: it must not spin"
@@ -593,6 +615,21 @@ async fn a_selection_that_ends_at_the_cap_goes_on_later() {
     );
 }
 
+/// Haskell is on its chain all the time while it validates others. Here the slot after a
+/// selection that ended at the cap is ours, and the block goes on from our chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn our_slot_is_met_right_after_a_selection_that_ends_at_the_cap() {
+    let (mut h, forks) = more_refused_forks_than_the_cap().await;
+    h.node.reprocess_stored_blocks().await;
+    let forged = h
+        .forge_first_block_in(forks.ours.0 + 1, forks.ours.0 + 200)
+        .await;
+    let forged = forged.expect("a block of ours");
+    let db = h.node.chain_db.read().await;
+    assert_eq!(db.visible_tip(), point(forged));
+    assert!(db.is_on_chain(&forks.ours.1), "on our chain");
+}
+
 async fn still_stored(h: &Harness, blocks: &[Hash32]) -> usize {
     let db = h.node.chain_db.read().await;
     blocks.iter().filter(|hash| db.has_block(hash)).count()
@@ -602,13 +639,14 @@ async fn still_stored(h: &Harness, blocks: &[Hash32]) -> usize {
 /// start, and removes what it refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_that_ends_at_the_cap_removes_what_the_later_pass_refuses() {
-    let (mut h, good, refused) = more_refused_forks_than_the_cap().await;
+    let (mut h, forks) = more_refused_forks_than_the_cap().await;
+    let (good, refused) = (forks.good, forks.refused);
     let (_stop, rx) = tokio::sync::watch::channel(false);
     h.node.settle_chain_db_with_ledger(&rx).await;
     assert_eq!(still_stored(&h, &refused).await, refused.len(), "control");
 
     assert!(serve_reselect(&mut h).await, "the start asks");
-    assert_ne!(h.ledger_tip_point().await, point(good), "control: the cap");
+    assert_back(&h, forks.ours).await;
     let left = still_stored(&h, &refused).await;
     assert!(left > 0 && left < refused.len(), "control: {left}");
 

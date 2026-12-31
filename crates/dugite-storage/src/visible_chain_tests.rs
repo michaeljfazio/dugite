@@ -887,6 +887,8 @@ struct Selecting {
     invalid: HashSet<Hash32>,
     settled: bool,
     capped: usize,
+    /// Selections that went back to the current chain after `cap` passes.
+    given_up: usize,
     switched: usize,
     /// Switches back to the visible chain, which the selection had left.
     returned: usize,
@@ -910,8 +912,15 @@ impl Selecting {
         self.w.db.rollback_to_point(&to).unwrap();
     }
 
-    /// What the node does with the answer of a pass. It gives up after `cap` more passes.
-    fn follow(&mut self, mut result: AddBlockResult, trigger: Option<Hash32>, cap: usize) {
+    /// What the node does with the answer of a pass. After `cap` more passes it goes back to its
+    /// chain, or, if it `stops`, stays where it is.
+    fn follow(
+        &mut self,
+        mut result: AddBlockResult,
+        trigger: Option<Hash32>,
+        cap: usize,
+        stops: bool,
+    ) {
         let mut failed = FailedSwitch {
             trigger,
             ..Default::default()
@@ -927,7 +936,9 @@ impl Selecting {
                 AddBlockResult::TriggeredFork { apply, .. } => {
                     self.switched += 1;
                     let visible = self.w.visible();
-                    self.returned += usize::from(visible.last() == apply.last());
+                    let back = visible.last() == apply.last();
+                    assert!(back || !failed.given_up, "to {:?}", apply.last());
+                    self.returned += usize::from(back);
                     let bad = apply.iter().find(|at| self.refused.contains(*at)).copied();
                     let Some(bad) = bad else {
                         self.settled = true;
@@ -936,9 +947,13 @@ impl Selecting {
                     self.refuse(bad);
                     failed.tried.push(apply);
                     if failed.tried.len() > cap {
-                        self.capped += 1;
-                        self.settled = false;
-                        return;
+                        if stops {
+                            self.capped += 1;
+                            self.settled = false;
+                            return;
+                        }
+                        self.given_up += usize::from(!failed.given_up);
+                        failed.given_up = true;
                     }
                     result = self.pass(Candidates::After(failed.clone()));
                 }
@@ -956,22 +971,26 @@ impl Selecting {
 /// If it did not, it would not later either: a node that makes the only blocks would never go on.
 #[test]
 fn a_settled_selection_is_visible() {
-    let (mut capped, mut switched, mut returned) = (0, 0, 0);
-    for seed in 0..60u64 {
+    let (mut capped, mut given_up, mut switched, mut returned) = (0, 0, 0, 0);
+    for seed in 0..200u64 {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) + 7);
         let mut w = World::new();
         w.era = [Era::Conway, Era::Conway, Era::Babbage][seed as usize % 3];
+        // Nothing opens the database again.
+        w.db.set_volatile_wal_sync_per_write(false);
         let mut node = Selecting {
             w,
             refused: HashSet::new(),
             invalid: HashSet::new(),
             settled: true,
             capped: 0,
+            given_up: 0,
             switched: 0,
             returned: 0,
         };
         for step in 0..150 {
             let cap = random.below(3);
+            let stops = random.below(2) == 0;
             match random.below(10) {
                 0..=6 => {
                     let mut near = node.w.visible();
@@ -1004,8 +1023,11 @@ fn a_settled_selection_is_visible() {
                     if random.below(6) == 0 {
                         node.refused.insert(at);
                     }
-                    let result = node.pass(Candidates::Containing(at));
-                    node.follow(result, Some(at), cap);
+                    // Several blocks can wait for the next selection.
+                    if random.below(3) > 0 {
+                        let result = node.pass(Candidates::Containing(at));
+                        node.follow(result, Some(at), cap, stops);
+                    }
                 }
                 7 if node.settled => {
                     let retain = K as u64 + random.below(3) as u64;
@@ -1013,7 +1035,7 @@ fn a_settled_selection_is_visible() {
                 }
                 _ => {
                     let result = node.pass(Candidates::All);
-                    node.follow(result, None, cap);
+                    node.follow(result, None, cap, stops);
                 }
             }
             let what = format!("seed {seed}, step {step}");
@@ -1029,11 +1051,12 @@ fn a_settled_selection_is_visible() {
             node.w.check(&node.invalid, &what);
         }
         capped += node.capped;
+        given_up += node.given_up;
         switched += node.switched;
         returned += node.returned;
     }
-    println!("capped {capped}, switched {switched}, returned {returned}");
-    assert!(capped >= 50 && switched >= 200 && returned >= 20);
+    println!("capped {capped}, given up {given_up}, switched {switched}, returned {returned}");
+    assert!(capped >= 50 && given_up >= 50 && switched >= 200 && returned >= 20);
 }
 
 /// What the step adds to the time between a block's adoption and its announcement.

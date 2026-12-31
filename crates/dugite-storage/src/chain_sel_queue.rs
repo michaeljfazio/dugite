@@ -108,6 +108,10 @@ pub struct FailedSwitch {
     /// be gone from the store, which cuts the candidates it was in off from
     /// `trigger`; what precedes it is still a candidate.
     pub tried: Vec<Vec<BlockHeaderHash>>,
+    /// Too many were refused: no further candidate is tried now. The selection goes
+    /// back to the current chain, unless what is still selected, which is validated,
+    /// is better.
+    pub given_up: bool,
 }
 
 /// Which stored chains a selection pass looks at.
@@ -591,6 +595,7 @@ fn candidate_tips(
             db.maximal_candidates(block, invalid)
         }
         Candidates::All => all(),
+        Candidates::After(failed) if failed.given_up => Vec::new(),
         Candidates::After(failed) => {
             let mut tips = match &failed.trigger {
                 None => all(),
