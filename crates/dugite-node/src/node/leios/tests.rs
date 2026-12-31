@@ -498,6 +498,84 @@ async fn a_certificate_in_a_header_is_an_offer() {
     assert!(matches!(requests.try_recv(), Ok(Request::Body(at)) if at == point));
 }
 
+/// A header that announces, and one after it that claims a certificate, each as it is on the wire.
+async fn a_claim(h: &Harness, of: Announced) -> [Vec<u8>; 2] {
+    let first = Content {
+        announces: Some(of),
+        ..PLAIN
+    };
+    let first = wire_header(&h.next(40, 2, Hash32::ZERO, first).await);
+    let facts = WireHeader::read(&first, 0).unwrap().facts;
+    let hash = Hash32::from_bytes(facts.hash);
+    let second = h.next(facts.slot + GAP, 3, hash, CERTIFIES).await;
+    [first, wire_header(&second)]
+}
+
+fn hash_of(wrapped: &[u8]) -> Hash32 {
+    Hash32::from_bytes(WireHeader::read(wrapped, 0).unwrap().facts.hash)
+}
+
+/// The ChainSync client of `peer` begins with this header, as after a rollback.
+async fn pass(net: &LeiosNet, peer: &LeiosPeer, wrapped: &[u8]) -> Result<(), String> {
+    let read = WireHeader::read(wrapped, 0).unwrap();
+    let mut before = Predecessor::default();
+    net.header_passed(Some(peer), &mut before, &read, wrapped)
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_after_a_rollback_is_an_offer() {
+    let (h, net) = net(100).await;
+    let [first, second] = a_claim(&h, Announced::Payments).await;
+    let (peer, mut requests) = net.start_peer();
+    pass(&net, &peer, &first).await.unwrap();
+    pass(&net, &peer, &second).await.unwrap();
+    net.fetch.lock().decide(|_| None, None);
+    assert!(matches!(requests.try_recv(), Ok(Request::Body(_))));
+}
+
+/// While we sync from one peer, the others only say that they have the same chain. They are asked
+/// for its endorser blocks all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_offers_what_its_headers_certify() {
+    let (h, net) = net(100).await;
+    let [first, second] = a_claim(&h, Announced::Payments).await;
+    let (dynamo, _to_dynamo) = net.start_peer();
+    pass(&net, &dynamo, &first).await.unwrap();
+    pass(&net, &dynamo, &second).await.unwrap();
+    drop(dynamo);
+    let (jumper, mut requests) = net.start_peer();
+    let jump = [&first, &second].map(|header| hash_of(header));
+    net.jumped(&jumper, jump[..1].iter().copied()).unwrap();
+    net.fetch.lock().decide(|_| None, None);
+    assert!(requests.try_recv().is_err(), "it is not in the jump");
+    net.jumped(&jumper, jump.into_iter()).unwrap();
+    net.fetch.lock().decide(|_| None, None);
+    assert!(matches!(requests.try_recv(), Ok(Request::Body(_))));
+    net.jumped(&jumper, jump.into_iter()).unwrap();
+    net.fetch.lock().decide(|_| None, None);
+    assert!(requests.try_recv().is_err(), "once");
+}
+
+/// (`ExnLeiosTwoCertificationClaims`)
+#[tokio::test(flavor = "multi_thread")]
+async fn two_claims_for_one_election_are_an_offence() {
+    let (h, net) = net(100).await;
+    let ours = a_claim(&h, Announced::Payments).await;
+    let other = a_claim(&h, Announced::OfSize(900)).await;
+    let slot = |header: &[u8]| WireHeader::read(header, 0).unwrap().facts.slot;
+    assert_eq!(slot(&ours[0]), slot(&other[0]), "control: one election");
+    let (dynamo, _to_dynamo) = net.start_peer();
+    let (jumper, _to_jumper) = net.start_peer();
+    for header in &ours {
+        pass(&net, &dynamo, header).await.unwrap();
+    }
+    pass(&net, &jumper, &other[0]).await.unwrap();
+    pass(&net, &jumper, &other[1]).await.unwrap();
+    let why = net.jumped(&jumper, ours.iter().map(|header| hash_of(header)));
+    assert!(why.unwrap_err().contains("two endorser blocks of one pool"));
+}
+
 /// `minCertificationSlot`: 3 announcement periods of 1 s, 4 s to vote and 7 s to spread.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_certificate_can_come_after_all_three_periods() {

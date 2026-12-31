@@ -3688,6 +3688,7 @@ async fn run_csj_jumper_loop(
     notify: &tokio::sync::Notify,
     peer_state: &crate::genesis_peer_state::PeerChainState,
     byron_epoch_length: u64,
+    leios: Option<(&super::leios::LeiosNet, &super::leios::LeiosPeer)>,
     cancel: &CancellationToken,
 ) -> Result<JumperExit> {
     use crate::csj::CsjInstruction;
@@ -3784,6 +3785,14 @@ async fn run_csj_jumper_loop(
                     // whatever role this peer later assumes, it must
                     // re-intersect at the frontier before streaming (#735).
                     cursor_jumped = true;
+                }
+                if let Some((leios, peer)) = leios.filter(|_| accepted) {
+                    let headers = ji.fragment.entries.iter();
+                    let headers =
+                        headers.map(|e| dugite_primitives::hash::Hash32::from_bytes(e.hash));
+                    leios
+                        .jumped(peer, headers)
+                        .map_err(|why| anyhow::anyhow!("CSJ: {peer_addr}: {why}"))?;
                 }
                 let replace = if is_good_point {
                     csj.process_good_point_result(&peer_addr, accepted)
@@ -4195,6 +4204,9 @@ pub(crate) async fn chainsync_client_task(
             &csj_notify,
             &peer_state,
             byron_epoch_length,
+            leios
+                .as_ref()
+                .and_then(|(net, peer)| Some((&**net, &**peer.as_ref()?))),
             &cancel,
         )
         .await?;
@@ -5860,6 +5872,7 @@ mod chainsync_task_tests {
             &notify,
             &peer_state,
             21_600,
+            None,
             &stop,
         );
         let result = tokio::time::timeout(hour, jump).await.expect("a limit");
@@ -5934,6 +5947,7 @@ mod chainsync_task_tests {
             &notify,
             &peer_state,
             21_600,
+            None,
             &stop,
         );
         let (exit, ()) = tokio::join!(client, server);
