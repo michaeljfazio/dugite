@@ -515,35 +515,6 @@ fn sub_transaction_build_raw_rejects_duplicate_guards() {
     refused_like_cardano_cli(V11, &dugite(V11, &a), "subtx/dup-guards", &out);
 }
 
-/// An option cardano-cli has but dugite-cli does not implement must be
-/// refused, with nothing written, never silently ignored.
-#[test]
-fn sub_transaction_build_raw_refuses_unimplemented_options() {
-    let dir = scratch("unimplemented");
-    let minimal = std::fs::read_to_string(golden(V11).join("subtx/minimal.args")).unwrap();
-    for extra in [
-        vec![
-            "--mint",
-            "1 00000000000000000000000000000000000000000000000000000000",
-        ],
-        vec!["--metadata-json-file", "x.json"],
-        vec!["--tx-out-inline-datum-value", "1"],
-        vec!["--withdrawal-script-file", "keys/script.json"],
-        vec!["--vote-file", "x.vote"],
-    ] {
-        let out = dir.join("x.raw");
-        let mut a = vec!["dijkstra", "sub-transaction", "build-raw"];
-        a.extend(minimal.lines());
-        a.extend(extra.iter().copied());
-        a.extend(["--out-file", out.to_str().unwrap()]);
-        let o = dugite(V11, &a);
-        assert!(!o.status.success(), "{extra:?} accepted");
-        let err = String::from_utf8_lossy(&o.stderr);
-        assert!(err.contains("does not implement"), "{extra:?}: {err}");
-        assert!(!out.exists(), "{extra:?}: output written");
-    }
-}
-
 /// `sign` refuses a Byron key before it reads the sub-transaction: the
 /// golden's `--sub-tx-file` does not exist, and cardano-cli still reports
 /// the Byron key.

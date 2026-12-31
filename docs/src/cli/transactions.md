@@ -289,8 +289,21 @@ rest. `build` does that without being asked, as cardano-cli does, but it prints 
 sub-transactions these are and how much each lacks. With `--fee`, and in `build-raw`, it does not know
 the inputs, so look at the outputs yourself: `transaction view` prints every sub-transaction.
 
-Refused by name so far: PlutusV4 scripts, scripts as guards, and script witnesses in a
-sub-transaction. `sign`, `witness`, `assemble`, `txid`, `calculate-min-fee` and `submit` take the era
+Scripts can be guards of a transaction, and a PlutusV4 script can be used wherever a Plutus script
+can:
+
+| Argument | Description |
+|----------|-------------|
+| `--guard-script-file` | A script that has to agree to the transaction. A Plutus script has to be PlutusV4 and needs a redeemer (`--guard-redeemer-file`, `-cbor-file` or `-value`) and `--guard-execution-units`, a native script takes neither |
+| `--guard-script-hash` | A script of which only the hash is given |
+| `--guard-key-hash` | A key that has to sign, as `--required-signer-hash` |
+| `--top-level-guard-key-hash`, `--top-level-guard-script-hash`, `--top-level-guard-script-file` | In a sub-transaction: a guard that the transaction around it has to have. `--top-level-guard-datum-*` gives a script its datum |
+
+`dijkstra sub-transaction build-raw` takes the scripts, datums, metadata and other fields of
+`transaction build-raw`, but it runs only PlutusV4 scripts. If it runs one it needs
+`--protocol-params-file`.
+
+`sign`, `witness`, `assemble`, `txid`, `calculate-min-fee` and `submit` take the era
 from the file, with or without `dijkstra` in front.
 
 ## Signing a Transaction

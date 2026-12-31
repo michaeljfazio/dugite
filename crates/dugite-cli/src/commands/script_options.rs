@@ -191,10 +191,13 @@ impl ScriptOption {
                 "The native script of the --{owner} before it is the reference script of this \
                  output (tx_hash#index).{index}"
             ),
+            Kind::Version(PlutusVersion::V4) => {
+                "Dijkstra: the reference script is of PlutusV4".into()
+            }
             Kind::Version(version) => format!("The reference script is of Plutus{version:?}"),
             Kind::Datum(kind) => format!(
-                "Datum of the --{owner} before it, {}. Only a PlutusV3 script can do without a \
-                 datum.{index}",
+                "Datum of the --{owner} before it, {}. Only a PlutusV3 or PlutusV4 script can do \
+                 without a datum.{index}",
                 form(kind)
             ),
             Kind::InlineDatum => {
@@ -338,7 +341,7 @@ const TX_IN: Group = Group {
         file_option!("tx-in"),
         datum_options!("tx-in", At::File),
         run_options!("tx-in", At::File),
-        reference_options!("spending", V2 "v2", V3 "v3"),
+        reference_options!("spending", V2 "v2", V3 "v3", V4 "v4"),
         datum_options!("spending-reference-tx-in", At::PlutusReference),
         run_options!("spending-reference-tx-in", At::PlutusReference),
         &[option(
@@ -356,7 +359,7 @@ const MINT: Group = Group {
     options: &[
         file_option!("mint"),
         run_options!("mint", At::File),
-        reference_options!("mint", V2 "v2", V3 "v3"),
+        reference_options!("mint", V2 "v2", V3 "v3", V4 "v4"),
         run_options!("mint-reference-tx-in", At::PlutusReference),
         &[
             option(
@@ -376,7 +379,7 @@ const CERTIFICATE: Group = Group {
     options: &[
         file_option!("certificate"),
         run_options!("certificate", At::File),
-        reference_options!("certificate", V2 "v2", V3 "v3"),
+        reference_options!("certificate", V2 "v2", V3 "v3", V4 "v4"),
         run_options!("certificate-reference-tx-in", At::PlutusReference),
     ],
 };
@@ -388,7 +391,7 @@ const WITHDRAWAL: Group = Group {
     options: &[
         file_option!("withdrawal"),
         run_options!("withdrawal", At::File),
-        reference_options!("withdrawal", V2 "v2", V3 "v3"),
+        reference_options!("withdrawal", V2 "v2", V3 "v3", V4 "v4"),
         run_options!("withdrawal-reference-tx-in", At::PlutusReference),
     ],
 };
@@ -401,7 +404,7 @@ const VOTE: Group = Group {
     options: &[
         file_option!("vote"),
         run_options!("vote", At::File),
-        reference_options!("vote", V3 "v3"),
+        reference_options!("vote", V3 "v3", V4 "v4"),
         run_options!("vote-reference-tx-in", At::PlutusReference),
     ],
 };
@@ -413,7 +416,7 @@ const PROPOSAL: Group = Group {
     options: &[
         file_option!("proposal"),
         run_options!("proposal", At::File),
-        reference_options!("proposal", V3 "v3"),
+        reference_options!("proposal", V3 "v3", V4 "v4"),
         run_options!("proposal-reference-tx-in", At::PlutusReference),
     ],
 };

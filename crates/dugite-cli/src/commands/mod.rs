@@ -14,6 +14,7 @@ pub mod friendly;
 pub mod genesis;
 mod gov_state;
 pub mod governance;
+mod guards;
 pub mod hash;
 mod haskell_json;
 pub(crate) mod kes_period_info;

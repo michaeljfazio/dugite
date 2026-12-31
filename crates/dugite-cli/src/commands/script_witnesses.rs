@@ -5,15 +5,53 @@
 //!
 //! [`script_options`]: super::script_options
 
-use super::script_file::Script;
+use super::guards::{wrong_in_sub, Guard};
+use super::script_file::{era_version, Script};
 use super::script_options::{Datum, Run, ScriptArgs, Scripted};
 use super::transaction::{parse_execution_units, parse_tx_input, PlutusVersion, ScriptWitness};
+use super::tx_file::TxEra;
 use anyhow::{bail, ensure, Context, Result};
-use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::credentials::Credential;
+use dugite_primitives::hash::{blake2b_224_tagged, Hash28, Hash32};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// What a script stands behind. The numbers are those of cardano-ledger's `ConwayPlutusPurpose`.
+/// What the scripts belong to, which decides what languages they can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Within {
+    Transaction(TxEra),
+    SubTransaction,
+}
+
+impl Within {
+    pub fn era(self) -> TxEra {
+        match self {
+            Self::Transaction(era) => era,
+            Self::SubTransaction => TxEra::Dijkstra,
+        }
+    }
+
+    /// Whether a script of this language can run here.
+    fn check(self, version: PlutusVersion) -> Result<()> {
+        if self == Self::SubTransaction && version != PlutusVersion::V4 {
+            return Err(wrong_in_sub(version));
+        }
+        check_language(version, self.era())
+    }
+}
+
+/// PlutusV4 came with Dijkstra.
+pub(super) fn check_language(version: PlutusVersion, era: TxEra) -> Result<()> {
+    ensure!(
+        version != PlutusVersion::V4 || era == TxEra::Dijkstra,
+        "PlutusV4 is not supported in the {} era",
+        era.name()
+    );
+    Ok(())
+}
+
+/// What a script stands behind. The numbers are those of cardano-ledger's `ConwayPlutusPurpose` and
+/// `DijkstraPlutusPurpose`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Purpose {
     Spend = 0,
@@ -22,11 +60,13 @@ pub(super) enum Purpose {
     Withdrawal = 3,
     Vote = 4,
     Proposal = 5,
+    Guard = 6,
 }
 
 /// All that the options with scripts add to a transaction.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct ScriptWitnesses {
+    within: Within,
     pub plutus: Vec<ScriptWitness>,
     /// The CBOR of native scripts
     pub native: Vec<Vec<u8>>,
@@ -47,38 +87,55 @@ enum Loaded {
     Nothing,
 }
 
-fn load(args: &ScriptArgs) -> Result<Loaded> {
-    match args {
-        ScriptArgs::SimpleReference { .. } => Ok(Loaded::Nothing),
-        ScriptArgs::PlutusReference { version, run, .. } => Ok(Loaded::Plutus {
-            version: *version,
-            script: None,
-            run: run.clone(),
-        }),
-        ScriptArgs::File(path, run) => load_file(path, run.as_ref()),
-    }
-}
-
-fn load_file(path: &Path, run: Option<&Run>) -> Result<Loaded> {
-    match (Script::read_checked(path)?, run) {
-        (Script::Native(cbor), None) => Ok(Loaded::Native(cbor)),
-        (Script::Plutus(version, script), Some(run)) => Ok(Loaded::Plutus {
-            version,
-            script: Some(script),
-            run: run.clone(),
-        }),
-        (Script::Native(_), Some(_)) => bail!(
-            "'{}' has a native script, which takes no redeemer, no datum and no execution units",
-            path.display()
-        ),
-        (Script::Plutus(..), None) => bail!(
-            "'{}' has a Plutus script, which needs its redeemer and execution units",
-            path.display()
-        ),
-    }
-}
-
 impl ScriptWitnesses {
+    pub(super) fn new(within: Within) -> Self {
+        Self {
+            within,
+            plutus: Vec::new(),
+            native: Vec::new(),
+            reference_inputs: Vec::new(),
+        }
+    }
+
+    fn load(&self, args: &ScriptArgs) -> Result<Loaded> {
+        match args {
+            ScriptArgs::SimpleReference { .. } => Ok(Loaded::Nothing),
+            ScriptArgs::PlutusReference { version, run, .. } => {
+                self.within.check(*version)?;
+                Ok(Loaded::Plutus {
+                    version: *version,
+                    script: None,
+                    run: run.clone(),
+                })
+            }
+            ScriptArgs::File(path, run) => self.load_file(path, run.as_ref()),
+        }
+    }
+
+    fn load_file(&self, path: &Path, run: Option<&Run>) -> Result<Loaded> {
+        if let Script::Plutus(version, _) = Script::read(path)? {
+            let file = || format!("the script in '{}'", path.display());
+            self.within.check(version).with_context(file)?;
+        }
+        let script = Script::read_checked(path, era_version(self.within.era()))?;
+        match (script, run) {
+            (Script::Native(cbor), None) => Ok(Loaded::Native(cbor)),
+            (Script::Plutus(version, script), Some(run)) => Ok(Loaded::Plutus {
+                version,
+                script: Some(script),
+                run: run.clone(),
+            }),
+            (Script::Native(_), Some(_)) => bail!(
+                "'{}' has a native script, which takes no redeemer, no datum and no execution units",
+                path.display()
+            ),
+            (Script::Plutus(..), None) => bail!(
+                "'{}' has a Plutus script, which needs its redeemer and execution units",
+                path.display()
+            ),
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.plutus.is_empty() && self.native.is_empty() && self.reference_inputs.is_empty()
     }
@@ -137,14 +194,15 @@ impl ScriptWitnesses {
                 tx_in.text
             );
             self.add_reference(args)?;
-            let script = load(args)?;
+            let script = self.load(args)?;
             if let Loaded::Plutus { version, run, .. } = &script {
-                // CIP-69: a PlutusV3 script can do without a datum.
+                // CIP-69: a script can do without a datum from PlutusV3 on.
                 ensure!(
-                    run.datum != Datum::NotGiven || *version == PlutusVersion::V3,
+                    run.datum != Datum::NotGiven
+                        || matches!(version, PlutusVersion::V3 | PlutusVersion::V4),
                     "the input {} needs its datum, --tx-in-datum-file for example, or \
                      --tx-in-inline-datum-present if the datum is in the output: only a PlutusV3 \
-                     script can do without",
+                     or PlutusV4 script can do without",
                     tx_in.text
                 );
             }
@@ -169,7 +227,7 @@ impl ScriptWitnesses {
             let script = match one.scripts.first() {
                 Some(args) => {
                     self.add_reference(args)?;
-                    load(args)?
+                    self.load(args)?
                 }
                 None => Loaded::Nothing,
             };
@@ -200,7 +258,7 @@ impl ScriptWitnesses {
                 continue;
             };
             self.add_reference(args)?;
-            let script = load(args)?;
+            let script = self.load(args)?;
             // cardano-cli counts a redeemer for each time, and the body has the account once.
             ensure!(
                 !matches!(script, Loaded::Plutus { .. })
@@ -229,7 +287,7 @@ impl ScriptWitnesses {
                 continue;
             };
             self.add_reference(args)?;
-            let script = load(args)?;
+            let script = self.load(args)?;
             if first {
                 self.add(script, Purpose::Vote, *voter)?;
             }
@@ -264,7 +322,7 @@ impl ScriptWitnesses {
                 .with_context(|| {
                     format!("--mint has no asset of the policy {policy}, which has a script")
                 })?;
-            last.insert(index, load(args)?);
+            last.insert(index, self.load(args)?);
         }
         if let Some(index) = (0..policies.len()).find(|index| !last.contains_key(index)) {
             bail!(
@@ -276,5 +334,53 @@ impl ScriptWitnesses {
             self.add(script, Purpose::Mint, index)?;
         }
         Ok(())
+    }
+
+    /// `guards` are those of the body, in its order. The index counts the keys among them too.
+    pub(super) fn add_guards(&mut self, guards: &[Guard]) -> Result<()> {
+        for (index, guard) in guards.iter().enumerate() {
+            self.reference_inputs.extend(guard.reference);
+            let mut script_bytes = None;
+            match &guard.script {
+                Some(Script::Native(cbor)) => self.native.push(cbor.clone()),
+                Some(Script::Plutus(_, script)) => script_bytes = Some(script.clone()),
+                None => {}
+            }
+            if let Some((redeemer, units)) = &guard.run {
+                self.plutus.push(ScriptWitness {
+                    // Of the others only a native script can be a guard.
+                    version: PlutusVersion::V4,
+                    script_bytes,
+                    datum_cbor: None,
+                    redeemer_data_cbor: redeemer.clone(),
+                    ex_units: *units,
+                    purpose: Purpose::Guard,
+                    redeemer_index: u32::try_from(index)?,
+                });
+            }
+        }
+        // Of a guard that is only a hash another option may have the script.
+        for guard in guards {
+            if let Credential::Script(hash) = &guard.credential {
+                if let Some(is_plutus) = self.is_plutus(hash) {
+                    guard.check_run(is_plutus)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the script with this hash is a Plutus script, if it is here.
+    fn is_plutus(&self, hash: &Hash28) -> Option<bool> {
+        let mut native = self.native.iter();
+        if native.any(|script| blake2b_224_tagged(0, script) == *hash) {
+            return Some(false);
+        }
+        let mut plutus = self.plutus.iter();
+        let is_it = plutus.any(|witness| {
+            let script = witness.script_bytes.as_deref();
+            script.is_some_and(|s| blake2b_224_tagged(witness.version.tag(), s) == *hash)
+        });
+        is_it.then_some(true)
     }
 }

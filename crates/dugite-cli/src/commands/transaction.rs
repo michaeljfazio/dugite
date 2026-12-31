@@ -1,11 +1,12 @@
 use super::address_text::{payment_address, shelley_payment_address};
 use super::balance::{self, Unbalanced};
 use super::envelope::{NodeNetwork, NodeSocket};
+use super::guards::{credential_cbor, Guard, ScriptGuards};
 use super::min_fee::{elements, Measured, Parameters};
 use super::query::connect_and_acquire;
-use super::script_file::Script;
+use super::script_file::{Script, NEWEST_VERSION};
 use super::script_options::ScriptOptions;
-use super::script_witnesses::{Purpose, ScriptWitnesses};
+use super::script_witnesses::{check_language, Purpose, ScriptWitnesses, Within};
 use super::stake_address_info::StakeAddress;
 use super::tx_file::{write_envelope, Envelope, TxEra, TxFile, SUB_TRANSACTIONS};
 use super::tx_outs::{Datum, TxOut, TxOuts};
@@ -30,35 +31,14 @@ pub struct TransactionCmd {
     command: TxSubcommand,
 }
 
-/// Arguments shared between `transaction build` and `transaction build-raw`.
-///
-/// Both subcommands accept the exact same flags and produce the same output;
-/// only `build-raw` also does so without a `--tx-out`.
-/// `build-raw` exists for cardano-cli naming compatibility — many downstream
-/// scripts and tools invoke `cardano-cli transaction build-raw` specifically.
-///
-/// Auto-balance mode: when `--socket-path` is provided and `--fee` is NOT
-/// explicitly set, the command connects to the node, queries UTxO values for
-/// the given inputs and the current protocol parameters, computes the fee
-/// automatically, derives a change output, and writes a balanced transaction.
-/// If `--fee` IS set the outputs are written as given, and `--change-address` is refused.
+/// What a transaction and a Dijkstra sub-transaction have in common.
 #[derive(Args, Debug)]
-struct BuildArgs {
+pub(super) struct TxArgs {
     /// Inputs, mint, certificates, withdrawals, votes and proposals, with their scripts
     #[command(flatten)]
     scripts: ScriptOptions,
     #[command(flatten)]
     tx_outs: TxOuts,
-    /// Change address (required for auto-balance mode)
-    #[arg(long)]
-    change_address: Option<String>,
-    /// Fee amount in lovelace.
-    ///
-    /// When omitted and `--socket-path` is set the fee is computed
-    /// automatically from protocol parameters (auto-balance mode).
-    /// Without `--socket-path` it is required.
-    #[arg(long, value_parser = digits)]
-    fee: Option<u64>,
     /// The first slot in which the transaction is valid
     #[arg(long, value_parser = whole_number)]
     invalid_before: Option<u64>,
@@ -89,6 +69,73 @@ struct BuildArgs {
         value_parser = tx_metadata::parse_metadata_cbor_file_arg
     )]
     metadata_cbor_file: Vec<tx_metadata::MetadataFileArg>,
+    /// Script file for the auxiliary data. May be repeated. Only native scripts are written, as in
+    /// cardano-cli
+    #[arg(long, value_name = "FILE")]
+    auxiliary_script_file: Vec<PathBuf>,
+    /// The lovelace in the treasury, which Plutus scripts can see. If it is not the right one, a
+    /// node refuses the transaction
+    #[arg(long, value_name = "LOVELACE", value_parser = digits)]
+    current_treasury_value: Option<u64>,
+    /// Lovelace that the transaction gives to the treasury
+    #[arg(long, value_name = "LOVELACE", value_parser = digits)]
+    treasury_donation: Option<u64>,
+    /// Reference inputs visible to Plutus scripts but not consumed (CIP-31).
+    /// Format: tx_hash#index (repeatable).
+    #[arg(long)]
+    read_only_tx_in_reference: Vec<String>,
+    /// Filepath of the JSON-encoded protocol parameters file.
+    ///
+    /// Required when the transaction uses Plutus scripts (as in
+    /// cardano-cli): the script integrity hash covers the cost models of the
+    /// languages used. With `--socket-path` and no file, the parameters are
+    /// taken from the node instead.
+    #[arg(long, value_name = "FILEPATH")]
+    pub protocol_params_file: Option<PathBuf>,
+    /// Dijkstra: lovelace that goes to a registered account. May be repeated, once for an account
+    #[arg(long, value_name = "STAKE_ADDRESS+LOVELACE")]
+    direct_deposit: Vec<String>,
+    /// Dijkstra: what the balance of an account must be before the withdrawals, certificates and
+    /// deposits of this transaction, but after its sub-transactions. The lower bound is still
+    /// allowed, the upper one is not. May be repeated, once for an account
+    #[arg(long, value_name = ACCOUNT_BALANCE)]
+    account_balance_interval: Vec<String>,
+    /// Write canonical CBOR (RFC 7049, section 3.9)
+    #[arg(long)]
+    pub out_canonical_cbor: bool,
+    /// Output file for the transaction, which has no signatures yet
+    #[arg(long)]
+    pub out_file: PathBuf,
+}
+
+/// Arguments shared between `transaction build` and `transaction build-raw`.
+///
+/// Both subcommands accept the exact same flags and produce the same output;
+/// only `build-raw` also does so without a `--tx-out`.
+/// `build-raw` exists for cardano-cli naming compatibility — many downstream
+/// scripts and tools invoke `cardano-cli transaction build-raw` specifically.
+///
+/// Auto-balance mode: when `--socket-path` is provided and `--fee` is NOT
+/// explicitly set, the command connects to the node, queries UTxO values for
+/// the given inputs and the current protocol parameters, computes the fee
+/// automatically, derives a change output, and writes a balanced transaction.
+/// If `--fee` IS set the outputs are written as given, and `--change-address` is refused.
+#[derive(Args, Debug)]
+struct BuildArgs {
+    #[command(flatten)]
+    tx: TxArgs,
+    #[command(flatten)]
+    guards: ScriptGuards,
+    /// Change address (required for auto-balance mode)
+    #[arg(long)]
+    change_address: Option<String>,
+    /// Fee amount in lovelace.
+    ///
+    /// When omitted and `--socket-path` is set the fee is computed
+    /// automatically from protocol parameters (auto-balance mode).
+    /// Without `--socket-path` it is required.
+    #[arg(long, value_parser = digits)]
+    fee: Option<u64>,
     /// Collateral inputs for Plutus scripts (format: tx_hash#index)
     #[arg(long)]
     tx_in_collateral: Vec<String>,
@@ -112,50 +159,13 @@ struct BuildArgs {
     /// Required signers (key hash hex)
     #[arg(long)]
     required_signer_hash: Vec<String>,
-    /// Script file for the auxiliary data. May be repeated. Only native scripts are written, as in
-    /// cardano-cli
-    #[arg(long, value_name = "FILE")]
-    auxiliary_script_file: Vec<PathBuf>,
-    /// The lovelace in the treasury, which Plutus scripts can see. If it is not the right one, a
-    /// node refuses the transaction
-    #[arg(long, value_name = "LOVELACE", value_parser = digits)]
-    current_treasury_value: Option<u64>,
-    /// Lovelace that the transaction gives to the treasury
-    #[arg(long, value_name = "LOVELACE", value_parser = digits)]
-    treasury_donation: Option<u64>,
-    /// Reference inputs visible to Plutus scripts but not consumed (CIP-31).
-    /// Format: tx_hash#index (repeatable).
-    #[arg(long)]
-    read_only_tx_in_reference: Vec<String>,
-    /// Filepath of the JSON-encoded protocol parameters file.
-    ///
-    /// Required when the transaction uses Plutus scripts (as in
-    /// cardano-cli): the script integrity hash covers the cost models of the
-    /// languages used. With `--socket-path` and no file, the parameters are
-    /// taken from the node instead.
-    #[arg(long, value_name = "FILEPATH")]
-    protocol_params_file: Option<PathBuf>,
     /// Dijkstra: a signed sub-transaction, which becomes part of this transaction. May be repeated.
     /// They apply in the order given, before the transaction itself
     #[arg(long, value_name = "FILE")]
     signed_sub_tx_file: Vec<PathBuf>,
-    /// Dijkstra: lovelace that goes to a registered account. May be repeated, once for an account
-    #[arg(long, value_name = "STAKE_ADDRESS+LOVELACE")]
-    direct_deposit: Vec<String>,
-    /// Dijkstra: what the balance of an account must be before the withdrawals, certificates and
-    /// deposits of this transaction, but after its sub-transactions. The lower bound is still
-    /// allowed, the upper one is not. May be repeated, once for an account
-    #[arg(long, value_name = ACCOUNT_BALANCE)]
-    account_balance_interval: Vec<String>,
     /// Dijkstra: the same for the balance before the sub-transactions
     #[arg(long, value_name = ACCOUNT_BALANCE)]
     starting_account_balance_interval: Vec<String>,
-    /// Write canonical CBOR (RFC 7049, section 3.9)
-    #[arg(long)]
-    out_canonical_cbor: bool,
-    /// Output file for the transaction, which has no signatures yet
-    #[arg(long)]
-    out_file: PathBuf,
     // ── Node connection args (used for auto-balance) ──────────────────────────
     /// With a socket and without `--fee`, `build` calculates the fee and the change. `build-raw`
     /// does not look at the environment variable.
@@ -440,7 +450,7 @@ fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
 }
 
 /// A `--tx-out` with its datum and its script, and the datum that the transaction gets with it.
-fn read_output(out: &TxOut) -> Result<(ParsedTxOutput, Option<Vec<u8>>)> {
+fn read_output(out: &TxOut, era: TxEra) -> Result<(ParsedTxOutput, Option<Vec<u8>>)> {
     let mut output = parse_tx_output(&out.text)?;
     let hash = |datum: &[u8]| OutputDatum::Hash(dugite_primitives::hash::blake2b_256(datum));
     let mut embedded = None;
@@ -460,6 +470,9 @@ fn read_output(out: &TxOut) -> Result<(ParsedTxOutput, Option<Vec<u8>>)> {
         .as_ref()
         .map(|path| Script::read(path))
         .transpose()?;
+    if let Some(Script::Plutus(version, _)) = &output.script_ref {
+        check_language(*version, era).context("--tx-out-reference-script-file")?;
+    }
     Ok((output, embedded))
 }
 
@@ -721,21 +734,25 @@ fn encode_output(output: &ParsedTxOutput) -> Result<Vec<u8>> {
 
 /// The fields that few transactions have.
 #[derive(Debug, Default)]
-struct RareFields {
+pub(super) struct RareFields {
     collateral_return: Option<ParsedTxOutput>,
     total_collateral: Option<u64>,
     invalid_before: Option<u64>,
     current_treasury_value: Option<u64>,
     treasury_donation: Option<u64>,
     /// `None` in Conway
-    dijkstra: Option<DijkstraFields>,
+    pub dijkstra: Option<DijkstraFields>,
 }
 
 /// The fields that only a Dijkstra transaction has.
 #[derive(Debug, Default)]
-struct DijkstraFields {
+pub(super) struct DijkstraFields {
+    /// The credentials in the order in which redeemers count them
+    guards: Vec<Vec<u8>>,
     /// The signed ones, as they are in their files
     sub_transactions: Vec<Vec<u8>>,
+    /// Only of a sub-transaction: a guard of the transaction around it, and its datum or `null`
+    pub top_level_guards: Vec<(Vec<u8>, Vec<u8>)>,
     /// Account and lovelace, in the ledger's order as in the next two
     direct_deposits: Vec<(Vec<u8>, Vec<u8>)>,
     account_balance_intervals: Vec<(Vec<u8>, Vec<u8>)>,
@@ -743,13 +760,8 @@ struct DijkstraFields {
 }
 
 impl DijkstraFields {
-    fn new(
-        sub_transactions: &[PathBuf],
-        direct_deposits: &[String],
-        intervals: &[String],
-        starting_intervals: &[String],
-    ) -> Result<Self> {
-        let mut fields = Self {
+    fn new(direct_deposits: &[String], intervals: &[String]) -> Result<Self> {
+        Ok(Self {
             direct_deposits: by_account("--direct-deposit", direct_deposits, |text| {
                 let (account, lovelace) = parse_withdrawal(text)?;
                 Ok((account, dugite_serialization::encode_uint(lovelace)))
@@ -759,23 +771,21 @@ impl DijkstraFields {
                 intervals,
                 parse_account_balance,
             )?,
-            starting_account_balance_intervals: by_account(
-                "--starting-account-balance-interval",
-                starting_intervals,
-                parse_account_balance,
-            )?,
-            sub_transactions: Vec::new(),
-        };
+            ..Self::default()
+        })
+    }
+
+    fn add_sub_transactions(&mut self, files: &[PathBuf]) -> Result<()> {
         let mut ids = Vec::new();
-        for path in sub_transactions {
+        for path in files {
             let (id, cbor) = sub_transaction::read_signed(path)?;
             if ids.contains(&id) {
                 bail!("the sub-transaction {} is given twice", hex::encode(id));
             }
             ids.push(id);
-            fields.sub_transactions.push(cbor);
+            self.sub_transactions.push(cbor);
         }
-        Ok(fields)
+        Ok(())
     }
 
     /// The fields that are there, with their keys, in the order of the body.
@@ -787,16 +797,24 @@ impl DijkstraFields {
             write_var_len_list(&mut list, &self.sub_transactions);
             fields.push((SUB_TRANSACTIONS, list));
         }
-        for (key, accounts) in [
-            (25, &self.direct_deposits),
-            (26, &self.account_balance_intervals),
-            (27, &self.starting_account_balance_intervals),
-        ] {
-            if !accounts.is_empty() {
-                let entries: Vec<Vec<u8>> = accounts
-                    .iter()
-                    .map(|(account, value)| [&cbor_bytes(account)[..], value].concat())
-                    .collect();
+        let accounts = |accounts: &[(Vec<u8>, Vec<u8>)]| {
+            let entries = accounts.iter();
+            entries
+                .map(|(account, value)| [&cbor_bytes(account)[..], value].concat())
+                .collect()
+        };
+        let guards = self.top_level_guards.iter();
+        let maps: [(u64, Vec<Vec<u8>>); 4] = [
+            (
+                24,
+                guards.map(|(g, datum)| [&g[..], datum].concat()).collect(),
+            ),
+            (25, accounts(&self.direct_deposits)),
+            (26, accounts(&self.account_balance_intervals)),
+            (27, accounts(&self.starting_account_balance_intervals)),
+        ];
+        for (key, entries) in maps {
+            if !entries.is_empty() {
                 let mut map = Vec::new();
                 write_var_len_map(&mut map, &entries);
                 fields.push((key, map));
@@ -870,12 +888,13 @@ fn parse_account_balance(text: &str) -> Result<(Vec<u8>, Vec<u8>)> {
 /// procedures (20) are `OSet`s.
 ///
 /// Dijkstra has the same order, its own fields after it (cardano-ledger 12.0.1
-/// `Dijkstra/TxBody.hs` L489-523), and credentials in key 14, the guards.
+/// `Dijkstra/TxBody.hs` L489-523), and credentials in key 14, the guards. A sub-transaction has
+/// that order too, without a fee (L525-551).
 #[allow(clippy::too_many_arguments)]
 fn build_tx_body_cbor(
     inputs: &[(Hash32, u32)],
     outputs: &[ParsedTxOutput],
-    fee: u64,
+    fee: impl Into<Option<u64>>,
     ttl: Option<u64>,
     certificates: &[Vec<u8>],
     withdrawals: &[(Vec<u8>, u64)],
@@ -889,6 +908,15 @@ fn build_tx_body_cbor(
     proposals: &[Vec<u8>],
     rare: &RareFields,
 ) -> Result<Vec<u8>> {
+    let fee: Option<u64> = fee.into();
+    // Field 14: credentials in their own order, or a `Set (KeyHash Guard)`
+    let guards: Vec<Vec<u8>> = match &rare.dijkstra {
+        Some(dijkstra) => dijkstra.guards.clone(),
+        None => {
+            let signers = ledger_set(required_signers);
+            signers.iter().map(|hash| cbor_bytes(hash)).collect()
+        }
+    };
     // The ledger leaves out a donation of 0, but not a treasury of 0.
     let donation = rare.treasury_donation.filter(|donation| *donation > 0);
     let mut buf = Vec::new();
@@ -900,7 +928,7 @@ fn build_tx_body_cbor(
     // 0: inputs, 1: outputs, 2: fee, 3: ttl, 4: certificates, 5: withdrawals,
     // 7: auxiliary_data_hash, 9: mint, 11: script_data_hash,
     // 13: collateral, 14: required_signers
-    let mut field_count = 3u64; // inputs + outputs + fee
+    let mut field_count = 2u64; // inputs + outputs
     if ttl.is_some() {
         field_count += 1;
     }
@@ -922,7 +950,7 @@ fn build_tx_body_cbor(
     if !collateral_inputs.is_empty() {
         field_count += 1;
     }
-    if !required_signers.is_empty() {
+    if !guards.is_empty() {
         field_count += 1;
     }
     if !reference_inputs.is_empty() {
@@ -935,6 +963,7 @@ fn build_tx_body_cbor(
         field_count += 1;
     }
     field_count += [
+        fee.is_some(),
         rare.collateral_return.is_some(),
         rare.total_collateral.is_some(),
         rare.invalid_before.is_some(),
@@ -986,9 +1015,11 @@ fn build_tx_body_cbor(
         enc.u64(lovelace)?;
     }
 
-    // Field 2: fee
-    enc.u32(2)?;
-    enc.u64(fee)?;
+    // Field 2: fee, which only a sub-transaction does not have
+    if let Some(fee) = fee {
+        enc.u32(2)?;
+        enc.u64(fee)?;
+    }
 
     // Field 3: ttl (optional)
     if let Some(ttl_val) = ttl {
@@ -1033,18 +1064,10 @@ fn build_tx_body_cbor(
         enc.u64(slot)?;
     }
 
-    // Field 14: required signers (optional) — `Set (KeyHash Guard)`
-    if !required_signers.is_empty() {
+    // Field 14: required signers or guards (optional)
+    if !guards.is_empty() {
         enc.u32(14)?;
-        let signers: Vec<Vec<u8>> = ledger_set(required_signers)
-            .iter()
-            .map(|h| match dijkstra {
-                // A guard is a credential, here `[0, key hash]`.
-                Some(_) => [&[0x82, 0][..], &cbor_bytes(h)].concat(),
-                None => cbor_bytes(h),
-            })
-            .collect();
-        write_tagged_set(enc.writer_mut(), &signers);
+        write_tagged_set(enc.writer_mut(), &guards);
     }
 
     // Field 9: mint (optional) — map { policy_id: { asset_name: quantity } }
@@ -1095,7 +1118,7 @@ fn build_tx_body_cbor(
         }
     }
 
-    // Fields 23, 25, 26 and 27: what only Dijkstra has
+    // Fields 23 to 27: what only Dijkstra has
     for (key, value) in dijkstra.into_iter().flatten() {
         enc.u64(key)?;
         enc.writer_mut().extend_from_slice(&value);
@@ -1361,15 +1384,30 @@ pub(crate) enum PlutusVersion {
     V1,
     V2,
     V3,
+    /// From Dijkstra on
+    V4,
 }
 
 impl PlutusVersion {
+    pub(crate) const ALL: [Self; 4] = [Self::V1, Self::V2, Self::V3, Self::V4];
+
     /// The tag that stands for the language in a script hash and in a reference script.
     pub(crate) fn tag(self) -> u8 {
         match self {
             Self::V1 => 1,
             Self::V2 => 2,
             Self::V3 => 3,
+            Self::V4 => 4,
+        }
+    }
+
+    /// The key of its scripts in the witness set.
+    fn witness_key(self) -> u32 {
+        match self {
+            Self::V1 => 3,
+            Self::V2 => 6,
+            Self::V3 => 7,
+            Self::V4 => 8,
         }
     }
 }
@@ -1483,7 +1521,7 @@ fn conway_datums_term(witnesses: &[ScriptWitness], embedded: &[Vec<u8>]) -> Vec<
 /// witnesses, from the cost models of the protocol parameters.
 ///
 /// Delegates the preimage assembly to the canonical
-/// [`dugite_serialization::compute_script_data_hash`] rather than hand-rolling
+/// [`dugite_serialization::compute_script_integrity_hash`] rather than hand-rolling
 /// it, so byte-exact fixes (era-gated empty-redeemers sentinel, empty-datums
 /// omission, language-views layout) stay in one place (#884); the node's
 /// Phase-1 check calls the same function. The redeemers term is Conway **map**
@@ -1496,7 +1534,7 @@ fn conway_datums_term(witnesses: &[ScriptWitness], embedded: &[Vec<u8>]) -> Vec<
 /// (`Alonzo/Tx.hs` L466-476) maps `getLanguageView pp` over the languages
 /// used, and `getLanguageView` (`Alonzo/PParams.hs` L554-571) writes PlutusV1
 /// under the double-serialised key with the cost model as an indefinite list
-/// inside a byte string, PlutusV2 and V3 under the plain language tag with a
+/// inside a byte string, the later ones under the plain language tag with a
 /// definite list. A used language with no cost model in the parameters is an
 /// error here: the ledger would hash a null for it, and the node could not
 /// run the script.
@@ -1511,23 +1549,24 @@ pub(crate) fn compute_script_data_hash_offline(
         return Ok(None);
     }
 
-    let used = |v: PlutusVersion| witnesses.iter().any(|w| w.version == v);
-    let (has_v1, has_v2, has_v3) = (
-        used(PlutusVersion::V1),
-        used(PlutusVersion::V2),
-        used(PlutusVersion::V3),
-    );
-    for (has, name, model) in [
-        (has_v1, "PlutusV1", &cost_models.plutus_v1),
-        (has_v2, "PlutusV2", &cost_models.plutus_v2),
-        (has_v3, "PlutusV3", &cost_models.plutus_v3),
-    ] {
-        if has && model.is_none() {
+    let mut languages = Vec::new();
+    for version in PlutusVersion::ALL {
+        if !witnesses.iter().any(|w| w.version == version) {
+            continue;
+        }
+        let model = match version {
+            PlutusVersion::V1 => &cost_models.plutus_v1,
+            PlutusVersion::V2 => &cost_models.plutus_v2,
+            PlutusVersion::V3 => &cost_models.plutus_v3,
+            PlutusVersion::V4 => &cost_models.plutus_v4,
+        };
+        if model.is_none() {
             bail!(
-                "The transaction uses a {name} script but the protocol parameters have no \
-                 {name} cost model"
+                "The transaction uses a Plutus{version:?} script but the protocol parameters have \
+                 no Plutus{version:?} cost model"
             );
         }
+        languages.push(version.tag());
     }
 
     // Redeemers: Conway map form, shared byte-for-byte with witness-set key 5.
@@ -1536,7 +1575,7 @@ pub(crate) fn compute_script_data_hash_offline(
     // Datums: the tagged set of the raw datum bytes, shared with key 4.
     let datums_term = conway_datums_term(witnesses, embedded);
     // Decoded datums only serve to satisfy the "datums present" gate in
-    // `compute_script_data_hash`; the raw `datums_term` bytes drive the hash so
+    // `compute_script_integrity_hash`; the raw `datums_term` bytes drive the hash so
     // the original datum encoding (and therefore each datum hash) is preserved.
     let plutus_data: Vec<PlutusData> = witnesses
         .iter()
@@ -1545,13 +1584,11 @@ pub(crate) fn compute_script_data_hash_offline(
         .map(decode_script_data)
         .collect();
 
-    Ok(Some(dugite_serialization::compute_script_data_hash(
+    Ok(Some(dugite_serialization::compute_script_integrity_hash(
         &[],
         &plutus_data,
         cost_models,
-        has_v1,
-        has_v2,
-        has_v3,
+        &languages,
         Some(&redeemers_term),
         (!plutus_data.is_empty()).then_some(datums_term.as_slice()),
         /*redeemers_map_form=*/ true,
@@ -1576,7 +1613,7 @@ async fn fetch_protocol_params_json(
 /// Build the script part of the witness set for inclusion in the signed transaction.
 ///
 /// Returns the raw CBOR bytes of a witness-set *map* containing only the
-/// keys of scripts (1 for native ones, 3/6/7 for Plutus, 4 for datums, 5 for redeemers).
+/// keys of scripts (1 for native ones, 3/6/7/8 for Plutus, 4 for datums, 5 for redeemers).
 /// The caller merges these with vkey witness key 0 when assembling the
 /// final signed transaction.
 pub(crate) fn build_plutus_witness_set_cbor(
@@ -1601,50 +1638,38 @@ pub(crate) fn build_plutus_witness_set_cbor(
     // . Map.elems` over the witness `Map ScriptHash`, so ascending by script
     // hash (Blake2b-224 of the language tag and the script bytes), a script
     // given twice appears once.
-    let scripts = |version: PlutusVersion, tag: u8| -> Vec<Vec<u8>> {
+    let scripts = |version: PlutusVersion| -> Vec<Vec<u8>> {
         let by_hash: std::collections::BTreeMap<Hash28, &[u8]> = witnesses
             .iter()
             .filter(|w| w.version == version)
             .filter_map(|w| w.script_bytes.as_deref())
             .map(|script| {
-                let hash = dugite_primitives::hash::blake2b_224_tagged(tag, script);
+                let hash = dugite_primitives::hash::blake2b_224_tagged(version.tag(), script);
                 (hash, script)
             })
             .collect();
         by_hash.values().map(|s| cbor_bytes(s)).collect()
     };
-    let v1_scripts = scripts(PlutusVersion::V1, 1);
-    let v2_scripts = scripts(PlutusVersion::V2, 2);
-    let v3_scripts = scripts(PlutusVersion::V3, 3);
+    let mut lists = vec![(1, native_scripts)];
+    lists.extend(PlutusVersion::ALL.map(|version| (version.witness_key(), scripts(version))));
+    lists.retain(|(_, list)| !list.is_empty());
 
     let has_datums = !embedded.is_empty() || witnesses.iter().any(|w| w.datum_cbor.is_some());
 
-    // Keys in the ledger's order (`TxWits.hs` L535-549): 1, 3, 6, 7, then
+    // Keys in the ledger's order (`TxWits.hs` L535-549): 1, 3, 6, 7, 8, then
     // datums 4 and redeemers 5. What there is none of is left out.
-    let key_count = usize::from(!native_scripts.is_empty())
-        + usize::from(!witnesses.is_empty())
-        + usize::from(has_datums)
-        + usize::from(!v1_scripts.is_empty())
-        + usize::from(!v2_scripts.is_empty())
-        + usize::from(!v3_scripts.is_empty());
+    let key_count = lists.len() + usize::from(!witnesses.is_empty()) + usize::from(has_datums);
 
     let mut buf = Vec::new();
     {
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.map(key_count as u64).expect("infallible");
     }
-    for (key, list) in [
-        (1u32, &native_scripts),
-        (3, &v1_scripts),
-        (6, &v2_scripts),
-        (7, &v3_scripts),
-    ] {
-        if !list.is_empty() {
-            minicbor::Encoder::new(&mut buf)
-                .u32(key)
-                .expect("infallible");
-            write_tagged_set(&mut buf, list);
-        }
+    for (key, list) in &lists {
+        minicbor::Encoder::new(&mut buf)
+            .u32(*key)
+            .expect("infallible");
+        write_tagged_set(&mut buf, list);
     }
 
     // Key 4: datums — shared with the script_data_hash preimage.
@@ -1763,22 +1788,268 @@ async fn query_ledger(
     Ok(ledger)
 }
 
+/// What the options of a transaction or of a sub-transaction say: the values of its body and its
+/// scripts.
+pub(super) struct Parts {
+    inputs: Vec<(Hash32, u32)>,
+    outputs: Vec<ParsedTxOutput>,
+    embedded_datums: Vec<Vec<u8>>,
+    /// Those of scripts are in `witnesses`
+    reference_inputs: Vec<(Hash32, u32)>,
+    collateral_inputs: Vec<(Hash32, u32)>,
+    /// In Conway. In Dijkstra they are guards
+    required_signers: Vec<Vec<u8>>,
+    ttl: Option<u64>,
+    certificates: Vec<Vec<u8>>,
+    withdrawals: Vec<(Vec<u8>, u64)>,
+    mint: Vec<MintEntry>,
+    votes: Vec<Vec<u8>>,
+    proposals: Vec<Vec<u8>>,
+    auxiliary_data: Option<Vec<u8>>,
+    witnesses: ScriptWitnesses,
+    script_data_hash: Option<Hash32>,
+    pub rare: RareFields,
+}
+
+fn parse_tx_inputs(texts: &[String]) -> Result<Vec<(Hash32, u32)>> {
+    texts.iter().map(|text| parse_tx_input(text)).collect()
+}
+
+impl TxArgs {
+    pub fn read(&self, within: Within) -> Result<Parts> {
+        let era = within.era();
+        let ScriptOptions {
+            tx_ins,
+            mints,
+            certificates: certificate_files,
+            withdrawals: withdrawal_args,
+            votes: vote_files,
+            proposals: proposal_files,
+        } = &self.scripts;
+        if tx_ins.is_empty() {
+            bail!("At least one --tx-in is required");
+        }
+        let inputs: Vec<(Hash32, u32)> = tx_ins
+            .iter()
+            .map(|tx_in| parse_tx_input(&tx_in.text))
+            .collect::<Result<_>>()?;
+        let (mut outputs, mut embedded_datums) = (Vec::new(), Vec::new());
+        for out in &self.tx_outs.0 {
+            let (output, embedded) = read_output(out, era)?;
+            outputs.push(output);
+            embedded_datums.extend(embedded);
+        }
+        let rare = RareFields {
+            invalid_before: self.invalid_before,
+            current_treasury_value: self.current_treasury_value,
+            treasury_donation: self.treasury_donation,
+            dijkstra: match era {
+                TxEra::Conway => None,
+                TxEra::Dijkstra => Some(DijkstraFields::new(
+                    &self.direct_deposit,
+                    &self.account_balance_interval,
+                )?),
+            },
+            ..RareFields::default()
+        };
+        let reference_inputs = parse_tx_inputs(&self.read_only_tx_in_reference)?;
+
+        let mint_texts: Vec<String> = mints.iter().map(|mint| mint.text.clone()).collect();
+        let mint = parse_mint_args(&mint_texts)?;
+
+        let certificates: Vec<Vec<u8>> = certificate_files
+            .iter()
+            .map(|file| match era {
+                TxEra::Conway => load_certificate_cbor(Path::new(&file.text)),
+                TxEra::Dijkstra => sub_transaction::dijkstra_certificate(Path::new(&file.text)),
+            })
+            .collect::<Result<_>>()?;
+
+        // `Map AccountAddress Coin`: of an account that is given twice the last amount counts.
+        let given: Vec<(Vec<u8>, u64)> = withdrawal_args
+            .iter()
+            .map(|withdrawal| parse_withdrawal(&withdrawal.text))
+            .collect::<Result<_>>()?;
+        let accounts: Vec<Vec<u8>> = given.iter().map(|(account, _)| account.clone()).collect();
+        let mut withdrawals: Vec<(Vec<u8>, u64)> = given
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>()
+            .into_iter()
+            .collect();
+        withdrawals.sort_by(|a, b| {
+            dugite_primitives::redeemer_order::cmp_reward_account_ledger(&a.0, &b.0)
+        });
+
+        let votes: Vec<Vec<u8>> = vote_files
+            .iter()
+            .map(|file| vote_files::read(Path::new(&file.text)))
+            .collect::<Result<_>>()?;
+
+        let proposals: Vec<Vec<u8>> = proposal_files
+            .iter()
+            .map(|file| load_proposal_file(Path::new(&file.text)))
+            .collect::<Result<_>>()?;
+
+        let mut witnesses = ScriptWitnesses::new(within);
+        witnesses.add_inputs(tx_ins, &inputs, &ledger_set(&inputs))?;
+        let policies: Vec<Vec<u8>> = mint.iter().map(|(policy, _)| policy.clone()).collect();
+        witnesses.add_mints(mints, &policies)?;
+        witnesses.add_items(
+            Purpose::Certificate,
+            certificate_files,
+            &certificates,
+            &ordered_set(&certificates),
+        )?;
+        let in_order: Vec<Vec<u8>> = withdrawals
+            .iter()
+            .map(|(account, _)| account.clone())
+            .collect();
+        witnesses.add_withdrawals(withdrawal_args, &accounts, &in_order)?;
+        witnesses.add_votes(vote_files, &vote_files::first_voters(&votes)?)?;
+        witnesses.add_items(
+            Purpose::Proposal,
+            proposal_files,
+            &proposals,
+            &ordered_set(&proposals),
+        )?;
+
+        Ok(Parts {
+            inputs,
+            outputs,
+            embedded_datums,
+            reference_inputs,
+            collateral_inputs: Vec::new(),
+            required_signers: Vec::new(),
+            ttl: self.ttl,
+            certificates,
+            withdrawals,
+            mint,
+            votes,
+            proposals,
+            auxiliary_data: self.auxiliary_data()?,
+            witnesses,
+            script_data_hash: None,
+            rare,
+        })
+    }
+
+    /// Metadata files, read and merged as cardano-cli's `readTxMetadata`
+    /// does, then wrapped as Alonzo-era auxiliary data (`#6.259({0: md})`).
+    fn auxiliary_data(&self) -> Result<Option<Vec<u8>>> {
+        let metadata_schema = if self.json_metadata_detailed_schema {
+            tx_metadata::JsonSchema::Detailed
+        } else {
+            tx_metadata::JsonSchema::NoSchema
+        };
+        let metadata_files: Vec<tx_metadata::MetadataFileArg> = self
+            .metadata_json_file
+            .iter()
+            .chain(&self.metadata_cbor_file)
+            .cloned()
+            .collect();
+        let mut auxiliary_scripts = Vec::new();
+        for file in &self.auxiliary_script_file {
+            match Script::read(file)? {
+                Script::Native(cbor) => auxiliary_scripts.push(cbor),
+                // cardano-cli leaves it out and says nothing.
+                Script::Plutus(..) => eprintln!(
+                    "Warning: '{}' has a Plutus script, which is not written to the auxiliary data.",
+                    file.display()
+                ),
+            }
+        }
+        tx_metadata::build_auxiliary_data(metadata_schema, &metadata_files, &auxiliary_scripts)
+    }
+}
+
+impl Parts {
+    /// The guards in the order of the body, with their scripts.
+    pub fn add_guards(&mut self, guards: &[Guard]) -> Result<()> {
+        self.witnesses.add_guards(guards)?;
+        let dijkstra = self.rare.dijkstra.as_mut();
+        let dijkstra = dijkstra.context("a Conway transaction has no guards")?;
+        dijkstra.guards = guards
+            .iter()
+            .map(|guard| credential_cbor(&guard.credential))
+            .collect();
+        Ok(())
+    }
+
+    /// Whether the body has a script integrity hash, which covers the cost models.
+    pub fn needs_parameters(&self) -> bool {
+        !self.witnesses.plutus.is_empty() || !self.embedded_datums.is_empty()
+    }
+
+    /// Computes the script integrity hash (body field 11) with the cost models of `parameters`, for
+    /// all Plutus scripts and datums. Without them there is none.
+    pub fn hash_scripts(&mut self, parameters: &str) -> Result<()> {
+        self.script_data_hash = compute_script_data_hash_offline(
+            &self.witnesses.plutus,
+            &self.embedded_datums,
+            &cost_models::from_parameters(parameters)?,
+        )?;
+        Ok(())
+    }
+
+    /// The body with the outputs of the options.
+    pub fn body(&self, fee: Option<u64>) -> Result<Vec<u8>> {
+        self.body_with(&self.outputs, fee)
+    }
+
+    fn body_with(&self, outputs: &[ParsedTxOutput], fee: Option<u64>) -> Result<Vec<u8>> {
+        let of_scripts = &self.witnesses.reference_inputs;
+        build_tx_body_cbor(
+            &self.inputs,
+            outputs,
+            fee,
+            self.ttl,
+            &self.certificates,
+            &self.withdrawals,
+            self.auxiliary_data.as_deref(),
+            &self.collateral_inputs,
+            &self.required_signers,
+            &self.mint,
+            self.script_data_hash.as_ref(),
+            &[&self.reference_inputs[..], of_scripts].concat(),
+            &self.votes,
+            &self.proposals,
+            &self.rare,
+        )
+    }
+
+    pub fn witness_set(&self) -> Vec<u8> {
+        build_plutus_witness_set_cbor(
+            &self.witnesses.plutus,
+            &self.witnesses.native,
+            &self.embedded_datums,
+        )
+    }
+
+    pub fn auxiliary_data(&self) -> Option<&[u8]> {
+        self.auxiliary_data.as_deref()
+    }
+}
+
+/// The text of a protocol parameters file.
+pub(super) fn read_parameters(file: &Path) -> Result<String> {
+    std::fs::read_to_string(file).map_err(|e| {
+        anyhow::anyhow!(
+            "Cannot read --protocol-params-file '{}': {e}",
+            file.display()
+        )
+    })
+}
+
 /// `transaction build` and, with `raw`, `transaction build-raw`.
 ///
 /// With a fee the outputs are written as they were given. `build` without `--fee` asks the node
 /// for the inputs and calculates the fee and the change (see [`balance`]).
 async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
     let BuildArgs {
-        scripts,
-        tx_outs,
+        tx,
+        guards,
         change_address,
         fee: explicit_fee,
-        invalid_before,
-        ttl,
-        json_metadata_no_schema: _,
-        json_metadata_detailed_schema,
-        metadata_json_file,
-        metadata_cbor_file,
         tx_in_collateral,
         tx_out_return_collateral,
         tx_total_collateral,
@@ -1786,17 +2057,8 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
         script_invalid,
         required_signer,
         required_signer_hash,
-        auxiliary_script_file,
-        current_treasury_value,
-        treasury_donation,
-        read_only_tx_in_reference,
-        protocol_params_file,
         signed_sub_tx_file,
-        direct_deposit,
-        account_balance_interval,
         starting_account_balance_interval,
-        out_canonical_cbor,
-        out_file,
         socket,
         network,
         calculate_plutus_script_cost,
@@ -1814,15 +2076,16 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
     let foreign: &[(&str, bool)] = match era {
         TxEra::Conway => &[
             ("--signed-sub-tx-file", !signed_sub_tx_file.is_empty()),
-            ("--direct-deposit", !direct_deposit.is_empty()),
+            ("--direct-deposit", !tx.direct_deposit.is_empty()),
             (
                 "--account-balance-interval",
-                !account_balance_interval.is_empty(),
+                !tx.account_balance_interval.is_empty(),
             ),
             (
                 "--starting-account-balance-interval",
                 !starting_account_balance_interval.is_empty(),
             ),
+            ("script guard", !guards.is_empty()),
         ],
         // The transaction does not say it: a node finds out when it runs the scripts.
         TxEra::Dijkstra => &[
@@ -1834,24 +2097,13 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
         bail!("a {} transaction has no {option}", era.name());
     }
 
-    let ScriptOptions {
-        tx_ins,
-        mints,
-        certificates: certificate_files,
-        withdrawals: withdrawal_args,
-        votes: vote_files,
-        proposals: proposal_files,
-    } = scripts;
-    if tx_ins.is_empty() {
-        bail!("At least one --tx-in is required");
-    }
     // In auto-balance mode (no explicit fee, socket-path given) the user may
     // omit --tx-out entirely when all funds are being swept to --change-address.
     // `build-raw` writes a body without outputs, as cardano-cli does; the manual
     // mode of `build` requires one.
     let socket_path = if raw { socket.option() } else { socket.known() };
     let auto_balance_mode = explicit_fee.is_none() && socket_path.is_some();
-    if tx_outs.0.is_empty() && !auto_balance_mode && !raw {
+    if tx.tx_outs.0.is_empty() && !auto_balance_mode && !raw {
         bail!("At least one --tx-out is required");
     }
 
@@ -1859,44 +2111,12 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
         payment_address("--change-address", address)?;
     }
 
-    let inputs: Vec<(Hash32, u32)> = tx_ins
-        .iter()
-        .map(|tx_in| parse_tx_input(&tx_in.text))
-        .collect::<Result<_>>()?;
-    let (mut outputs, mut embedded_datums) = (Vec::new(), Vec::new());
-    for out in &tx_outs.0 {
-        let (output, embedded) = read_output(out)?;
-        outputs.push(output);
-        embedded_datums.extend(embedded);
-    }
-    let rare = RareFields {
-        collateral_return: tx_out_return_collateral
-            .map(|output| parse_tx_output(&output).context("--tx-out-return-collateral"))
-            .transpose()?,
-        total_collateral: tx_total_collateral,
-        invalid_before,
-        current_treasury_value,
-        treasury_donation,
-        dijkstra: match era {
-            TxEra::Conway => None,
-            TxEra::Dijkstra => Some(DijkstraFields::new(
-                &signed_sub_tx_file,
-                &direct_deposit,
-                &account_balance_interval,
-                &starting_account_balance_interval,
-            )?),
-        },
-    };
-
-    let collateral_inputs: Vec<(Hash32, u32)> = tx_in_collateral
-        .iter()
-        .map(|s| parse_tx_input(s))
-        .collect::<Result<_>>()?;
-
-    let mut reference_inputs: Vec<(Hash32, u32)> = read_only_tx_in_reference
-        .iter()
-        .map(|s| parse_tx_input(s))
-        .collect::<Result<_>>()?;
+    let mut parts = tx.read(Within::Transaction(era))?;
+    parts.rare.collateral_return = tx_out_return_collateral
+        .map(|output| parse_tx_output(&output).context("--tx-out-return-collateral"))
+        .transpose()?;
+    parts.rare.total_collateral = tx_total_collateral;
+    parts.collateral_inputs = parse_tx_inputs(&tx_in_collateral)?;
 
     let mut required_signers: Vec<Vec<u8>> = required_signer_hash
         .iter()
@@ -1905,86 +2125,28 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
     for file in &required_signer {
         required_signers.push(key_file::read_required_signer(file)?.as_bytes().to_vec());
     }
-
-    let mint_texts: Vec<String> = mints.iter().map(|mint| mint.text.clone()).collect();
-    let parsed_mint = parse_mint_args(&mint_texts)?;
-
-    let certificates: Vec<Vec<u8>> = certificate_files
-        .iter()
-        .map(|file| match era {
-            TxEra::Conway => load_certificate_cbor(Path::new(&file.text)),
-            TxEra::Dijkstra => sub_transaction::dijkstra_certificate(Path::new(&file.text)),
-        })
-        .collect::<Result<_>>()?;
-
-    // `Map AccountAddress Coin`: of an account that is given twice the last amount counts.
-    let given: Vec<(Vec<u8>, u64)> = withdrawal_args
-        .iter()
-        .map(|withdrawal| parse_withdrawal(&withdrawal.text))
-        .collect::<Result<_>>()?;
-    let accounts: Vec<Vec<u8>> = given.iter().map(|(account, _)| account.clone()).collect();
-    let mut withdrawals: Vec<(Vec<u8>, u64)> = given
-        .into_iter()
-        .collect::<std::collections::BTreeMap<_, _>>()
-        .into_iter()
-        .collect();
-    withdrawals
-        .sort_by(|a, b| dugite_primitives::redeemer_order::cmp_reward_account_ledger(&a.0, &b.0));
-
-    let votes: Vec<Vec<u8>> = vote_files
-        .iter()
-        .map(|file| vote_files::read(Path::new(&file.text)))
-        .collect::<Result<_>>()?;
-
-    let proposals: Vec<Vec<u8>> = proposal_files
-        .iter()
-        .map(|file| load_proposal_file(Path::new(&file.text)))
-        .collect::<Result<_>>()?;
-
-    // ── Scripts ─────────────────────────────────────────────────────────────
-    let mut witnesses = ScriptWitnesses::default();
-    witnesses.add_inputs(&tx_ins, &inputs, &ledger_set(&inputs))?;
-    let policies: Vec<Vec<u8>> = parsed_mint
-        .iter()
-        .map(|(policy, _)| policy.clone())
-        .collect();
-    witnesses.add_mints(&mints, &policies)?;
-    witnesses.add_items(
-        Purpose::Certificate,
-        &certificate_files,
-        &certificates,
-        &ordered_set(&certificates),
-    )?;
-    let in_order: Vec<Vec<u8>> = withdrawals
-        .iter()
-        .map(|(account, _)| account.clone())
-        .collect();
-    witnesses.add_withdrawals(&withdrawal_args, &accounts, &in_order)?;
-    witnesses.add_votes(&vote_files, &vote_files::first_voters(&votes)?)?;
-    witnesses.add_items(
-        Purpose::Proposal,
-        &proposal_files,
-        &proposals,
-        &ordered_set(&proposals),
-    )?;
-    let with_scripts = !witnesses.is_empty();
-    reference_inputs.append(&mut witnesses.reference_inputs);
-
-    // Compute the script_data_hash (tx body field 11) for all Plutus witnesses.
-    // This is None when there are neither script witnesses nor datums. The cost models come
-    // from `--protocol-params-file`, else from the node; cardano-cli refuses
-    // to build a Plutus transaction with neither.
-    let script_data_hash = if witnesses.plutus.is_empty() && embedded_datums.is_empty() {
-        None
+    if let Some(dijkstra) = &mut parts.rare.dijkstra {
+        dijkstra.starting_account_balance_intervals = by_account(
+            "--starting-account-balance-interval",
+            &starting_account_balance_interval,
+            parse_account_balance,
+        )?;
+        dijkstra.add_sub_transactions(&signed_sub_tx_file)?;
+        let keys: Vec<Hash28> = required_signers
+            .iter()
+            .map(|hash| Hash28::try_from(hash.as_slice()))
+            .collect::<Result<_, _>>()?;
+        parts.add_guards(&guards.with_keys(keys.into_iter())?)?;
     } else {
-        let (parameters, source) = if let Some(file) = &protocol_params_file {
-            let text = std::fs::read_to_string(file).map_err(|e| {
-                anyhow::anyhow!(
-                    "Cannot read --protocol-params-file '{}': {e}",
-                    file.display()
-                )
-            })?;
-            (text, file.display().to_string())
+        parts.required_signers = required_signers;
+    }
+    let with_scripts = !parts.witnesses.is_empty();
+
+    // The cost models come from `--protocol-params-file`, else from the node; cardano-cli refuses
+    // to build a Plutus transaction with neither.
+    if parts.needs_parameters() {
+        let (parameters, source) = if let Some(file) = &tx.protocol_params_file {
+            (read_parameters(file)?, file.display().to_string())
         } else if let Some(sock) = &socket_path {
             let text = fetch_protocol_params_json(sock, &network).await?;
             (text, "the node's protocol parameters".to_string())
@@ -1996,59 +2158,10 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
                  --socket-path to take them from the node."
             );
         };
-        compute_script_data_hash_offline(
-            &witnesses.plutus,
-            &embedded_datums,
-            &cost_models::from_parameters(&parameters).context(source)?,
-        )?
-    };
-
-    // Metadata files, read and merged as cardano-cli's `readTxMetadata`
-    // does, then wrapped as Alonzo-era auxiliary data (`#6.259({0: md})`).
-    let metadata_schema = if json_metadata_detailed_schema {
-        tx_metadata::JsonSchema::Detailed
-    } else {
-        tx_metadata::JsonSchema::NoSchema
-    };
-    let metadata_files: Vec<tx_metadata::MetadataFileArg> = metadata_json_file
-        .into_iter()
-        .chain(metadata_cbor_file)
-        .collect();
-    let mut auxiliary_scripts = Vec::new();
-    for file in &auxiliary_script_file {
-        match Script::read(file)? {
-            Script::Native(cbor) => auxiliary_scripts.push(cbor),
-            // cardano-cli 11.7 leaves it out and says nothing.
-            Script::Plutus(..) => eprintln!(
-                "Warning: '{}' has a Plutus script, which is not written to the auxiliary data.",
-                file.display()
-            ),
-        }
+        parts.hash_scripts(&parameters).context(source)?;
     }
-    let auxiliary_data =
-        tx_metadata::build_auxiliary_data(metadata_schema, &metadata_files, &auxiliary_scripts)?;
 
     // ── Determine the effective fee ─────────────────────────────────────────
-
-    let body = |outputs: &[ParsedTxOutput], fee: u64| {
-        build_tx_body_cbor(
-            &inputs,
-            outputs,
-            fee,
-            ttl,
-            &certificates,
-            &withdrawals,
-            auxiliary_data.as_deref(),
-            &collateral_inputs,
-            &required_signers,
-            &parsed_mint,
-            script_data_hash.as_ref(),
-            &reference_inputs,
-            &votes,
-            &proposals,
-            &rare,
-        )
-    };
 
     let fee = if let Some(fee) = explicit_fee {
         if change_address.is_some() {
@@ -2062,7 +2175,7 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
         let change_address = change_address
             .as_deref()
             .context("--change-address is required when --fee is not given")?;
-        if with_scripts || !embedded_datums.is_empty() {
+        if with_scripts || !parts.embedded_datums.is_empty() {
             bail!(
                 "a script or an embedded datum is not supported yet when `build` calculates the \
                  fee and the change: give the fee with --fee. With a Plutus script give \
@@ -2071,23 +2184,23 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
             );
         }
         // As in cardano-cli: the ledger would ignore them, but they have to stay unspent.
-        if !collateral_inputs.is_empty() {
+        if !parts.collateral_inputs.is_empty() {
             bail!("the transaction has collateral inputs, but no Plutus script");
         }
-        let unbalanced = Unbalanced::new(era, &body(&outputs, 0)?, inputs.len())?;
+        let unbalanced = Unbalanced::new(era, &parts.body(Some(0))?, parts.inputs.len())?;
         let ledger =
             query_ledger(era, socket, &network, &unbalanced.all_inputs(), &unbalanced).await?;
         let (fee, change) = unbalanced.balance(
             &ledger,
             change_address,
-            &outputs,
-            auxiliary_data.as_deref(),
+            &parts.outputs,
+            parts.auxiliary_data(),
             |change, fee| {
-                let with_change: Vec<_> = outputs.iter().chain(change).cloned().collect();
-                body(&with_change, fee)
+                let with_change: Vec<_> = parts.outputs.iter().chain(change).cloned().collect();
+                parts.body_with(&with_change, Some(fee))
             },
         )?;
-        outputs.extend(change);
+        parts.outputs.extend(change);
         // On stderr as in cardano-cli 12, so that stdout has nothing but the output.
         eprintln!("Estimated transaction fee: {fee} Lovelace");
         fee
@@ -2100,20 +2213,21 @@ async fn cmd_build(args: BuildArgs, raw: bool, era: TxEra) -> Result<()> {
 
     // ── Build the final tx body ─────────────────────────────────────────────
 
-    let tx_body_cbor = body(&outputs, fee)?;
-
-    let witness_set =
-        build_plutus_witness_set_cbor(&witnesses.plutus, &witnesses.native, &embedded_datums);
-    let mut file = TxFile::new(era, tx_body_cbor, &witness_set, auxiliary_data)?;
+    let mut file = TxFile::new(
+        era,
+        parts.body(Some(fee))?,
+        &parts.witness_set(),
+        parts.auxiliary_data.clone(),
+    )?;
     file.set_valid(!script_invalid);
-    if out_canonical_cbor {
-        file.write_canonical(&out_file)?;
+    if tx.out_canonical_cbor {
+        file.write_canonical(&tx.out_file)?;
     } else {
-        file.write(&out_file)?;
+        file.write(&tx.out_file)?;
     }
     // `build` of cardano-cli adds both by itself, its `build-raw` says nothing.
-    let limited = rare.collateral_return.is_some() || rare.total_collateral.is_some();
-    if !raw && !collateral_inputs.is_empty() && !limited {
+    let limited = parts.rare.collateral_return.is_some() || parts.rare.total_collateral.is_some();
+    if !raw && !parts.collateral_inputs.is_empty() && !limited {
         eprintln!(
             "Warning: without --tx-total-collateral and --tx-out-return-collateral the whole \
              collateral inputs are lost if a Plutus script fails."
@@ -2256,7 +2370,7 @@ impl TransactionCmd {
                 };
                 let coins_per_utxo_byte =
                     Parameters::read(&protocol_params_file)?.coins_per_utxo_byte()?;
-                let (output, _) = read_output(out)?;
+                let (output, _) = read_output(out, era)?;
                 // cardano-cli takes no Byron address here.
                 shelley_payment_address("--tx-out", &output.address)?;
                 println!("Coin {}", min_lovelace(&output, coins_per_utxo_byte)?);
@@ -2328,7 +2442,12 @@ impl TransactionCmd {
                 Ok(())
             }
             TxSubcommand::Policyid { script_file } => {
-                println!("{}", Script::read_checked(&script_file)?.hash().to_hex());
+                println!(
+                    "{}",
+                    Script::read_checked(&script_file, NEWEST_VERSION)?
+                        .hash()
+                        .to_hex()
+                );
                 Ok(())
             }
             TxSubcommand::HashScriptData {
