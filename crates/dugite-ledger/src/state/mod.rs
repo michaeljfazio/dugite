@@ -3833,6 +3833,16 @@ impl LedgerState {
         crate::eras::conway::newest_header_major(self.node_network, current)
     }
 
+    /// The lowest protocol major that the header of a block at `slot` may name. Dijkstra's block
+    /// rule refuses less than the chain's own (`HeaderProtVerTooLow`); the earlier eras have no
+    /// such rule.
+    pub fn oldest_header_major_after_tick(&self, slot: u64) -> u64 {
+        if self.era_at_slot_after_tick(slot) < Era::Dijkstra {
+            return 0;
+        }
+        self.ticked_protocol_params(slot).protocol_version_major
+    }
+
     /// The protocol-version major the envelope's `ObsoleteNode` check compares
     /// with the node's maximum, for `header`.
     ///

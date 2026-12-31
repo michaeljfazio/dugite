@@ -1035,6 +1035,12 @@ fn default_time_wait_timeout() -> f64 {
 
 /// `defaultTxSubmissionInitDelay` of ouroboros-network 2.1.1.0
 /// (`TxSubmission/Inbound/V2/Types.hs` L856-857), in seconds.
+/// The software tag of CIP-0203 in the headers that dugite forges, where cardano-node 12.0.1
+/// writes `softwareTag` (`Cardano.Node.Protocol.SoftwareTag`): an implementation identifier in
+/// the low byte and a payload above it. dugite has registered no identifier. No node judges the
+/// value.
+pub const SOFTWARE_TAG: u64 = 0;
+
 const DEFAULT_TX_SUBMISSION_INIT_DELAY_SECS: f64 = 60.0;
 
 impl NodeConfig {
@@ -1244,12 +1250,11 @@ impl NodeConfig {
     /// ```
     ///
     /// The major version is [`HIGHEST_PROTOCOL_VERSION`]. The minor one is the software
-    /// tag of CIP-0203, whose low byte names the implementation. dugite has no
-    /// registered identifier, so it writes 0 and claims to be nobody.
+    /// tag of CIP-0203, [`SOFTWARE_TAG`].
     pub fn node_protocol_version(&self) -> ProtocolVersion {
         ProtocolVersion {
             major: HIGHEST_PROTOCOL_VERSION,
-            minor: 0,
+            minor: SOFTWARE_TAG,
         }
     }
 

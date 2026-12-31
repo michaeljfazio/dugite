@@ -85,7 +85,7 @@ fn verdict(
         // The variant of the other failures of a block's body, so the block is recorded as
         // invalid like theirs.
         Err(LedgerError::BlockTxValidationFailed { errors, .. })
-            if errors.contains("HeaderProtVerTooHigh") =>
+            if errors.contains("HeaderProtVerToo") =>
         {
             Err(errors)
         }
@@ -180,4 +180,29 @@ fn the_forger_reads_the_limit_at_its_slot() {
         let got = [EPOCH - 1, EPOCH].map(|slot| ls.newest_header_major_after_tick(slot));
         assert_eq!(got, limits, "{network:?}");
     }
+}
+
+/// The least that the forger may name is the version at its slot, from Dijkstra on, on every
+/// network. It is the limit that the block rule holds a block to.
+#[test]
+fn the_forger_reads_the_least_version_at_its_slot() {
+    for network in [Mainnet, Testnet] {
+        assert_eq!(
+            ledger(Era::Conway, 11, Some(network)).oldest_header_major_after_tick(200),
+            0
+        );
+        let ls = ledger(Era::Dijkstra, 12, Some(network));
+        assert_eq!(ls.oldest_header_major_after_tick(200), 12);
+        assert!(verdict(&ls, Era::Dijkstra, 200, 11, ValidateAll).is_err());
+        assert!(verdict(&ls, Era::Dijkstra, 200, 12, ValidateAll).is_ok());
+    }
+    // The first block after the fork: the ledger is still in Conway.
+    let mut ls = ledger(Era::Conway, 11, Some(Testnet));
+    ls.blocks_after_voting = Some(ls.security_param as u32);
+    let mut next = ls.epochs.protocol_params.clone();
+    next.protocol_version_major = 12;
+    std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+        FuturePParams::DefinitePParamsUpdate(Box::new(next));
+    let got = [EPOCH - 1, EPOCH].map(|slot| ls.oldest_header_major_after_tick(slot));
+    assert_eq!(got, [0, 12]);
 }
