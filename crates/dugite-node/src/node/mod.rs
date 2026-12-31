@@ -5843,8 +5843,9 @@ impl Node {
             // C4 + G3: bound the number of concurrent N2C connections.
             // Reads from NodeConfig::max_n2c_connections (default 16); the
             // semaphore enforces it via owned permits held for the connection
-            // lifetime. Matches Haskell cardano-node's LocalConnectionLimit
-            // semantics.
+            // lifetime. The limit is dugite's own: cardano-node 12.0.1 takes any number
+            // of local clients (`localConnectionLimits`, ouroboros-network
+            // `Diffusion.hs`, is `maxBound`).
             let n2c_max_connections = self.config.max_n2c_connections.max(1);
             let n2c_semaphore = Arc::new(Semaphore::new(n2c_max_connections));
 
