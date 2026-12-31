@@ -12,8 +12,10 @@
 //! Parked blocks need no rule here. They are hidden from chain selection, so none is selected,
 //! applied, or shown (`ignoreParkedCertRBSuc`, 12.0.1 `ChainDB/Impl/Leios.hs`).
 
-use super::VolatileDB;
+use super::{Followers, VolatileDB};
+use dugite_primitives::block::Point;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
 use std::collections::{HashMap, HashSet};
 use tracing::{error, warn};
 
@@ -47,6 +49,7 @@ impl VolatileDB {
         let parent = self.blocks.get(tip).map(|block| block.prev_hash);
         if parent.is_some() && self.visible_chain.back() == parent.as_ref() {
             self.visible_chain.push_back(*tip);
+            self.followers.wake();
             return Shown::Moved;
         }
         // Back from the new tip to the first visible block, or to where a chain starts.
@@ -94,13 +97,15 @@ impl VolatileDB {
                     None => {
                         warn!(block = %old, "Visible chain: its last block cannot be read, and \
                                is cut off");
-                        self.visible_chain.pop_back();
+                        self.cut_visible_to(self.visible_chain.len() - 1);
+                        self.followers.wake();
                     }
                 }
             }
         }
-        self.visible_chain.truncate(kept);
+        self.cut_visible_to(kept);
         self.visible_chain.extend(new.into_iter().rev());
+        self.followers.wake();
         Shown::Moved
     }
 
@@ -108,8 +113,47 @@ impl VolatileDB {
     pub(crate) fn hide_blocks(&mut self, hashes: &HashSet<Hash32>) -> Option<Hash32> {
         let first = self.visible_chain.iter().position(|h| hashes.contains(h))?;
         let hidden = self.visible_chain[first];
-        self.visible_chain.truncate(first);
+        self.cut_visible_to(first);
+        self.followers.wake();
         Some(hidden)
+    }
+
+    /// Keep the first `kept` visible blocks. A follower that stands on one of the others has to
+    /// go back to the last one kept, or to where the volatile blocks start.
+    pub(super) fn cut_visible_to(&mut self, kept: usize) {
+        let dropped: HashSet<Hash32> = self.visible_chain.drain(kept..).collect();
+        if dropped.is_empty() {
+            return;
+        }
+        let last = self.visible_chain.back();
+        let last = last.and_then(|hash| Some((self.blocks.get(hash)?.slot, *hash)));
+        let to = match last {
+            Some((slot, hash)) => Point::Specific(SlotNo(slot), hash),
+            None => self.visible_anchor.clone(),
+        };
+        self.followers.cut(&dropped, &to);
+    }
+
+    pub(crate) fn followers(&self) -> &Followers {
+        &self.followers
+    }
+
+    /// Whether `hash` is a visible block that is not in the ImmutableDB.
+    pub(crate) fn is_visible(&self, hash: &Hash32) -> bool {
+        // Most readers are near the tip.
+        self.visible_chain.iter().rev().any(|at| at == hash)
+    }
+
+    /// The visible block after the visible block `hash`.
+    pub(crate) fn visible_after(&self, hash: &Hash32) -> Option<&Hash32> {
+        let mut after = None;
+        for at in self.visible_chain.iter().rev() {
+            if at == hash {
+                return after;
+            }
+            after = Some(at);
+        }
+        None
     }
 
     /// The visible chain follows the ImmutableDB, whose tip is now `immutable_tip`.
@@ -126,7 +170,10 @@ impl VolatileDB {
                 blocks = self.visible_chain.len(),
                 "Visible chain: the ImmutableDB was given another chain"
             );
+            // Nothing says where the two chains part. A follower of the old one finds its block
+            // gone, which is an error and ends its session.
             self.visible_chain.clear();
+            self.followers.wake();
         }
     }
 

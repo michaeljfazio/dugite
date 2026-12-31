@@ -37,6 +37,7 @@
 //! and `prev_hash` is set to `Hash32::ZERO` for all legacy entries.
 
 use dugite_consensus::SelectView;
+use dugite_primitives::block::Point;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -52,7 +53,10 @@ use crate::stop::{StopCause, StopState};
 use crate::write_failure::fault;
 use crate::write_failure::WriteFailure;
 
+mod followers;
 mod visible;
+pub(crate) use followers::RollState;
+pub use followers::{Follower, Followers};
 pub use visible::Shown;
 
 /// WAL entry magic bytes: "TWAL"
@@ -758,6 +762,10 @@ pub struct VolatileDB {
     selected_chain: VecDeque<Hash32>,
     /// The chain that the ledger has validated, oldest first, see [`visible`]. Not saved.
     visible_chain: VecDeque<Hash32>,
+    /// What the visible chain comes after: the ImmutableDB's tip, or the origin.
+    visible_anchor: Point,
+    /// Who follows the visible chain.
+    followers: Followers,
     /// How often a removal has looked at every block of `selected_chain`.
     #[cfg(test)]
     chain_scans: usize,
@@ -791,6 +799,8 @@ impl VolatileDB {
             durability,
             selected_chain: VecDeque::new(),
             visible_chain: VecDeque::new(),
+            visible_anchor: Point::Origin,
+            followers: Followers::default(),
             #[cfg(test)]
             chain_scans: 0,
             gc_schedule: VecDeque::new(),
@@ -830,6 +840,8 @@ impl VolatileDB {
             durability,
             selected_chain: VecDeque::new(),
             visible_chain: VecDeque::new(),
+            visible_anchor: Point::Origin,
+            followers: Followers::default(),
             #[cfg(test)]
             chain_scans: 0,
             gc_schedule: VecDeque::new(),
@@ -1873,13 +1885,14 @@ impl VolatileDB {
         if self.refuse_while_flush_unsynced("clear") {
             return;
         }
+        self.cut_visible_to(0);
+        self.followers.wake();
         self.blocks.clear();
         self.slot_index.clear();
         self.block_no_index.clear();
         self.successors.clear();
         self.leaves.clear();
         self.selected_chain.clear();
-        self.visible_chain.clear();
         self.gc_schedule.clear();
         self.views.clear();
         self.tip = None;
@@ -2632,11 +2645,12 @@ impl VolatileDB {
         &self.genesis_parents
     }
 
-    /// The ImmutableDB's tip is `immutable_tip`: from now on a selection starts
+    /// The ImmutableDB's tip is `immutable_tip`, in `slot`: from now on a selection starts
     /// after it. What is selected already stays; see
     /// [`Self::reselect_selected_chain`].
-    pub fn anchor_at(&mut self, immutable_tip: Hash32) {
+    pub fn anchor_at(&mut self, slot: SlotNo, immutable_tip: Hash32) {
         self.anchor_visible_chain_at(&immutable_tip);
+        self.visible_anchor = Point::Specific(slot, immutable_tip);
         self.anchor = SelectionAnchor::ImmutableTip(immutable_tip);
     }
 
@@ -2976,11 +2990,11 @@ mod tests {
         assert!(db.get_block(&h(7)).is_some());
 
         // The higher chain after the gap is no candidate from the anchor.
-        db.anchor_at(anchor);
+        db.anchor_at(SlotNo(0), anchor);
         db.reselect_selected_chain();
         assert_eq!(db.selected_chain, [h(1), h(2)]);
         // With nothing after the anchor, nothing is selected.
-        db.anchor_at(h(0xBB));
+        db.anchor_at(SlotNo(0), h(0xBB));
         db.reselect_selected_chain();
         assert_eq!((db.selected_chain.len(), db.get_tip()), (0, None));
         assert_eq!(db.len(), 5);
@@ -6001,7 +6015,7 @@ mod tests {
         let pruned = db.prune_unreachable_from(&anchor, 0);
         assert_eq!(pruned.at_or_below_anchor + pruned.above_anchor, 1);
         assert!(db.has_block(&unreachable.hash), "it stays stored");
-        db.anchor_at(anchor);
+        db.anchor_at(SlotNo(0), anchor);
         db.reselect_selected_chain();
         assert_eq!(db.get_tip().map(|t| t.1), Some(high.hash));
         assert!(db.is_on_selected_chain(&high.hash));

@@ -1,11 +1,11 @@
 //! The visible chain against random stores, switches, refusals, removals, copies and collections,
 //! and its rules one by one.
 
-use crate::chain_db::{immutable_chunk_size, ChainDB};
+use crate::chain_db::{immutable_chunk_size, ChainDB, ChainUpdate};
 use crate::chain_sel_queue::{run_selection_pass, AddBlockResult, Candidates, FailedSwitch};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::shelley_body_check;
-use crate::volatile_db::Shown;
+use crate::volatile_db::{Follower, Shown};
 use dugite_consensus::SelectView;
 use dugite_primitives::block::{
     BlockHeader, HeaderProtocol, OperationalCert, Point, ProtocolVersion, VrfOutput,
@@ -70,8 +70,8 @@ fn view(era: Era, slot: u64, number: u64, vrf: u8) -> SelectView {
 }
 
 #[derive(Clone)]
-struct Stored {
-    parent: Hash32,
+pub(crate) struct Stored {
+    pub(crate) parent: Hash32,
     slot: u64,
     number: u64,
     vrf: u8,
@@ -79,16 +79,16 @@ struct Stored {
 }
 
 /// A ChainDB and what the test knows of its blocks.
-struct World {
-    db: ChainDB,
+pub(crate) struct World {
+    pub(crate) db: ChainDB,
     era: Era,
-    blocks: HashMap<Hash32, Stored>,
+    pub(crate) blocks: HashMap<Hash32, Stored>,
     next: u32,
     _dir: tempfile::TempDir,
 }
 
 impl World {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         Self {
             db: open(dir.path()),
@@ -120,7 +120,7 @@ impl World {
     }
 
     /// The next block after `parent`.
-    fn child(&mut self, parent: Hash32, vrf: u8) -> Hash32 {
+    pub(crate) fn child(&mut self, parent: Hash32, vrf: u8) -> Hash32 {
         self.child_with(parent, vrf, true)
     }
 
@@ -139,11 +139,11 @@ impl World {
         self.store(parent, block)
     }
 
-    fn point(&self, at: Hash32) -> Point {
+    pub(crate) fn point(&self, at: Hash32) -> Point {
         Point::Specific(SlotNo(self.blocks[&at].slot), at)
     }
 
-    fn show(&mut self, at: Hash32) -> Shown {
+    pub(crate) fn show(&mut self, at: Hash32) -> Shown {
         let to = self.point(at);
         self.db.show_chain_to(&to)
     }
@@ -152,7 +152,7 @@ impl World {
         self.db.visible_volatile_blocks()
     }
 
-    fn copy(&mut self, retain: u64) -> u64 {
+    pub(crate) fn copy(&mut self, retain: u64) -> u64 {
         self.db
             .flush_to_immutable_batch_retain(retain, 100)
             .unwrap()
@@ -502,9 +502,117 @@ struct Seen {
     boundary_tips: usize,
     collected: usize,
     unreadable: usize,
+    /// Followers sent back by a cut, and blocks given to followers.
+    rolled_back: usize,
+    followed: usize,
+}
+
+/// A client with a follower, and what Haskell's follower would be at (`FollowerRollState`).
+struct Client {
+    follower: Follower,
+    /// Whether it is to roll back to `at`, or has everything up to there. `None` is the origin.
+    roll_back: bool,
+    at: Option<Hash32>,
+    /// What the client has been given.
+    has: Vec<Hash32>,
+}
+
+/// Clients that read now and then, each compared with the rules of Follower.hs spelled out on
+/// whole chains.
+struct Clients {
+    of: Vec<Client>,
+    rolled_back: usize,
+    followed: usize,
+}
+
+impl Clients {
+    fn of(w: &World) -> Self {
+        let client = |_| Client {
+            follower: w.db.followers().follow(),
+            roll_back: true,
+            at: None,
+            has: vec![],
+        };
+        Self {
+            of: (0..6).map(client).collect(),
+            rolled_back: 0,
+            followed: 0,
+        }
+    }
+
+    fn after_change(&mut self, w: &World, before: &[Hash32], random: &mut Random, what: &str) {
+        let chain = w.full_visible();
+        let kept = before.iter().zip(&chain).take_while(|(a, b)| a == b);
+        let kept = kept.count();
+        assert_eq!(w.db.followers().count(), self.of.len());
+        for (n, client) in self.of.iter_mut().enumerate() {
+            // `switchFork`
+            if client.at.is_some_and(|at| before[kept..].contains(&at)) {
+                client.at = before[..kept].last().copied();
+                client.roll_back = true;
+                self.rolled_back += 1;
+            }
+            // The first ones ask often, the last ones hardly ever.
+            for _ in 0..random.below(24) / (4 * n + 1) {
+                let next = w.db.instruction(&mut client.follower);
+                let next = next.unwrap_or_else(|e| panic!("{what}, client {n}: {e}"));
+                if client.roll_back {
+                    client.roll_back = false;
+                    let to = client.at.map_or(Point::Origin, |at| w.point(at));
+                    assert_eq!(next, Some(ChainUpdate::RollBack(to)), "{what}, client {n}");
+                    let place = client.at.map(|at| client.has.iter().position(|h| *h == at));
+                    let keep = place.map_or(0, |place| place.expect("a block it has") + 1);
+                    client.has.truncate(keep);
+                    continue;
+                }
+                let place = client
+                    .at
+                    .map(|at| chain.iter().position(|h| *h == at).unwrap() + 1);
+                let after = chain.get(place.unwrap_or(0));
+                let Some(ChainUpdate::AddBlock((slot, at, bytes))) = next else {
+                    assert_eq!((next, after), (None, None), "{what}, client {n}");
+                    break;
+                };
+                assert_eq!(
+                    (Some(&at), &bytes[..]),
+                    (after, &at.as_bytes()[..]),
+                    "{what}"
+                );
+                assert_eq!(slot.0, w.blocks[&at].slot);
+                let last = client.has.last().copied().unwrap_or(Hash32::ZERO);
+                assert_eq!(w.blocks[&at].parent, last, "{what}, client {n}");
+                client.has.push(at);
+                client.at = Some(at);
+                self.followed += 1;
+            }
+            // `forward`, to a point that the client has.
+            if random.below(40) == 0 {
+                let Some(at) = random.of(&client.has) else {
+                    continue;
+                };
+                let found = w.db.follow_from(&mut client.follower, &w.point(at));
+                assert_eq!(found.unwrap(), chain.contains(&at), "{what}, client {n}");
+                if chain.contains(&at) {
+                    (client.at, client.roll_back) = (Some(at), true);
+                }
+            }
+        }
+    }
 }
 
 impl World {
+    /// The whole visible chain, with the blocks of the ImmutableDB, oldest first.
+    fn full_visible(&self) -> Vec<Hash32> {
+        let mut at = self.db.visible_tip().hash().copied();
+        let mut chain = vec![];
+        while let Some(block) = at.and_then(|at| self.blocks.get(&at)) {
+            chain.extend(at);
+            at = Some(block.parent);
+        }
+        chain.reverse();
+        chain
+    }
+
     /// What must hold after every operation.
     fn check(&self, invalid: &HashSet<Hash32>, what: &str) {
         let visible = self.visible();
@@ -588,9 +696,13 @@ fn the_visible_chain_is_sound_whatever_happens() {
     let mut seen = Seen::default();
     for seed in 0..12u64 {
         let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) + 1);
+        // Of their own, so that what happens to the chain does not depend on them.
+        let mut asks = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) + 2);
         let mut w = World::new();
         let mut invalid = HashSet::new();
+        let mut clients = Clients::of(&w);
         for step in 0..500 {
+            let before = w.full_visible();
             let op = random.below(100);
             let tips = w.valid_tips(&invalid);
             match op {
@@ -708,8 +820,12 @@ fn the_visible_chain_is_sound_whatever_happens() {
                     seen.collected += w.db.gc_volatile();
                 }
             }
-            w.check(&invalid, &format!("seed {seed}, step {step}, op {op}"));
+            let what = format!("seed {seed}, step {step}, op {op}");
+            w.check(&invalid, &what);
+            clients.after_change(&w, &before, &mut asks, &what);
         }
+        seen.rolled_back += clients.rolled_back;
+        seen.followed += clients.followed;
     }
     println!("{seen:?}");
     let Seen {
@@ -722,6 +838,8 @@ fn the_visible_chain_is_sound_whatever_happens() {
         boundary_tips,
         collected,
         unreadable,
+        rolled_back,
+        followed,
     } = seen;
     for (what, n) in [
         ("moved", moved),
@@ -733,6 +851,8 @@ fn the_visible_chain_is_sound_whatever_happens() {
         ("boundary tips", boundary_tips),
         ("collected", collected),
         ("unreadable", unreadable),
+        ("rolled back", rolled_back),
+        ("followed", followed),
     ] {
         assert!(n >= 5, "{what} happened {n} times only");
     }
@@ -924,4 +1044,63 @@ fn the_time_of_a_step() {
     let start = std::time::Instant::now();
     assert_eq!(w.show(fork), Shown::Moved);
     println!("a switch over 2 blocks: {:?}", start.elapsed());
+}
+
+/// How long the ChainDB is locked to show a block, and until when the last of the followers that
+/// wait for it has it.
+/// `cargo test --release -- --ignored --nocapture the_time_with_many_followers`
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement"]
+async fn the_time_with_many_followers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    const BLOCKS: usize = 2_000;
+    for followers in [0, 1, 10, 100, 1_000] {
+        let mut w = World::new();
+        let chain = w.chain_of(Hash32::ZERO, BLOCKS, 5);
+        let points: Vec<_> = chain.iter().map(|at| w.point(*at)).collect();
+        let db = Arc::new(crate::SharedChainDb::new(w.db));
+        let told = Arc::new(AtomicUsize::new(0));
+        let all = Arc::new(tokio::sync::Notify::new());
+        for _ in 0..followers {
+            let (db, told, all) = (db.clone(), told.clone(), all.clone());
+            let mut at = db.read().await.followers().follow();
+            assert!(db.read().await.instruction(&mut at).unwrap().is_some());
+            tokio::spawn(async move {
+                let mut changes = at.changes();
+                loop {
+                    changes.borrow_and_update();
+                    while db.read().await.instruction(&mut at).unwrap().is_some() {
+                        if (told.fetch_add(1, Ordering::SeqCst) + 1) % followers == 0 {
+                            all.notify_one();
+                        }
+                    }
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        let (mut locked, mut last) = (vec![], vec![]);
+        for point in points {
+            tokio::time::sleep(std::time::Duration::from_micros(300)).await;
+            let start = std::time::Instant::now();
+            assert_eq!(db.write().await.show_chain_to(&point), Shown::Moved);
+            locked.push(start.elapsed());
+            if followers > 0 {
+                all.notified().await;
+            }
+            last.push(start.elapsed());
+        }
+        for times in [&mut locked, &mut last] {
+            times.sort();
+        }
+        println!(
+            "{followers} followers: locked {:?} (99%: {:?}), the last has it after {:?} (99%: {:?})",
+            locked[BLOCKS / 2],
+            locked[BLOCKS * 99 / 100],
+            last[BLOCKS / 2],
+            last[BLOCKS * 99 / 100],
+        );
+    }
 }

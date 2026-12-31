@@ -8,6 +8,9 @@
 //! This design matches Haskell cardano-node's storage architecture and
 //! eliminates the need for snapshot-based persistence of block data.
 
+mod visible;
+pub use visible::{ChainUpdate, StoredBlock};
+
 use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::leios::LeiosPoint;
@@ -57,6 +60,9 @@ pub enum ChainDBError {
         hash: String,
         tip: String,
     },
+    /// A reader stands on a block that has left the visible chain.
+    #[error("{0} is not on the chain")]
+    NotOnVisibleChain(Point),
     /// A flush moved `moved` blocks to the ImmutableDB and then failed.
     #[error("{source} (after {moved} blocks were moved to the ImmutableDB)")]
     PartlyFlushed {
@@ -727,7 +733,7 @@ impl ChainDB {
                 );
             }
             // The WAL replay selected among ALL stored blocks.
-            volatile.anchor_at(anchor_hash);
+            volatile.anchor_at(anchor_slot, anchor_hash);
             if open_prune.total() > 0 {
                 volatile.reselect_selected_chain();
             }
@@ -1237,7 +1243,7 @@ impl ChainDB {
                 .append_block(slot.0, block_no.0, hash, cbor, is_ebb)
                 .inspect_err(|e| self.keep_immutable_failure("appended to", e))?;
             self.immutable_tip = Some((slot, *hash, block_no));
-            self.volatile.anchor_at(*hash);
+            self.volatile.anchor_at(slot, *hash);
         }
         Ok(())
     }
@@ -2373,7 +2379,8 @@ impl ChainDB {
                 leios.set_final(SlotNo(blocks[moved.len() - 1].0));
             }
             self.volatile.schedule_gc(blocks[moved.len() - 1].0);
-            self.volatile.anchor_at(moved[moved.len() - 1]);
+            let last = moved.len() - 1;
+            self.volatile.anchor_at(SlotNo(blocks[last].0), moved[last]);
             // Remove only the moved canonical blocks, by hash and not by slot:
             // fork blocks at the same slots must survive until they are
             // garbage-collected.
