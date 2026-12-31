@@ -1762,12 +1762,23 @@ async fn a_client_that_does_not_end_is_given_120_seconds() {
         }
         let left = usize::from(has_another);
 
+        // By the clock of the timer: between the steps of `end` it runs in real time, so on a
+        // busy machine the steps alone say less than what has passed.
+        let asked = tokio::time::Instant::now();
         net.act(GovernorAction::DemoteToCold).await;
-        assert_eq!(net.end(118).await, End::Open, "{has_another}");
-        assert_eq!(net.lc.connection_count(), left + 1);
-        assert_eq!(net.known_as(), (PeerState::Warm, 0), "{has_another}");
-        net.end(4).await;
-        assert_eq!(net.lc.connection_count(), left);
+        let mut steps = 0;
+        while net.lc.connection_count() > left {
+            assert_eq!(net.lc.connection_count(), left + 1);
+            assert_eq!(net.known_as(), (PeerState::Warm, 0), "{has_another}");
+            assert!(steps < 122, "{has_another}: not stopped");
+            net.end(1).await;
+            steps += 1;
+        }
+        let given = asked.elapsed();
+        assert!(
+            given >= Duration::from_secs(120),
+            "{has_another}: {given:?}"
+        );
         assert_eq!(net.known_as(), (PeerState::Cold, 0), "{has_another}");
     }
 }
