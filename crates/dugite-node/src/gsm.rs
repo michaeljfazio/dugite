@@ -1995,7 +1995,10 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.flush_to_immutable_batch_retain(18, 100).unwrap(), 2);
+        assert_eq!(
+            db.shown().flush_to_immutable_batch_retain(18, 100).unwrap(),
+            2
+        );
         let chain_db = Arc::new(dugite_storage::SharedChainDb::new(db));
 
         let (mut gsm, registry) = make_gsm(true, &tmp.path().join("marker"));
@@ -2040,7 +2043,7 @@ mod tests {
         let db = chain_db.clone();
         let flush = tokio::spawn(async move {
             let mut db = db.write().await;
-            db.flush_to_immutable_batch_retain(16, 100).unwrap()
+            db.shown().flush_to_immutable_batch_retain(16, 100).unwrap()
         });
         tokio::task::yield_now().await;
         drop(held);

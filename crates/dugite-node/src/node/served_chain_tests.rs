@@ -187,7 +187,7 @@ async fn a_peer_syncs_byron_from_us() {
                 .unwrap());
         }
         if flushed {
-            assert_eq!(db.flush_to_immutable().unwrap(), 46 - K as u64);
+            assert_eq!(db.shown().flush_to_immutable().unwrap(), 46 - K as u64);
             db.persist().unwrap();
         }
         let db = Arc::new(SharedChainDb::new(db));
@@ -317,7 +317,7 @@ async fn a_range_is_served_from_our_chain_only() {
     for b in &old {
         assert!(add(&mut db, b));
     }
-    assert_eq!(db.flush_to_immutable().unwrap(), 6);
+    assert_eq!(db.shown().flush_to_immutable().unwrap(), 6);
     db.persist().unwrap();
     let db = Arc::new(SharedChainDb::new(db));
 

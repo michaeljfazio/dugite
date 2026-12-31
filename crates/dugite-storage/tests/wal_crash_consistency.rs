@@ -49,7 +49,7 @@ fn flushed_store(path: &Path) -> ChainDB {
         )
         .unwrap();
     }
-    assert_eq!(db.flush_to_immutable().unwrap(), BLOCKS - K as u64);
+    assert_eq!(db.shown().flush_to_immutable().unwrap(), BLOCKS - K as u64);
     db
 }
 
@@ -174,7 +174,7 @@ fn chunk_roll_between_flush_and_compaction_loses_nothing() {
         )
         .unwrap();
     }
-    assert_eq!(db.flush_to_immutable().unwrap(), 3);
+    assert_eq!(db.shown().flush_to_immutable().unwrap(), 3);
     let before = wal_len(dir.path());
     db.compact_volatile_wal();
     assert!(wal_len(dir.path()) < before);

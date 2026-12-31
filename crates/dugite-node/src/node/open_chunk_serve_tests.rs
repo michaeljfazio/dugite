@@ -659,7 +659,7 @@ async fn a_flush_that_fails_part_way_is_followed_by_the_usual_upkeep() {
     ));
     let mut db = ChainDB::open_with_config(&path, &config.immutable, 2).expect("open ChainDB");
     assert_eq!(db.volatile_block_count(), left);
-    db.flush_to_immutable().expect("flush");
+    db.shown().flush_to_immutable().expect("flush");
     assert_eq!(db.volatile_block_count(), 2, "the rest moved");
 }
 

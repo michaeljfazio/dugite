@@ -127,6 +127,8 @@ async fn a_block_applied_during_the_check_is_built_on() {
         cbor,
     );
     assert!(selected.expect("stored"), "it is the tip");
+    let at = Point::Specific(between.slot(), *between.hash());
+    assert_eq!(db.show_chain_to(&at), dugite_storage::Shown::Moved);
     drop(db);
     forge.await;
 

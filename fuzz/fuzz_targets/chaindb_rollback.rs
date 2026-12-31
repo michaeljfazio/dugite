@@ -160,7 +160,7 @@ fuzz_target!(|data: &[u8]| {
                 let _ = db.rollback_to_point(&point);
             }
             Op::FlushToImmutable => {
-                let _ = db.flush_to_immutable();
+                let _ = db.shown().flush_to_immutable();
             }
             Op::GetTip => {
                 let _ = db.get_tip();

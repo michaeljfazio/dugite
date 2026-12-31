@@ -649,7 +649,7 @@ async fn our_server_starts_with_a_rollback_to_the_intersection() {
         let mut us = Us::new();
         {
             let mut db = us.chain.write().await;
-            db.flush_to_immutable_batch_retain(K, 60).unwrap();
+            db.shown().flush_to_immutable_batch_retain(K, 60).unwrap();
             // Lookups by slot do not see the chunk that is being written (#1966).
             // This call goes away with that defect.
             db.persist().unwrap();
@@ -815,7 +815,9 @@ async fn a_peer_with_no_new_intersection_after_our_immutable_tip_passed_it_is_le
     assert_eq!(remote.count_requests().await, 1);
     let immutable = {
         let mut db = us.chain.write().await;
-        db.flush_to_immutable_batch_retain(20, 1_000).unwrap();
+        db.shown()
+            .flush_to_immutable_batch_retain(20, 1_000)
+            .unwrap();
         db.get_immutable_tip_point().unwrap()
     };
     assert_eq!(immutable.slot(), Some(SlotNo(slot(80))), "test setup");

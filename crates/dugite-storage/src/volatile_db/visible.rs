@@ -145,7 +145,7 @@ impl VolatileDB {
     }
 
     /// The visible blocks that are not in the ImmutableDB, oldest first.
-    pub(crate) fn visible_blocks(&self) -> impl DoubleEndedIterator<Item = &Hash32> {
+    pub(crate) fn visible_blocks(&self) -> impl DoubleEndedIterator<Item = &Hash32> + Clone {
         self.visible_chain.iter()
     }
 }

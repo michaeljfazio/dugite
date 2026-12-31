@@ -186,7 +186,12 @@ async fn a_chain_that_starts_after_byron_starts_from_an_empty_store() {
                 }
             }
             let mut db = h.node.chain_db.write().await;
-            assert_eq!(db.flush_to_immutable_batch_retain(2, u64::MAX).unwrap(), 3);
+            assert_eq!(
+                db.shown()
+                    .flush_to_immutable_batch_retain(2, u64::MAX)
+                    .unwrap(),
+                3
+            );
             let third = Point::Specific(SlotNo(third.0), third.1);
             assert_eq!(db.get_immutable_tip().point, third);
         }

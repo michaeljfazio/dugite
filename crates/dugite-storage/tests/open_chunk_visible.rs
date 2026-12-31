@@ -134,7 +134,10 @@ fn flushed_blocks_are_visible_while_their_chunk_is_open() {
     let mut db = open(dir.path(), 40);
     let chain: Vec<B> = (1..=100).map(|n| main_block(n, n * 3)).collect();
     add_all(&mut db, hash(0), &chain);
-    assert_eq!(db.flush_to_immutable_batch_retain(40, 60).unwrap(), 60);
+    assert_eq!(
+        db.shown().flush_to_immutable_batch_retain(40, 60).unwrap(),
+        60
+    );
     assert_eq!(db.volatile_block_count(), 40, "60 blocks left the volatile");
     assert_whole_chain_visible(&db, &chain, "one open chunk");
 }
@@ -154,7 +157,7 @@ fn flushed_blocks_are_visible_at_every_step_over_chunk_rolls() {
         add(&mut db, b, prev);
         prev = b.hash;
         if i % 3 == 2 {
-            db.flush_to_immutable_batch_retain(10, 50).unwrap();
+            db.shown().flush_to_immutable_batch_retain(10, 50).unwrap();
             assert_whole_chain_visible(&db, &chain[..=i], &format!("{} blocks", i + 1));
         }
     }
@@ -170,7 +173,7 @@ fn a_reopened_chunk_is_visible_before_and_after_appends() {
     {
         let mut db = open(dir.path(), 10);
         add_all(&mut db, hash(0), &chain[..30]);
-        db.flush_to_immutable_batch_retain(10, 50).unwrap();
+        db.shown().flush_to_immutable_batch_retain(10, 50).unwrap();
         // A clean stop. The lookups below run in the next session.
         db.persist().unwrap();
     }
@@ -180,7 +183,7 @@ fn a_reopened_chunk_is_visible_before_and_after_appends() {
     for (i, b) in chain.iter().enumerate().skip(30) {
         add(&mut db, b, prev);
         prev = b.hash;
-        db.flush_to_immutable_batch_retain(10, 50).unwrap();
+        db.shown().flush_to_immutable_batch_retain(10, 50).unwrap();
         assert_whole_chain_visible(&db, &chain[..=i], &format!("{} blocks", i + 1));
     }
 }
@@ -215,7 +218,7 @@ fn a_chunk_that_starts_with_an_ebb_is_visible() {
         add(&mut db, b, prev);
         prev = b.hash;
         // Move everything, one block at a time.
-        while db.flush_to_immutable_batch_retain(0, 1).unwrap() > 0 {
+        while db.shown().flush_to_immutable_batch_retain(0, 1).unwrap() > 0 {
             assert_whole_chain_visible(&db, &chain[..=i], &format!("length {}", i + 1));
         }
         db.persist().unwrap();
@@ -240,7 +243,7 @@ fn a_follower_sees_no_hole_while_blocks_are_flushed() {
                 {
                     let mut db = db.write().unwrap();
                     add(&mut db, b, prev);
-                    db.flush_to_immutable_batch_retain(10, 50).unwrap();
+                    db.shown().flush_to_immutable_batch_retain(10, 50).unwrap();
                 }
                 prev = b.hash;
                 std::thread::yield_now();
@@ -292,7 +295,10 @@ fn an_unreadable_chunk_is_an_error_not_a_hole() {
         let mut db = open(dir.path(), 10);
         let chain: Vec<B> = (1..=70).map(|n| main_block(n, n * 5)).collect();
         add_all(&mut db, hash(0), &chain);
-        assert_eq!(db.flush_to_immutable_batch_retain(10, 60).unwrap(), 60);
+        assert_eq!(
+            db.shown().flush_to_immutable_batch_retain(10, 60).unwrap(),
+            60
+        );
         // Blocks 20..=39 (slots 100..200) are in chunk 1.
         std::fs::remove_file(dir.path().join(format!("immutable/00001.{ext}"))).unwrap();
 
@@ -340,7 +346,10 @@ fn a_cursor_that_is_not_the_immutable_tip_never_jumps_to_the_volatile_chain() {
     let mut db = open(dir.path(), 10);
     let chain: Vec<B> = (1..=30).map(|n| main_block(n, n * 2)).collect();
     add_all(&mut db, hash(0), &chain);
-    assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 20);
+    assert_eq!(
+        db.shown().flush_to_immutable_batch_retain(10, 50).unwrap(),
+        20
+    );
     // Block 5 with the slot of block 10, of the ImmutableDB tip and of one past it.
     for slot in [chain[9].slot, chain[19].slot, chain[19].slot + 1] {
         assert!(
@@ -367,7 +376,10 @@ fn historical_points_start_at_the_newest_finished_chunk() {
     let mut db = open(dir.path(), 10);
     let chain: Vec<B> = (1..=90).map(|n| main_block(n, n * 5)).collect();
     add_all(&mut db, hash(0), &chain);
-    assert_eq!(db.flush_to_immutable_batch_retain(10, 80).unwrap(), 80);
+    assert_eq!(
+        db.shown().flush_to_immutable_batch_retain(10, 80).unwrap(),
+        80
+    );
     // The tip, block 80 at slot 400, opens chunk 4; chunks 3, 2 and 1 end with
     // blocks 79, 59 and 39.
     let points = db.get_immutable_historical_points(10);
@@ -428,7 +440,10 @@ fn a_damaged_chunk_is_an_error_not_a_hole() {
         let mut db = open(dir.path(), 10);
         let chain: Vec<B> = (1..=70).map(|n| main_block(n, n * 5)).collect();
         add_all(&mut db, hash(0), &chain);
-        assert_eq!(db.flush_to_immutable_batch_retain(10, 60).unwrap(), 60);
+        assert_eq!(
+            db.shown().flush_to_immutable_batch_retain(10, 60).unwrap(),
+            60
+        );
         // Blocks 20..=39 are in chunk 1; block 39 is its last one.
         let (b38, b39) = (&chain[37], &chain[38]);
         if damage == "index" {
@@ -471,7 +486,10 @@ fn a_flush_that_failed_half_way_leaves_each_block_in_one_store() {
     let primary = dir.path().join("immutable/00000.primary");
     std::fs::create_dir(&primary).unwrap();
     for attempt in 1..=2 {
-        let err = db.flush_to_immutable_batch_retain(10, 50).unwrap_err();
+        let err = db
+            .shown()
+            .flush_to_immutable_batch_retain(10, 50)
+            .unwrap_err();
         match err {
             ChainDBError::PartlyFlushed { moved, .. } => assert_eq!((attempt, moved), (1, 19)),
             _ => assert_eq!(attempt, 2, "{err}"),
@@ -484,11 +502,14 @@ fn a_flush_that_failed_half_way_leaves_each_block_in_one_store() {
         );
     }
     std::fs::remove_dir(&primary).unwrap();
-    assert!(db.flush_to_immutable_batch_retain(10, 50).is_err());
+    assert!(db.shown().flush_to_immutable_batch_retain(10, 50).is_err());
     drop(db);
     let mut db = open(dir.path(), 10);
     assert_whole_chain_visible(&db, &chain, "after the next start");
-    assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 11);
+    assert_eq!(
+        db.shown().flush_to_immutable_batch_retain(10, 50).unwrap(),
+        11
+    );
     assert_eq!(db.volatile_block_count(), 10);
     assert_whole_chain_visible(&db, &chain, "after the next flush");
 }
@@ -502,12 +523,18 @@ fn a_damaged_block_in_a_reopened_open_chunk_is_an_error() {
     {
         let mut db = open(dir.path(), 10);
         add_all(&mut db, hash(0), &chain[..30]);
-        assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 20);
+        assert_eq!(
+            db.shown().flush_to_immutable_batch_retain(10, 50).unwrap(),
+            20
+        );
         db.persist().unwrap();
     }
     let mut db = open(dir.path(), 10);
     add_all(&mut db, chain[29].hash, &chain[30..]);
-    assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 10);
+    assert_eq!(
+        db.shown().flush_to_immutable_batch_retain(10, 50).unwrap(),
+        10
+    );
     let path = dir.path().join("immutable/00000.chunk");
     let mut bytes = std::fs::read(&path).unwrap();
     // The last byte of block 5.
@@ -573,7 +600,10 @@ fn every_reader_notes_damage_and_no_clean_marker_follows() {
         let mut db = open(dir.path(), 10);
         let chain: Vec<B> = (1..=70).map(|n| main_block(n, n * 5)).collect();
         add_all(&mut db, hash(0), &chain);
-        assert_eq!(db.flush_to_immutable_batch_retain(10, 60).unwrap(), 60);
+        assert_eq!(
+            db.shown().flush_to_immutable_batch_retain(10, 60).unwrap(),
+            60
+        );
         let marker = dir.path().join("immutable/clean");
 
         // Neither a hash nor a point that is not stored is damage.
@@ -610,7 +640,10 @@ fn a_chunk_out_of_slot_order_is_an_error_to_read_from() {
     {
         let mut db = open(dir.path(), 10);
         add_all(&mut db, hash(0), &chain);
-        assert_eq!(db.flush_to_immutable_batch_retain(10, 60).unwrap(), 60);
+        assert_eq!(
+            db.shown().flush_to_immutable_batch_retain(10, 60).unwrap(),
+            60
+        );
         db.persist().unwrap();
     }
     // Swap the slots of the 3rd and the 4th block of chunk 1.

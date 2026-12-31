@@ -1982,6 +1982,13 @@ impl ChainDB {
         }
     }
 
+    /// For tests without a ledger: show the selected chain, as if it had been validated.
+    #[doc(hidden)]
+    pub fn shown(&mut self) -> &mut Self {
+        self.show_chain_to(&self.get_tip().point);
+        self
+    }
+
     /// Take the blocks `refused`, which stay stored, and those after them off the visible chain.
     /// Returns the first one if any was on it.
     ///
@@ -1993,12 +2000,21 @@ impl ChainDB {
 
     /// The last block of the visible chain.
     pub fn visible_tip(&self) -> Point {
-        let volatile = self.volatile.visible_blocks().next_back();
-        let block = volatile.and_then(|hash| Some((hash, self.volatile.get_block(hash)?)));
-        match block {
-            Some((hash, block)) => Point::Specific(SlotNo(block.slot), *hash),
-            None => self.get_immutable_tip().point,
-        }
+        self.visible_tip_info().point
+    }
+
+    /// The last block of the visible chain, with its number (`getCurrentTip`, ouroboros-consensus
+    /// 12.0.1 `ChainDB/Impl/Query.hs`).
+    pub fn visible_tip_info(&self) -> Tip {
+        let last = self.volatile.visible_blocks().next_back();
+        let block = last.and_then(|hash| Some((hash, self.volatile.get_block(hash)?)));
+        block.map_or_else(
+            || self.get_immutable_tip(),
+            |(hash, block)| Tip {
+                point: Point::Specific(SlotNo(block.slot), *hash),
+                block_number: BlockNo(block.block_no),
+            },
+        )
     }
 
     /// Slot, hash and number of the last visible block if it is not on the selected chain:
@@ -2211,7 +2227,13 @@ impl ChainDB {
     }
 
     /// The next blocks of the selected chain to copy to the ImmutableDB, oldest
-    /// first: at most `max`, none with a number above `up_to`.
+    /// first: at most `max`, and none of the last `retain`.
+    ///
+    /// Only visible blocks are copied, because a block of the ImmutableDB is final and was
+    /// validated: cardano-node copies from `cdbChain` (`copyToImmutableDB`, ouroboros-consensus
+    /// 12.0.1 `ChainDB/Impl/Background.hs`). So `retain` counts from the end of the visible
+    /// chain, or of the selected one while that is the shorter one. While the two are apart,
+    /// only what they share is copied.
     ///
     /// Each one names the one before it as its previous block, and the first
     /// one names the ImmutableDB's tip (over an empty ImmutableDB: genesis). If
@@ -2219,11 +2241,24 @@ impl ChainDB {
     /// blocks in between would be missing from the ImmutableDB for good. The
     /// start is found by hash and not by number: a Byron EBB has the number of
     /// the block before it.
-    fn next_to_copy(&self, up_to: u64, max: u64) -> Result<Vec<BlockToMove>, ChainDBError> {
+    fn next_to_copy(&self, retain: u64, max: u64) -> Result<Vec<BlockToMove>, ChainDBError> {
         let mut last = self.immutable_tip.map(|(_, hash, _)| hash);
         let mut next = Vec::new();
+        // How many blocks follow the ImmutableDB's tip, and whether all of them are visible.
+        // The others are looked at as well: a hole in the selected chain is always reported.
+        let (mut following, mut shared) = (0, true);
+        // Block numbers start at 0: with 3 to retain and the tip at number 3, block 0 is due.
+        let up_to = |tip: Option<u64>| tip.and_then(|number| number.checked_sub(retain));
+        let selected = up_to(self.volatile.get_tip().map(|(_, _, number)| number));
+        let Some(selected) = selected else {
+            return Ok(next);
+        };
+        let mut visible = self.volatile.visible_blocks();
+        let visible_tip = visible.clone().next_back();
+        let visible_tip = visible_tip.and_then(|hash| self.volatile.get_block(hash));
+        let visible_up_to = up_to(visible_tip.map(|block| block.block_no));
         for (hash, block) in self.volatile.selected_blocks() {
-            if next.len() as u64 >= max {
+            if following >= max {
                 break;
             }
             let Some(block) = block else {
@@ -2231,7 +2266,7 @@ impl ChainDB {
                     "its block {hash} is not in the VolatileDB"
                 )));
             };
-            if block.block_no > up_to {
+            if block.block_no > selected {
                 break;
             }
             let follows = match &last {
@@ -2239,13 +2274,17 @@ impl ChainDB {
                 None => self.volatile.is_genesis_parent(hash, &block.prev_hash),
             };
             if follows {
-                next.push((block.slot, *hash, block.block_no, block.cbor.clone()));
+                shared &= visible.next() == Some(hash) && Some(block.block_no) <= visible_up_to;
+                if shared {
+                    next.push((block.slot, *hash, block.block_no, block.cbor.clone()));
+                }
+                following += 1;
                 last = Some(*hash);
                 continue;
             }
             // Blocks that are in both stores come first. Verified by reading
             // (#928): an index entry whose bytes are damaged is an error.
-            if next.is_empty() && self.immutable.has_verified_block(hash)? {
+            if following == 0 && self.immutable.has_verified_block(hash)? {
                 continue;
             }
             return Err(ChainDBError::NotTheNextBlock(format!(
@@ -2406,17 +2445,7 @@ impl ChainDB {
         retain_blocks: u64,
         max_blocks: u64,
     ) -> Result<u64, ChainDBError> {
-        let vol_tip = match self.volatile.get_tip() {
-            Some(t) => t,
-            None => return Ok(0),
-        };
-
-        // Block numbers start at 0: with k = 3 and the tip at number 3, block 0 is due.
-        let Some(up_to) = vol_tip.2.checked_sub(retain_blocks) else {
-            return Ok(0);
-        };
-
-        let to_finalize = self.next_to_copy(up_to, max_blocks)?;
+        let to_finalize = self.next_to_copy(retain_blocks, max_blocks)?;
         if to_finalize.is_empty() {
             return Ok(0);
         }
@@ -2863,7 +2892,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.flush_to_immutable().unwrap(), 10);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 10);
 
         let end = (k + 10) * 10;
         // Everything, then from inside the immutable part (block 5 onwards: 5..=k+10).
@@ -2943,7 +2972,7 @@ mod tests {
 
             for immutable in 0..=blocks.len() {
                 if immutable > 0 {
-                    let copied = db.flush_to_immutable_batch_retain(0, 1).unwrap();
+                    let copied = db.shown().flush_to_immutable_batch_retain(0, 1).unwrap();
                     assert_eq!(copied, 1, "{what}");
                 }
                 let mut cursor = (SlotNo(0), Hash32::ZERO);
@@ -3012,7 +3041,7 @@ mod tests {
         let _ = total; // suppress unused warning
 
         // Flush finalized blocks
-        let flushed = db.flush_to_immutable().unwrap();
+        let flushed = db.shown().flush_to_immutable().unwrap();
         assert_eq!(flushed, 10);
 
         // Verify immutable blocks are still readable
@@ -3057,7 +3086,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.flush_to_immutable().unwrap(), 10);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 10);
 
         // Blocks 1..=10 are now immutable; 10 is the immutable tip.
         let immutable_tip_block_no = 10u64;
@@ -3128,7 +3157,7 @@ mod tests {
         }
 
         // Flush — should finalize 10 blocks (20 - k)
-        let flushed = db.flush_to_immutable().unwrap();
+        let flushed = db.shown().flush_to_immutable().unwrap();
         assert_eq!(flushed, 10);
 
         // Volatile should retain exactly k blocks
@@ -3192,13 +3221,13 @@ mod tests {
 
         // First batch of 5 collects exactly block_no 1..=5 (hashes 1..5) and
         // ends at the EBB's predecessor.
-        let flushed = db.flush_to_immutable_batch(5).unwrap();
+        let flushed = db.shown().flush_to_immutable_batch(5).unwrap();
         assert_eq!(flushed, 5);
         assert!(db.immutable.has_block(&make_hash(5)));
 
         // Second batch starts at block_no 6 — the EBB (block_no 5) must
         // still be flushed, in chain order (before the slot-6 main block).
-        let flushed = db.flush_to_immutable_batch(5).unwrap();
+        let flushed = db.shown().flush_to_immutable_batch(5).unwrap();
         assert!(flushed >= 2, "second flush batch flushed {flushed} blocks");
         assert!(
             db.immutable.has_block(&ebb_hash),
@@ -3255,7 +3284,7 @@ mod tests {
             .unwrap();
         }
 
-        let flushed = db.flush_to_immutable().unwrap();
+        let flushed = db.shown().flush_to_immutable().unwrap();
         assert!(flushed >= 2, "flush flushed {flushed} blocks");
         assert!(
             db.immutable.has_block(&ebb_hash),
@@ -3414,8 +3443,8 @@ mod tests {
 
         // Flush 1..=5, then exactly the EBB, leaving the slot-20 main block
         // in the VolatileDB: the immutable tip is now the EBB at slot 20.
-        assert_eq!(db.flush_to_immutable_batch(5).unwrap(), 5);
-        assert_eq!(db.flush_to_immutable_batch(1).unwrap(), 1);
+        assert_eq!(db.shown().flush_to_immutable_batch(5).unwrap(), 5);
+        assert_eq!(db.shown().flush_to_immutable_batch(1).unwrap(), 1);
         assert!(db.immutable.has_block(&ebb_hash));
         assert!(!db.immutable.has_block(&make_hash(6)));
 
@@ -3474,11 +3503,11 @@ mod tests {
         }
 
         // Normal flush should move nothing (tip < k)
-        assert_eq!(db.flush_to_immutable().unwrap(), 0);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 0);
         assert_eq!(db.volatile.len(), 20);
 
         // A batch, as the running node and its shutdown copy them, moves nothing either.
-        let flushed = db.flush_to_immutable_batch(50).unwrap();
+        let flushed = db.shown().flush_to_immutable_batch(50).unwrap();
         assert_eq!(flushed, 0);
         assert_eq!(db.volatile.len(), 20);
 
@@ -3528,7 +3557,7 @@ mod tests {
             .unwrap();
         }
 
-        db.flush_to_immutable().unwrap();
+        db.shown().flush_to_immutable().unwrap();
 
         // Immutable blocks should survive rollback
         let imm_block_no = 3u64;
@@ -3551,7 +3580,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 5).unwrap();
         build_chain(&mut db, 12);
-        assert!(db.flush_to_immutable().unwrap() > 0);
+        assert!(db.shown().flush_to_immutable().unwrap() > 0);
         let (slot, hash, _) = db.immutable_tip.unwrap();
         let next = db.get_next_block_after_point(slot, &hash).unwrap();
         assert!(next.is_some_and(|n| n.0 > slot), "control: the seam");
@@ -4238,7 +4267,7 @@ mod tests {
         assert_eq!(db.volatile.len(), k as usize + 4);
 
         // Flush: blocks 1..3 are deep enough (tip block_no = k+3, k+3-k = 3).
-        let flushed = db.flush_to_immutable().unwrap();
+        let flushed = db.shown().flush_to_immutable().unwrap();
         assert_eq!(flushed, 3, "expected exactly 3 canonical blocks flushed");
 
         // Canonical blocks 1-3 must be in ImmutableDB.
@@ -4388,14 +4417,21 @@ mod tests {
             db.put_blocks_batch(&[(SlotNo(n), &make_hash(i), BlockNo(n), &cbor, false)])
                 .unwrap();
         }
-        assert_eq!(db.flush_to_immutable().unwrap(), 0, "control: all there");
+        assert_eq!(
+            db.shown().flush_to_immutable().unwrap(),
+            0,
+            "control: all there"
+        );
         assert!(db.storage_failure().borrow().is_none());
 
         let path = dir.path().join("immutable/00001.chunk");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[8] ^= 1; // in block 4
         std::fs::write(&path, bytes).unwrap();
-        let err = db.flush_to_immutable().expect_err("block 4 is damaged");
+        let err = db
+            .shown()
+            .flush_to_immutable()
+            .expect_err("block 4 is damaged");
         let failure = err.storage_failure().expect("a storage failure").clone();
         assert_eq!(failure.chunk, 1);
         assert_eq!(
@@ -4620,7 +4656,7 @@ mod tests {
                 ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
             build_chain(&mut db, 10);
             // A batch of the node's shutdown.
-            let flushed = db.flush_to_immutable_batch(50).unwrap();
+            let flushed = db.shown().flush_to_immutable_batch(50).unwrap();
             assert_eq!(flushed, 7, "blocks 1..=7 are k-deep and flushed");
             db.persist().unwrap();
         }
@@ -4691,7 +4727,7 @@ mod tests {
                 unreachable.cbor.clone(),
             )
             .unwrap();
-            db.flush_to_immutable_batch(50).unwrap();
+            db.shown().flush_to_immutable_batch(50).unwrap();
             db.persist().unwrap();
         }
         let (db, _warns) = reopen_capturing_unreachable_warns(dir.path(), k);
@@ -4868,7 +4904,7 @@ mod tests {
                 b"orphan".to_vec(),
             )
             .unwrap();
-            db.flush_to_immutable_batch(50).unwrap();
+            db.shown().flush_to_immutable_batch(50).unwrap();
             db.persist().unwrap();
         }
 
@@ -4935,7 +4971,7 @@ mod tests {
                     // The first number that is no longer a child of block 7.
                     rest.push(add(14, 9, make_hash(68)));
                 }
-                assert_eq!(db.flush_to_immutable_batch(50).unwrap(), 7);
+                assert_eq!(db.shown().flush_to_immutable_batch(50).unwrap(), 7);
                 block_7 = Point::Specific(SlotNo(7), chain[7]);
                 assert_eq!(db.get_immutable_tip().point, block_7, "control");
                 db.persist().unwrap();
@@ -5011,7 +5047,7 @@ mod tests {
         }
         let selected = db.volatile_selected_chain_count();
         assert_eq!(selected, 7, "set-up: blocks 4 to 10 are selected");
-        while db.flush_to_immutable_batch_retain(2, 2).unwrap() > 0 {}
+        while db.shown().flush_to_immutable_batch_retain(2, 2).unwrap() > 0 {}
         let copied: Vec<u8> = (4..=10)
             .filter(|&n| db.immutable.has_block(&make_hash(n)))
             .collect();
@@ -5121,7 +5157,7 @@ mod tests {
                 .unwrap();
             prev = make_hash(n);
         }
-        while db.flush_to_immutable_batch_retain(2, 2).unwrap() > 0 {}
+        while db.shown().flush_to_immutable_batch_retain(2, 2).unwrap() > 0 {}
         assert_eq!(db.get_immutable_tip().point, end, "nothing was copied");
         for n in 4..=10 {
             assert!(!db.immutable.has_block(&make_hash(n)), "block {n}");
@@ -5169,9 +5205,9 @@ mod tests {
                 }
                 let before = blocks_in(&db);
                 let result = match way {
-                    0 => db.flush_to_immutable(),
-                    1 => db.flush_to_immutable_batch(50),
-                    _ => db.flush_to_immutable_batch_retain(2, 50),
+                    0 => db.shown().flush_to_immutable(),
+                    1 => db.shown().flush_to_immutable_batch(50),
+                    _ => db.shown().flush_to_immutable_batch_retain(2, 50),
                 };
                 match copied {
                     Some(n) => assert_eq!(result.unwrap(), n),
@@ -5228,6 +5264,7 @@ mod tests {
             let mut db =
                 ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 2).unwrap();
             build_chain(&mut db, 9);
+            db.shown();
             if lost {
                 // The last one to copy: no later block could show the hole.
                 db.volatile.lose_block_for_test(&make_hash(7));
@@ -5238,9 +5275,10 @@ mod tests {
             let err = db.flush_to_immutable().unwrap_err();
             assert!(matches!(err, ChainDBError::NotTheNextBlock(_)), "{err}");
             assert_eq!(blocks_in(&db), before, "nothing has moved");
-            // Up to the hole the chain is sound.
+            // Up to the hole the chain is sound. (A removed block hides those after it.)
             let below = if lost { 6 } else { 3 };
-            assert_eq!(db.flush_to_immutable_batch(below).unwrap(), below);
+            let copied = db.flush_to_immutable_batch_retain(2, below).unwrap();
+            assert_eq!(copied, if lost { 6 } else { 1 });
         }
     }
 
@@ -5281,7 +5319,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 7);
         db
     }
 
@@ -5315,8 +5353,8 @@ mod tests {
             // Queued behind the task before it ends.
             let flush = async {
                 let mut db = db.write().await;
-                let batch = db.flush_to_immutable_batch_retain(8, 50);
-                (batch, db.flush_to_immutable_batch(50), db.persist())
+                let batch = db.shown().flush_to_immutable_batch_retain(8, 50);
+                (batch, db.shown().flush_to_immutable_batch(50), db.persist())
             };
             let ((batch, k_deep, persisted), _) = tokio::join!(biased; flush, async {
                 go.send(()).unwrap();
@@ -5430,18 +5468,22 @@ mod tests {
             ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), K as usize).unwrap();
         let mut prev = Hash32::ZERO;
         for number in 0..=K {
-            assert_eq!(db.flush_to_immutable().unwrap(), 0, "before block {number}");
+            assert_eq!(
+                db.shown().flush_to_immutable().unwrap(),
+                0,
+                "before block {number}"
+            );
             let hash = crash_hash(number + 1);
             let cbor = format!("block-{hash}").into_bytes();
             db.add_block(hash, SlotNo(number * 10 + 1), BlockNo(number), prev, cbor)
                 .unwrap();
             prev = hash;
         }
-        assert_eq!(db.flush_to_immutable().unwrap(), 1);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 1);
         let tip = db.get_immutable_tip_point();
         assert_eq!(tip, Some(Point::Specific(SlotNo(1), crash_hash(1))));
         assert_eq!(db.volatile_selected_chain_count(), K as usize);
-        assert_eq!(db.flush_to_immutable().unwrap(), 0, "no more");
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 0, "no more");
     }
 
     /// A block that was never selected, here one with an unknown parent, stays
@@ -5460,7 +5502,11 @@ mod tests {
         add(&mut db, 1, crash_hash(1), Hash32::ZERO);
         add(&mut db, 2, lost, crash_hash(101));
         add(&mut db, 2, crash_hash(2), crash_hash(1));
-        assert_eq!(db.flush_to_immutable().unwrap(), 0, "control: at most k");
+        assert_eq!(
+            db.shown().flush_to_immutable().unwrap(),
+            0,
+            "control: at most k"
+        );
         db.expire_gc_schedule_for_test();
         assert!(!db.gc_volatile_is_due());
         assert_eq!(db.gc_volatile(), 0);
@@ -5469,7 +5515,7 @@ mod tests {
         for n in 3..=5 {
             add(&mut db, n, crash_hash(n), crash_hash(n - 1));
         }
-        assert_eq!(db.flush_to_immutable().unwrap(), 3);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 3);
         assert_eq!(db.gc_volatile(), 0, "not before the delay");
         db.expire_gc_schedule_for_test();
         assert_eq!(db.gc_volatile(), 1);
@@ -5501,7 +5547,7 @@ mod tests {
             add(old, 45, 5, crash_hash(4));
             add(same, 70, 7, crash_hash(6));
             add(young, 75, 8, crash_hash(7));
-            assert_eq!(db.flush_to_immutable().unwrap(), 7);
+            assert_eq!(db.shown().flush_to_immutable().unwrap(), 7);
             assert!(!db.gc_volatile_is_due());
             assert_eq!(db.gc_volatile(), 0, "not before the delay");
             assert!(db.has_block(&old));
@@ -5553,7 +5599,7 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        assert_eq!(db.shown().flush_to_immutable().unwrap(), 7);
         assert!(wal_len(dir.path()) > 0);
         db.clear_volatile();
         assert_eq!(wal_len(dir.path()), 0, "the WAL must have been truncated");
