@@ -134,9 +134,12 @@ pub fn check_certificate(data: &[u8]) -> Reached {
         };
         let seats = committee();
         if verify_certificate(&seats, seats.len() as u64, &quorum, announcing, cert).is_ok() {
-            // Three of three have signed, and one key has one signature for a message.
-            let theirs = split_block(inner).unwrap().certs.leios;
-            assert_eq!(Some(cert), theirs.as_ref(), "a forged certificate");
+            // Three of three have signed, and one key has one signature for a message. The bits
+            // past the last seat are not looked at, by cardano-node either.
+            let theirs = split_block(inner).unwrap().certs.leios.unwrap();
+            assert_eq!(cert.signature, theirs.signature, "a forged certificate");
+            assert_eq!(cert.signers.len(), theirs.signers.len());
+            assert_eq!(cert.signers[0] & 0xe0, 0xe0, "not all have signed");
             reached = Reached::Whole;
         }
     }

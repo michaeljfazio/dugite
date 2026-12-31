@@ -268,6 +268,8 @@ sed -n 's/.*"certifying": "[0-9a-f]*\([0-9a-f]\{108\}\)".*/\1/p' \
     while read -r certs; do
         n=$((${n:-0} + 1))
         seed_messages leios_certificate "block-$n" "$certs"
+        # The same with a bit past the last seat: it is valid.
+        [ "$n" = 3 ] && seed_messages leios_certificate unused-bit "8241f0${certs:6}"
     done
 
 # ---------------------------------------------------------------------------
