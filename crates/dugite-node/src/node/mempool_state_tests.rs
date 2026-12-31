@@ -600,7 +600,7 @@ fn next_block(ls: &LedgerState, txs: &[Transaction]) -> dugite_primitives::block
     block(slot, ls.tip.block_number.0 + 1, prev, txs)
 }
 
-fn block(
+pub(super) fn block(
     slot: u64,
     number: u64,
     prev_hash: Hash32,
