@@ -79,6 +79,9 @@ jobs:
           - keepalive_msg
           - leios_fetch_msg
           - leios_notify_msg
+          - leios_vote
+          - leios_certificate
+          - leios_endorser_block
           - peer_sharing_msg
           # Phase 2 — consensus primitives
           - vrf_verify
@@ -183,6 +186,14 @@ jobs:
             max_len: 5760
           - target: handshake
             max_len: 5760
+          # The transactions of an endorser block; their seeds go up to 11.6 KB.
+          - target: leios_fetch_msg
+            max_len: 16384
+          - target: leios_endorser_block
+            max_len: 16384
+          # The signers of a certificate are at most 8,192 bytes.
+          - target: leios_certificate
+            max_len: 8448
           # Real genesis documents run to ~9.5 KB (the Alonzo cost models).
           - target: genesis_parse
             max_len: 16384
