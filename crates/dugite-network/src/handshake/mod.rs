@@ -1509,6 +1509,26 @@ mod tests {
         );
     }
 
+    /// NodeToNodeV_16 has LeiosNotify and LeiosFetch, and nothing for a node that ends before
+    /// Dijkstra. This test goes when `HIGHEST_PROTOCOL_VERSION` is 12.
+    #[tokio::test]
+    async fn version_16_is_not_agreed_on_before_dijkstra() {
+        let answer = |versions: &'static [u16]| async move {
+            let (mut channel, mut egress, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
+            let data = N2NVersionData::new(2, false, true);
+            let proposal = encode_propose_versions_n2n(versions, &data);
+            peer.send(proposal.into()).await.unwrap();
+            let result = run_n2n_handshake_server(&mut channel, &data).await;
+            (result, egress.recv().await.expect("an answer").2)
+        };
+        let (agreed, _) = answer(&[n2n::N2N_V16, n2n::N2N_V15, n2n::N2N_V14]).await;
+        assert_eq!(agreed.unwrap().version, n2n::N2N_V15);
+        let (refused, reply) = answer(&[n2n::N2N_V16]).await;
+        assert!(refused.is_err(), "{refused:?}");
+        // `[2, [0, [14, 15]]]`: VersionMismatch with what we have.
+        assert_eq!(hex::encode(&reply), "82028200820e0f");
+    }
+
     #[test]
     fn simultaneous_open_magic_mismatch() {
         // Same version numbers but different network magic — should fail.
