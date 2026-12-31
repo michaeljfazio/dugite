@@ -91,7 +91,7 @@ while IFS=' ' read -r txhash txix amount; do
         fi
 
         # Get tx hash for next in chain
-        next_hash=$($CLI transaction txid --tx-file "${tf}.signed" 2>/dev/null)
+        next_hash=$($CLI transaction txid --tx-file "${tf}.signed" --output-text 2>/dev/null)
         if [ -z "$next_hash" ]; then
             echo "  ERROR: txid failed for chain $chain_idx tx $i"
             break

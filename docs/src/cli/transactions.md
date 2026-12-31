@@ -371,7 +371,15 @@ Compute the transaction hash:
 dugite-cli transaction txid --tx-file tx.body
 ```
 
-Works with signed and unsigned transactions.
+Works with signed and unsigned transactions. The output is that of cardano-cli:
+
+```json
+{
+    "txhash": "f3eb20cbb0f551eb877a486d6a4c6616930a9c78846734f28dd1fd9dc75c601b"
+}
+```
+
+`--output-text` prints the hash alone, for scripts, and `--output-yaml` prints YAML.
 
 ## Calculate Minimum Fee
 

@@ -218,6 +218,8 @@ enum TxSubcommand {
         /// Transaction file
         #[arg(long, visible_alias = "tx-body-file")]
         tx_file: PathBuf,
+        #[command(flatten)]
+        format: IdFormat,
     },
     /// Calculate the minimum fee for a transaction
     CalculateMinFee {
@@ -1788,6 +1790,34 @@ async fn query_ledger(
     Ok(ledger)
 }
 
+/// How `txid` prints.
+#[derive(Args, Debug)]
+pub(super) struct IdFormat {
+    /// Print JSON (the default)
+    #[arg(long, group = "format")]
+    output_json: bool,
+    /// Print the hash alone
+    #[arg(long, group = "format")]
+    output_text: bool,
+    /// Print YAML
+    #[arg(long, group = "format")]
+    output_yaml: bool,
+}
+
+impl IdFormat {
+    /// What cardano-cli prints, without its last line break.
+    pub fn text(&self, id: &str) -> String {
+        let fields = serde_json::json!({ "txhash": id });
+        if self.output_text {
+            id.to_owned()
+        } else if self.output_yaml {
+            super::friendly::encode_yaml(&fields)
+        } else {
+            super::friendly::encode_json(&fields)
+        }
+    }
+}
+
 /// What the options of a transaction or of a sub-transaction say: the values of its body and its
 /// scripts.
 pub(super) struct Parts {
@@ -2309,9 +2339,10 @@ impl TransactionCmd {
 
                 Ok(())
             }
-            TxSubcommand::Txid { tx_file } => {
+            TxSubcommand::Txid { tx_file, format } => {
                 let body = TxFile::read(&tx_file)?.body;
-                println!("{}", dugite_crypto::signing::hash_transaction(&body));
+                let id = dugite_crypto::signing::hash_transaction(&body);
+                println!("{}", format.text(&id.to_hex()));
                 Ok(())
             }
             TxSubcommand::CalculateMinFee {

@@ -614,6 +614,9 @@ fields of their own. A script that hashes or decodes `cborHex` itself has to tak
 parts now; `dugite-cli transaction txid` gives the transaction id of either. Files that an earlier
 version built can still be signed.
 
+**`dugite-cli transaction txid` prints JSON**, `{"txhash": ...}`, as cardano-cli does. It was the hash
+alone. A script that uses the output needs `--output-text` now.
+
 **Four things are refused, as in cardano-cli**: spaces around the number of `--fee`, a vote file
 without a `description`, a `--mint` in which all quantities of a policy are or add up to 0, and a
 `--mint` without the scripts of its policies. It can be given once, with all assets in one value.

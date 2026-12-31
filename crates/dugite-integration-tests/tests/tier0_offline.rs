@@ -366,7 +366,13 @@ fn tier0_transaction_build_sign_view_txid() {
     );
 
     // TxId
-    let txid = run_cli_ok(&["transaction", "txid", "--tx-file", &tx_signed]);
+    let txid = run_cli_ok(&[
+        "transaction",
+        "txid",
+        "--output-text",
+        "--tx-file",
+        &tx_signed,
+    ]);
     let txid = txid.trim();
     assert_eq!(
         txid.len(),
@@ -453,8 +459,20 @@ fn tier0_transaction_witness_assemble() {
     ]);
 
     // Both should produce the same txid
-    let txid_assembled = run_cli_ok(&["transaction", "txid", "--tx-file", &tx_assembled]);
-    let txid_signed = run_cli_ok(&["transaction", "txid", "--tx-file", &tx_signed_direct]);
+    let txid_assembled = run_cli_ok(&[
+        "transaction",
+        "txid",
+        "--output-text",
+        "--tx-file",
+        &tx_assembled,
+    ]);
+    let txid_signed = run_cli_ok(&[
+        "transaction",
+        "txid",
+        "--output-text",
+        "--tx-file",
+        &tx_signed_direct,
+    ]);
     assert_eq!(
         txid_assembled.trim(),
         txid_signed.trim(),

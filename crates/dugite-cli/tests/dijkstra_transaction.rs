@@ -96,7 +96,7 @@ fn it_is_signed_and_costs_as_in_cardano_cli() {
             assert_eq!(write(witness, "witness"), step["witness"]);
             let assemble = "assemble --tx-body-file body --witness-file witness";
             assert_eq!(write(assemble, "assembled"), step["assemble"]);
-            let id = run(dir, era, &["txid", "--tx-file", "signed"]).unwrap();
+            let id = run(dir, era, &["txid", "--tx-file", "signed", "--output-text"]).unwrap();
             assert_eq!(id.trim(), step["txid"]);
             let fee = "calculate-min-fee --tx-body-file body --protocol-params-file pp.json \
                        --witness-count 2 --reference-script-size 60000 --output-text";
