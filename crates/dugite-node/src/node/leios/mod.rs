@@ -19,13 +19,14 @@ mod headers;
 pub(super) mod notified;
 pub(super) mod serving;
 mod votes;
+pub(super) mod voting;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use dugite_consensus::era_history::SlotAtTime;
 use dugite_consensus::praos::OuroborosPraos;
 use dugite_mempool::Mempool;
@@ -74,8 +75,11 @@ pub(crate) struct LeiosNet {
     mempool: Arc<Mempool>,
     pub(super) fetch: Mutex<Fetch>,
     pub(super) log: serving::NotifyLog,
-    /// The headers that announced in each election and were passed on, two at most.
-    passed_on: Mutex<HashMap<Election, Vec<Hash32>>>,
+    /// The headers that announced in each election and were passed on, two at most, and how long
+    /// after the start of the slot each was accepted.
+    passed_on: Mutex<HashMap<Election, Vec<(Hash32, TimeDelta)>>>,
+    /// Marked changed whenever one is added.
+    accepted: tokio::sync::watch::Sender<()>,
     /// Something changed that a decision of [`Fetch`] depends on.
     changed: Notify,
     pub(super) votes: votes::Votes,
@@ -106,6 +110,7 @@ impl LeiosNet {
             fetch: Mutex::new(Fetch::new()),
             log: serving::NotifyLog::new(),
             passed_on: Mutex::default(),
+            accepted: tokio::sync::watch::Sender::new(()),
             changed: Notify::new(),
             votes: votes::Votes::default(),
             headers: Arc::default(),
@@ -174,7 +179,7 @@ impl LeiosNet {
         self.shadow.endorser_block_limits(slot)
     }
 
-    async fn slot_at(&self, time: DateTime<Utc>) -> Option<SlotAtTime> {
+    pub(in crate::node) async fn slot_at(&self, time: DateTime<Utc>) -> Option<SlotAtTime> {
         let times = self.shadow.slot_times()?;
         let summary = times.era_history.read().await;
         let summary = summary.summary_at_tip(self.shadow.oldest_slot());
@@ -183,14 +188,43 @@ impl LeiosNet {
 
     /// `hasAnnouncement`: whether we passed on what the block with this header announces.
     fn has_passed_on(&self, slot: SlotNo, header: Hash32) -> bool {
-        let passed_on = self.passed_on.lock();
-        let mut at_slot = passed_on
-            .iter()
-            .filter(|(election, _)| election.slot == slot);
-        at_slot.any(|(_, headers)| headers.contains(&header))
+        self.accepted_after(slot, header).is_some()
     }
 
-    async fn onset_of(&self, slot: SlotNo) -> Option<DateTime<Utc>> {
+    /// `acceptedAnnouncementAge`: how long after the start of the slot the announcement by this
+    /// header was accepted.
+    fn accepted_after(&self, slot: SlotNo, header: Hash32) -> Option<TimeDelta> {
+        let passed_on = self.passed_on.lock();
+        let at_slot = passed_on.iter().filter(|(by, _)| by.slot == slot);
+        let mut headers = at_slot.flat_map(|(_, headers)| headers);
+        headers
+            .find(|(known, _)| *known == header)
+            .map(|(_, age)| *age)
+    }
+
+    /// The same, once it is accepted.
+    async fn is_accepted(&self, slot: SlotNo, header: Hash32) -> TimeDelta {
+        let mut accepted = self.accepted.subscribe();
+        loop {
+            accepted.borrow_and_update();
+            if let Some(age) = self.accepted_after(slot, header) {
+                return age;
+            }
+            // The sender is in `self`.
+            let _ = accepted.changed().await;
+        }
+    }
+
+    /// `isEquivocated`: whether the pool of this header announced by another one too in this slot.
+    fn is_equivocated(&self, slot: SlotNo, header: Hash32) -> bool {
+        let passed_on = self.passed_on.lock();
+        let mut at_slot = passed_on.iter().filter(|(by, _)| by.slot == slot);
+        at_slot.any(|(_, headers)| {
+            headers.len() > 1 && headers.iter().any(|(known, _)| *known == header)
+        })
+    }
+
+    pub(in crate::node) async fn onset_of(&self, slot: SlotNo) -> Option<DateTime<Utc>> {
         let times = self.shadow.slot_times()?;
         let summary = times.era_history.read().await;
         let summary = summary.summary_at_tip(self.shadow.oldest_slot());
@@ -206,14 +240,23 @@ impl LeiosNet {
         self.changed.notify_one();
     }
 
-    /// A header that passed every check announces this endorser block.
-    fn announced(&self, announced: &Announced, header: &[u8], onset: DateTime<Utc>) {
+    /// A header that passed every check announces this endorser block. It came `age` after the
+    /// start of its slot, `onset`.
+    pub(in crate::node) fn announced(
+        &self,
+        announced: &Announced,
+        header: &[u8],
+        onset: DateTime<Utc>,
+        age: TimeDelta,
+    ) {
         if announced.election.slot >= self.last_final() {
             let mut passed_on = self.passed_on.lock();
             let headers = passed_on.entry(announced.election).or_default();
-            if headers.len() < ANNOUNCEMENTS_PER_ELECTION && !headers.contains(&announced.header) {
-                headers.push(announced.header);
+            let is_known = headers.iter().any(|(known, _)| *known == announced.header);
+            if headers.len() < ANNOUNCEMENTS_PER_ELECTION && !is_known {
+                headers.push((announced.header, age));
                 self.log.announcement(announced.point(), header, onset);
+                self.accepted.send_replace(());
             }
         }
         let complete = self.store.is_complete(announced.point());
@@ -308,12 +351,12 @@ pub(crate) struct Predecessor {
 }
 
 #[derive(Debug)]
-struct Announced {
+pub(in crate::node) struct Announced {
     /// The hash of the header that announces it.
-    header: Hash32,
-    election: Election,
-    hash: Hash32,
-    size: u32,
+    pub(in crate::node) header: Hash32,
+    pub(in crate::node) election: Election,
+    pub(in crate::node) hash: Hash32,
+    pub(in crate::node) size: u32,
 }
 
 impl Announced {
@@ -386,7 +429,7 @@ impl LeiosNet {
         }
         if let Some(announced) = &before.announced {
             if let Some(onset) = self.onset_of(header.slot).await {
-                self.announced(announced, wrapped, onset);
+                self.announced(announced, wrapped, onset, Utc::now() - onset);
             }
         }
         Ok(())

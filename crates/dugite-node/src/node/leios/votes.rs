@@ -28,7 +28,7 @@ const LATE_GRACE: TimeDelta = TimeDelta::seconds(60);
 /// `leiosVoteWindow`: from when to when votes on an endorser block are passed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Window {
-    from: DateTime<Utc>,
+    pub(super) from: DateTime<Utc>,
     until: DateTime<Utc>,
 }
 
@@ -184,10 +184,20 @@ pub(super) struct Admitted {
     pub committee: Committee,
 }
 
+/// `AddVoteResult`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::node) enum AddedVote {
+    Added,
+    TooLate,
+    NotAnnounced,
+    AlreadyKnown,
+    Invalid(String),
+}
+
 impl LeiosNet {
     /// Passes a vote on if it is new and valid, and makes the certificate if it is the one that
-    /// was missing. The error is what is wrong with it, and that is the peer's fault.
-    pub(super) async fn add_vote(self: &Arc<Self>, admitted: Admitted) -> Result<(), String> {
+    /// was missing. That one is invalid is the fault of the peer that sent it.
+    pub(super) async fn add_vote(self: &Arc<Self>, admitted: Admitted) -> AddedVote {
         let Admitted {
             vote,
             slot,
@@ -197,13 +207,16 @@ impl LeiosNet {
         let received = Utc::now();
         let early = (window.from - received).to_std();
         tokio::time::sleep(early.unwrap_or(Duration::ZERO)).await;
-        if received > window.until
-            || !self.has_passed_on(slot, vote.announcing_block)
-            || self.votes.has(slot, vote.seat)
-        {
-            return Ok(());
+        if received > window.until {
+            return AddedVote::TooLate;
         }
-        let (vote, committee) = blocking(move || {
+        if !self.has_passed_on(slot, vote.announcing_block) {
+            return AddedVote::NotAnnounced;
+        }
+        if self.votes.has(slot, vote.seat) {
+            return AddedVote::AlreadyKnown;
+        }
+        let verified = blocking(move || {
             let seats: Vec<Seat<'_>> = committee
                 .seats
                 .iter()
@@ -214,10 +227,13 @@ impl LeiosNet {
                 .collect();
             verify_vote(&seats, &vote).map(|()| (vote, committee))
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        let (vote, committee) = match verified {
+            Ok(verified) => verified,
+            Err(e) => return AddedVote::Invalid(e.to_string()),
+        };
         let Some(quorum) = self.votes.record(&vote, slot, window.until, &committee) else {
-            return Ok(());
+            return AddedVote::AlreadyKnown;
         };
         let header = vote.announcing_block;
         self.log.vote(vote, window.until);
@@ -233,7 +249,7 @@ impl LeiosNet {
                 Err(e) => warn!(slot = slot.0, %header, "No certificate, despite the votes: {e}"),
             }
         }
-        Ok(())
+        AddedVote::Added
     }
 }
 

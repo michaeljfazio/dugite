@@ -6928,6 +6928,13 @@ impl Node {
                 &shutdown_rx,
                 Arc::clone(&leios).run(),
             );
+            let voter = leios::voting::Voter::new(
+                Arc::clone(&leios),
+                Arc::clone(&self.ledger_state),
+                self.visible_chain.our_tip(),
+                Arc::clone(&self.forging),
+            );
+            tasks.spawn("endorser block votes", &shutdown_rx, voter.run());
             lifecycle.set_leios(Arc::clone(&leios));
             self.leios = Some(leios);
         }

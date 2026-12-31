@@ -2043,7 +2043,7 @@ async fn lock_row(row: &'static Row, p: ProtocolParameters, shape: Shape) {
 }
 
 /// PlutusV3 `\ctx -> error`: fails whatever it is given.
-fn always_fails() -> Vec<u8> {
+pub(super) fn always_fails() -> Vec<u8> {
     Program {
         version: Program::version_triple(1, 1, 0),
         term: Term::Lam(Rc::new(Term::Error)),

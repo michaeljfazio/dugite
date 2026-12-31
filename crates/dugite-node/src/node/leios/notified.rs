@@ -13,7 +13,7 @@ use dugite_primitives::leios::{LeiosPoint, LeiosVote};
 use dugite_primitives::time::SlotNo;
 use tokio_util::sync::CancellationToken;
 
-use super::votes::{Admitted, Window};
+use super::votes::{AddedVote, Admitted, Window};
 use super::{Announced, LeiosPeer, ANNOUNCEMENTS_PER_ELECTION};
 use crate::node::early_header::{judge_arrival, wait_for_onset, Arrival};
 use crate::node::header_shadow::Announcement;
@@ -112,7 +112,8 @@ impl Notified {
         // The client drops this future when it is to stop, or its connection has closed.
         let never = CancellationToken::new();
         let _ready = wait_for_onset(onset, Utc::now(), &never, std::future::pending()).await;
-        if Utc::now() - onset > OLDEST_ANNOUNCEMENT {
+        let age = Utc::now() - onset;
+        if age > OLDEST_ANNOUNCEMENT {
             return Err(offence("an announcement older than 600 s (ErrTooOld)"));
         }
         if point.slot < net.last_final() {
@@ -129,7 +130,7 @@ impl Notified {
         }
         self.slots.retain(|slot, _| *slot >= net.last_final());
         if judged == Announcement::Right {
-            net.announced(&announced, header, onset);
+            net.announced(&announced, header, onset, age);
         }
         self.note((pool, hash), point, &judged);
         Ok(())
@@ -183,8 +184,9 @@ impl Notified {
             });
         }
         for vote in admitted {
-            let invalid = |why| offence(format!("a vote that is not valid: {why}"));
-            net.add_vote(vote).await.map_err(invalid)?;
+            if let AddedVote::Invalid(why) = net.add_vote(vote).await {
+                return Err(offence(format!("a vote that is not valid: {why}")));
+            }
         }
         Ok(())
     }
