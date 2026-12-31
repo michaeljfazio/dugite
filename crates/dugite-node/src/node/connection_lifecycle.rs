@@ -135,14 +135,14 @@ const BLOCKFETCH_INIT_AVG_BLOCK_BYTES: usize = 65_536;
 /// ingress buffer limit).  A violation means pipelined in-flight data can
 /// silently overflow the ingress queue, killing the mux with no error
 /// visible at the BlockFetch protocol level.
-/// Window 2 × 8 MB = 16 MB ≤ 48 MB ingress limit — invariant holds with
-/// ~3× headroom for estimate slack.
+/// Window 2 × 8 MiB is 16.8 MB, and the limit cardano-node's 23.1 MB. The sizes a range is
+/// made from are exact, see [`estimated_block_wire_bytes`].
 ///
 /// #sync-eval: a bump to 4 to hide RTT on high-latency links was evaluated and
 /// REJECTED — it violates the SECOND ingress invariant below
 /// (`BLOCKFETCH_PIPELINE_WINDOW * RANGE_BYTE_ABORT_CEILING <= INGRESS_LIMIT`):
-/// at the 20 MB abort ceiling, 4 × 20 MB = 80 MB > 48 MB. Window is therefore
-/// capped at 2 (2 × 20 = 40 ≤ 48) without also enlarging the mux ingress buffer
+/// at the 11 MiB abort ceiling, 4 of them are 46 MB > 23 MB. Window is therefore
+/// capped at 2 (2 × 11 MiB, 23 MB) without also enlarging the mux ingress buffer
 /// or lowering the abort ceiling — both separate, carefully-reviewed changes.
 /// Real RTT-hiding throughput work is concurrent multi-peer fetch (deferred).
 const BLOCKFETCH_PIPELINE_WINDOW: usize = 2;
@@ -1164,14 +1164,18 @@ pub(crate) fn settled_hashes(
 
 /// Estimated wire bytes a fetched block will occupy in the mux ingress
 /// queue: declared body size + the header itself + per-`MsgBlock` framing.
-/// Falls back to `avg_block_bytes` when the header does not declare a size
-/// (Byron).
+/// A Byron header declares none; its block's size comes with it on the wire
+/// (`estimateBlockSize`). `avg_block_bytes` is for a header with neither, which no
+/// peer's is that was read.
 fn estimated_block_wire_bytes(h: &PendingHeader, avg_block_bytes: usize) -> usize {
     match h.body_size {
         Some(b) => (b as usize)
             .saturating_add(h.header_cbor.len())
             .saturating_add(16),
-        None => avg_block_bytes,
+        None => match super::wire_header::byron_block_size(&h.header_cbor) {
+            Some(size) => (size as usize).saturating_add(16),
+            None => avg_block_bytes,
+        },
     }
 }
 
@@ -1190,40 +1194,39 @@ pub(crate) const RANGE_BYTE_ABORT_SLACK: usize = 1 << 20; // 1 MiB
 /// #751: hard ceiling on any single range's abort limit, sized so that the
 /// worst case across the whole pipeline window still convicts BEFORE the
 /// mux ingress backstop kills the connection generically (which would lose
-/// the attribution this feature exists to provide). Honest deliveries sit
-/// at ≈1.0× a budget-bounded estimate (≤ `BLOCKFETCH_RANGE_BYTE_BUDGET` +
-/// one max-size block ≈ 8.1 MB), so a 20 MiB ceiling keeps ≥2.4× honest
-/// headroom. ASSUMPTION: `maxBlockBodySize` stays ≪ this ceiling (mainnet
-/// has never exceeded 90,112 bytes); revisit if protocol params ever allow
-/// multi-MB blocks.
-pub(crate) const RANGE_BYTE_ABORT_CEILING: usize = 20 * 1024 * 1024;
+/// the attribution this feature exists to provide). An honest range has the bytes it
+/// was estimated at, `BLOCKFETCH_RANGE_BYTE_BUDGET` at most or a single block, which
+/// leaves it three eighths more.
+pub(crate) const RANGE_BYTE_ABORT_CEILING: usize = 11 * 1024 * 1024;
 
-// #751 attribution invariant: the abort must fire before the generic
-// ingress death even with every pipelined range simultaneously at its
-// ceiling. Mirrors the #747 compile-time invariant directly above it in
-// spirit: reference the REAL mux constant, no hand-mirrored copy.
+// The abort must fire before the generic ingress death even with every pipelined range at its
+// ceiling. The headers of the SDUs count at the ingress limit.
 const _: () = assert!(
-    BLOCKFETCH_PIPELINE_WINDOW * RANGE_BYTE_ABORT_CEILING
+    BLOCKFETCH_PIPELINE_WINDOW * super::peer_connection::framed_size(RANGE_BYTE_ABORT_CEILING)
         <= super::peer_connection::BLOCKFETCH_INGRESS_LIMIT,
-    "#751 abort ceiling × pipeline window exceeds the mux ingress limit: \
+    "abort ceiling × pipeline window exceeds the mux ingress limit: \
      attribution would be lost to the generic ingress backstop"
 );
-// Honest-headroom invariant: the ceiling must comfortably exceed the
-// largest possible honest range (byte budget + margin), or honest peers
-// could be convicted.
+// An honest range must not come near the ceiling: a full budget with a quarter more fits.
 const _: () = assert!(
-    RANGE_BYTE_ABORT_CEILING >= 2 * BLOCKFETCH_RANGE_BYTE_BUDGET,
-    "#751 abort ceiling too close to the range byte budget: honest \
+    RANGE_BYTE_ABORT_CEILING >= BLOCKFETCH_RANGE_BYTE_BUDGET / 4 * 5,
+    "abort ceiling too close to the range byte budget: honest \
      full-budget ranges would risk conviction"
 );
 
+/// From how many delivered bytes on a range is worth a warning: a quarter more than estimated.
+/// Below the abort limit, so that the warning comes first.
+fn range_byte_warn_limit(estimated_bytes: usize) -> usize {
+    estimated_bytes
+        .saturating_add(estimated_bytes / 4)
+        .saturating_add(262_144)
+}
+
 /// Receive-side hard byte limit for a range whose EVERY header declared its
-/// body size (#751). Ranges containing any undeclared (Byron) header are
-/// estimated from the adaptive average, which honest variance can exceed
-/// arbitrarily — those ranges are never armed; the 48 MB mux ingress
-/// backstop still bounds them. For declared ranges, exceeding this limit
-/// means the peer is lying about block sizes: the range is aborted as a
-/// `ProtocolError` so the overrun is attributed to the peer
+/// body size (#751). The size of a Byron block is not in its header, only sent with it,
+/// so ranges with one are never armed; the mux ingress backstop still bounds them.
+/// For declared ranges, exceeding this limit means the peer is lying about block
+/// sizes: the range is aborted as a `ProtocolError` so the overrun is attributed to the peer
 /// (failure count/backoff) instead of dying generically at the ingress limit.
 pub(crate) fn range_byte_abort_limit(estimated_bytes: usize) -> usize {
     estimated_bytes
@@ -1301,10 +1304,10 @@ impl RangeByteAbort {
 /// This is the #747 ingress-invariant companion: with per-range actual bytes
 /// bounded by `budget + one max-size block`, the pipelined worst case is
 /// `BLOCKFETCH_PIPELINE_WINDOW × (budget + max_block)` ≈ 16.2 MB — safely
-/// inside the 32 MB mux ingress limit regardless of how slowly the apply
+/// inside the 23.1 MB mux ingress limit regardless of how slowly the apply
 /// side drains. The previous block-COUNT chunking (`budget / avg`) bounded
 /// only an estimate: a burst of blocks ~2× the running average delivered
-/// ~33.5 MB against the 32 MB limit and silently killed the connection
+/// ~33.5 MB against the 32 MB limit of that time and silently killed the connection
 /// (observed live, mainnet ep388, 2026-06-11T22:30Z).
 pub(crate) fn build_fetch_ranges(
     headers: &[PendingHeader],
@@ -1373,7 +1376,7 @@ where
 /// (e.g. blocks already delivered by an earlier short-batched claim) makes
 /// the peer re-send the gap blocks too: the range's actual wire bytes exceed
 /// the byte-accounted estimate (observed live as ~2× — 33.5 MB against the
-/// 32 MB mux ingress limit — and as systematic re-download waste). Ranges
+/// mux ingress limit — and as systematic re-download waste). Ranges
 /// must therefore never span a gap.
 pub(crate) fn select_fetch_runs<F>(
     pending: &[PendingHeader],
@@ -4921,8 +4924,8 @@ impl ConnectionLifecycleManager {
                             // 33.5 MB from two nominally-8 MB ranges, #747).
                             // Within a run, ranges are chunked by EXACT
                             // header-declared body sizes (Haskell
-                            // `blockFetchSize` analogue); Byron headers fall
-                            // back to the adaptive average.
+                            // `blockFetchSize` analogue), and by the size that
+                            // comes with a Byron header.
                             // Each entry: (from, to, estimated_wire_bytes,
                             // headers, all_declared) — the estimate
                             // travels with the range so the recv path can
@@ -5062,9 +5065,9 @@ impl ConnectionLifecycleManager {
                                 // #751: per-range byte accounting + hard abort,
                                 // armed only when every header in the range
                                 // DECLARED its body size (exact estimate).
-                                // Byron/average-based ranges stay unarmed —
-                                // honest variance there is unbounded and the
-                                // 48 MB ingress backstop still applies. Also
+                                // Ranges with a Byron block stay unarmed: its
+                                // size is not in the header. The ingress
+                                // backstop still applies. Also
                                 // feeds the `avg_block_bytes` refresh for the
                                 // next range's byte-budget sizing.
                                 let range_est = ranges[range_idx].2;
@@ -5220,10 +5223,10 @@ impl ConnectionLifecycleManager {
                                         // overruns imply ACTUAL range bytes exceed
                                         // the header-declared estimate somewhere.
                                         // Surface any range whose delivery blows
-                                        // 1.5x the estimate (+256 KiB slack) so the
+                                        // 1.25x the estimate (+256 KiB slack) so the
                                         // offending slots/peer are identifiable.
                                         let est = range_est;
-                                        if range_abort.seen_bytes() > est + est / 2 + 262_144 {
+                                        if range_abort.seen_bytes() > range_byte_warn_limit(est) {
                                             let from_slot = match &ranges[range_idx].0 {
                                                 CodecPoint::Specific(s, _) => *s,
                                                 CodecPoint::Origin => 0,
@@ -10581,26 +10584,26 @@ mod fix3_blockfetch_ingress_tests {
         }
     }
 
-    /// The pipeline-window constant must be 2 after the #747 fix.
-    /// Window 4 × 8 MB = 32 MB would overflow a 24 MB ingress limit.
+    /// Byron blocks far larger than the ones before them. Their size comes with the header, so
+    /// a range holds no more of them than fits, whatever the average says.
     #[test]
-    fn pipeline_window_is_two() {
-        assert_eq!(
-            BLOCKFETCH_PIPELINE_WINDOW, 2,
-            "BLOCKFETCH_PIPELINE_WINDOW must be 2 after #747 fix \
-             (window 4 × 8 MB = 32 MB > old 24 MB ingress limit)"
-        );
-    }
-
-    /// The mux ingress limit must keep ~3x headroom over the in-flight budget
-    /// (estimate slack was observed live at up to ~2x, #747).
-    #[test]
-    fn ingress_limit_is_48mb() {
-        assert_eq!(
-            super::super::peer_connection::BLOCKFETCH_INGRESS_LIMIT,
-            48 * 1024 * 1024,
-            "BLOCKFETCH_INGRESS_LIMIT must be 48 MB (#747)"
-        );
+    fn ranges_chunk_by_the_size_that_comes_with_a_byron_header() {
+        let byron = |i: u64, size: u32| {
+            let mut e = minicbor::Encoder::new(Vec::new());
+            e.array(2).unwrap().u8(0).unwrap().array(2).unwrap();
+            e.array(2).unwrap().u8(1).unwrap().u32(size).unwrap();
+            e.tag(minicbor::data::Tag::new(24)).unwrap();
+            e.bytes(&[0x80]).unwrap();
+            PendingHeader {
+                header_cbor: e.into_writer(),
+                ..hdr(i, None)
+            }
+        };
+        let headers: Vec<_> = (0..2_000).map(|i| byron(i, 40_000)).collect();
+        assert!(!range_all_declared(&headers), "the peer is not held to it");
+        for (start, end) in build_fetch_ranges(&headers, 700, BLOCKFETCH_MAX_RANGE) {
+            assert!((end - start + 1) * 40_000 <= BLOCKFETCH_RANGE_BYTE_BUDGET);
+        }
     }
 
     /// The pipeline invariant must hold: window × budget <= ingress_limit.
@@ -10670,13 +10673,12 @@ mod fix3_blockfetch_ingress_tests {
 //
 // A peer that under-declares `block_body_size` (a SIGNED header field) can
 // pack far more actual bytes into a nominal range than budgeted. The mux
-// ingress backstop (48 MB) kills the connection generically; the #751 abort
+// ingress backstop kills the connection generically; the #751 abort
 // attributes the overrun to the peer as a ProtocolError (failure count/backoff)
 // long before the backstop. Adversarial contract:
 //   • honest variance must NEVER trip the abort (declared sizes are exact,
-//     the WARN threshold at 1.5×+256 KiB fires strictly first)
-//   • Byron / average-estimated ranges are NEVER armed (no declared sizes
-//     to hold the peer to — honest variance there is unbounded)
+//     the WARN threshold at 1.25×+256 KiB fires strictly first)
+//   • ranges with a Byron block are NEVER armed (its size is not in the header)
 //   • a size-lying peer trips the abort well below the ingress backstop
 #[cfg(test)]
 mod range_byte_abort_751_tests {
@@ -10700,10 +10702,10 @@ mod range_byte_abort_751_tests {
     #[test]
     fn abort_limit_math_ceiling_and_saturation() {
         assert_eq!(range_byte_abort_limit(0), RANGE_BYTE_ABORT_SLACK);
-        // Un-clamped region: 3×4 MiB + 1 MiB = 13 MiB < 20 MiB ceiling.
+        // Un-clamped region: 3×3 MiB + 1 MiB = 10 MiB < 11 MiB ceiling.
         assert_eq!(
-            range_byte_abort_limit(4 << 20),
-            (4 << 20) * RANGE_BYTE_ABORT_FACTOR + RANGE_BYTE_ABORT_SLACK
+            range_byte_abort_limit(3 << 20),
+            (3 << 20) * RANGE_BYTE_ABORT_FACTOR + RANGE_BYTE_ABORT_SLACK
         );
         // A full-budget range (8 MiB est → 25 MiB formula) clamps to the
         // ceiling so attribution survives the pipeline-window worst case.
@@ -10725,8 +10727,8 @@ mod range_byte_abort_751_tests {
     /// bounds the estimate at `BLOCKFETCH_RANGE_BYTE_BUDGET` + one max-size
     /// block; larger declared sizes cannot appear on a chain whose headers
     /// pass validation): the #747 instrumentation WARN threshold
-    /// (est + est/2 + 256 KiB) is STRICTLY below the abort limit —
-    /// instrumentation always fires before attribution, and honest 1.5×
+    /// (est + est/4 + 256 KiB) is STRICTLY below the abort limit —
+    /// instrumentation always fires before attribution, and honest 1.25×
     /// variance never aborts.
     #[test]
     fn warn_threshold_strictly_below_abort_limit() {
@@ -10740,7 +10742,7 @@ mod range_byte_abort_751_tests {
             8 << 20,
             BLOCKFETCH_RANGE_BYTE_BUDGET + 90_112 + 1_016, // budget + max block
         ] {
-            let warn_at = est.saturating_add(est / 2).saturating_add(262_144);
+            let warn_at = range_byte_warn_limit(est);
             let abort_at = range_byte_abort_limit(est);
             assert!(
                 warn_at < abort_at,
@@ -10862,13 +10864,13 @@ mod range_byte_abort_751_tests {
     }
 
     /// Adversarial: a size-liar declares 100-byte bodies but streams real
-    /// ~90 KB blocks. The abort limit must sit far BELOW the 48 MB mux
+    /// ~90 KB blocks. The abort limit must sit BELOW the mux
     /// ingress backstop so the overrun is attributed (ProtocolError → peer
     /// fault) instead of dying generically — and the cumulative delivery
     /// crosses the limit within a few real blocks.
     #[test]
     fn size_liar_trips_abort_before_ingress_backstop() {
-        const INGRESS_BACKSTOP: usize = 48 << 20;
+        const INGRESS_BACKSTOP: usize = super::super::peer_connection::BLOCKFETCH_INGRESS_LIMIT;
         // Liar's range: max_range-many 100-byte-declared headers — the
         // worst case (largest estimate a liar can build while lying small).
         let headers: Vec<_> = (0..2_000).map(|i| hdr(i, Some(100))).collect();
@@ -10878,8 +10880,8 @@ mod range_byte_abort_751_tests {
             .sum();
         let limit = range_byte_abort_limit(est);
         assert!(
-            limit < INGRESS_BACKSTOP / 4,
-            "abort limit ({limit}) must sit far below the ingress backstop"
+            limit < INGRESS_BACKSTOP / BLOCKFETCH_PIPELINE_WINDOW,
+            "abort limit ({limit}) must sit below the ingress backstop, for each range"
         );
 
         // Stream real 90 KB blocks: cumulative bytes cross the limit at

@@ -175,6 +175,18 @@ fn is_byron(wrapped: &[u8]) -> bool {
 /// `Ouroboros/Network/Block.hs` L477-486, `"trailing bytes in CBOR-in-CBOR"`), done here by
 /// [`dugite_serialization::decode_byron_header`].
 pub(super) fn unwrap_byron_n2n_header(wrapped: &[u8]) -> Option<(u8, &[u8])> {
+    let (kind, _, header) = read_byron_envelope(wrapped)?;
+    Some((kind, header))
+}
+
+/// The size of a Byron block as it comes with its header, for the plan of a fetch
+/// (`estimateBlockSize`, ouroboros-consensus 12.0.1 `Byron/Ledger/Serialisation.hs` L117). It
+/// is the peer's word: neither the hash nor the signature covers it. `None` for another era.
+pub(super) fn byron_block_size(wrapped: &[u8]) -> Option<u32> {
+    read_byron_envelope(wrapped).map(|(_, size, _)| size)
+}
+
+fn read_byron_envelope(wrapped: &[u8]) -> Option<(u8, u32, &[u8])> {
     let mut dec = minicbor::Decoder::new(wrapped);
     let pair = |dec: &mut minicbor::Decoder<'_>| (dec.array().ok()? == Some(2)).then_some(());
     pair(&mut dec)?;
@@ -184,12 +196,12 @@ pub(super) fn unwrap_byron_n2n_header(wrapped: &[u8]) -> Option<(u8, &[u8])> {
     pair(&mut dec)?;
     pair(&mut dec)?;
     let kind = u8::try_from(dec.u64().ok()?).ok().filter(|k| *k <= 1)?;
-    u32::try_from(dec.u64().ok()?).ok()?;
+    let size = u32::try_from(dec.u64().ok()?).ok()?;
     if dec.tag().ok()? != minicbor::data::Tag::new(24) {
         return None;
     }
     let header = dec.bytes().ok()?;
-    (dec.position() == wrapped.len()).then_some((kind, header))
+    (dec.position() == wrapped.len()).then_some((kind, size, header))
 }
 
 /// Mainnet Byron epoch length in slots used when `byron_epoch_length == 0`.

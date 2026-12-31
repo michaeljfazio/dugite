@@ -54,7 +54,7 @@ pub(crate) const MAX_UNREAD_SDUS: usize = 65_536;
 /// (`queueIngress`, network-mux 1.2.0.0 `Mux/Types.hs` L302).
 ///
 /// Above [`MAX_UNREAD_SDUS`] we differ. A queued SDU takes about 50 bytes besides its payload,
-/// so a peer that sends 48 MiB of unread tiny ones would cost several times that. Haskell
+/// so a peer that sends 23 MB of unread tiny ones would cost several times that. Haskell
 /// merges short chunks against it, we do not. The number only comes before the byte limit of
 /// the BlockFetch client, and there only if the SDUs have less than 760 bytes on average. What
 /// that client has in flight is far from it: two ranges of 2,000 blocks and 8 MiB each are at

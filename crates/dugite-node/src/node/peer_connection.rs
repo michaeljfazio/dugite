@@ -57,21 +57,26 @@ use dugite_network::{BearerError, MuxError, TcpBearer};
 /// queue there. The message is limited where it is read (`MAX_HANDSHAKE_MESSAGE`).
 const HANDSHAKE_INGRESS_LIMIT: usize = 4 * 1024 * 1024;
 
-/// BlockFetch ingress queue limit of the client (blocks).
+/// What the peer may have sent on BlockFetch that our client has not read yet: ten Byron blocks
+/// of 2 MiB, which is more than the 100 blocks of 90_112 bytes, each in a batch of its own, and
+/// ten percent (`blockFetchProtocolLimits`, `Cardano/Network/NodeToNode.hs`, the same in
+/// cardano-node 11.2.4 and 12.0.1). 23_083_962 bytes.
 ///
-/// The one N2N limit that is not Haskell's (`blockFetchProtocolLimits`,
-/// `max(10 * MsgBlock of 2 MiB, 100 * MsgBlock of 90112) * 1.1`, 23_083_962 bytes): the
-/// client here reserves more in flight than Haskell's does.
-/// Sized (#747) to exceed the maximum pipelined in-flight budget
-/// (`BLOCKFETCH_PIPELINE_WINDOW × BLOCKFETCH_RANGE_BYTE_BUDGET` in
-/// `connection_lifecycle.rs` = 2 × 8 MB = 16 MB) with ~3× headroom: live
-/// mainnet observation (2026-06-11) recorded transient queue peaks of
-/// ~33.5 MB under estimate slack, and instrumentation in
-/// `connection_lifecycle.rs` (actual-vs-estimated range bytes WARN) tracks
-/// the residual gap. A compile-time assert in `connection_lifecycle.rs`
-/// references THIS constant directly (pub(crate)) so the invariant cannot
-/// drift.
-pub(crate) const BLOCKFETCH_INGRESS_LIMIT: usize = 48 * 1024 * 1024;
+/// `connection_lifecycle.rs` keeps what it asks for below it, at compile time.
+pub(crate) const BLOCKFETCH_INGRESS_LIMIT: usize = {
+    let ten_of_byron = 10 * block_in_batch(2_097_154);
+    let the_pipeline = 100 * block_in_batch(90_112);
+    with_margin(if ten_of_byron > the_pipeline {
+        ten_of_byron
+    } else {
+        the_pipeline
+    })
+};
+
+/// `blockInBatch`: `MsgStartBatch`, `MsgBlock` and `MsgBatchDone`, sent separately.
+const fn block_in_batch(block: usize) -> usize {
+    2 * framed_size(2) + framed_size(block)
+}
 
 /// How many `MsgRequestNext` a ChainSync client may have in flight: `DUGITE_PIPELINE_DEPTH`, or
 /// 300. The ingress limit of the replies follows it.
@@ -84,7 +89,7 @@ pub(crate) fn chainsync_pipeline_depth() -> usize {
 
 /// `framedSize`: a message with the header of each SDU it takes, 12_288 bytes of payload at
 /// most in one.
-const fn framed_size(payload: usize) -> usize {
+pub(crate) const fn framed_size(payload: usize) -> usize {
     payload + payload.div_ceil(12_288) * dugite_network::mux::segment::HEADER_SIZE
 }
 
@@ -99,8 +104,7 @@ const fn with_margin(bytes: usize) -> usize {
 ///
 /// The limits of cardano-diffusion 1.4.1.0 (`Cardano/Network/NodeToNode.hs`,
 /// `chainSyncProtocolLimits` and the ones after it), each for one direction: `InitiatorDir` is
-/// our client, which gets the replies, `ResponderDir` our server, which gets the requests. The
-/// BlockFetch client's is our own, see [`BLOCKFETCH_INGRESS_LIMIT`].
+/// our client, which gets the replies, `ResponderDir` our server, which gets the requests.
 ///
 /// A-006 (security audit 2026-05-19): a peer that sends and is not read costs us this much, on
 /// each protocol of each connection.
@@ -2609,9 +2613,10 @@ mod tests {
 
     /// The numbers `Cardano/Network/NodeToNode.hs` (cardano-diffusion 1.4.1.0) comes to, worked
     /// out by hand, for both directions of each mini-protocol.
-    const HASKELL_INGRESS_LIMITS: [(u16, Direction, usize); 9] = [
+    const HASKELL_INGRESS_LIMITS: [(u16, Direction, usize); 10] = [
         (PROTOCOL_N2N_CHAINSYNC, Direction::InitiatorDir, 464_640),
         (PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir, 72_141),
+        (PROTOCOL_N2N_BLOCKFETCH, Direction::InitiatorDir, 23_083_962),
         (PROTOCOL_N2N_BLOCKFETCH, Direction::ResponderDir, 78_586),
         (PROTOCOL_N2N_TXSUBMISSION, Direction::InitiatorDir, 101_926),
         (PROTOCOL_N2N_TXSUBMISSION, Direction::ResponderDir, 722_084),
