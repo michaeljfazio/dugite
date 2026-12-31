@@ -16,7 +16,10 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::ExUnits;
-use dugite_uplc::{term::Term, Program};
+use dugite_uplc::{
+    term::{Constant, Term},
+    Program,
+};
 
 use super::forge_snapshot::tests::{block_on, slot_config, with_tip_in_epoch_4};
 use super::forge_snapshot::{forge_snapshot, rematch_pool, revalidate_pool_after_rollback};
@@ -335,5 +338,66 @@ async fn a_failing_transaction_goes_through_the_fork_to_dijkstra() {
             dugite_serialization::decode_transaction(dijkstra, &sent).expect("a peer reads it");
         assert_eq!(read.hash, pooled.hash);
         assert_eq!(sent[0] == 0x83, !is_valid);
+    }
+}
+
+/// PlutusV3 `\ctx -> case True of { () ; () }`: `case` on a constant fails below protocol version
+/// 11 (`defaultCaserBuiltinFor`, plutus 1.71.0.0).
+fn passes_from_version_11() -> Vec<u8> {
+    let unit = || Rc::new(Term::Const(Constant::Unit));
+    let case = Term::Case {
+        scrutinee: Rc::new(Term::Const(Constant::Bool(true))),
+        branches: vec![unit(), unit()],
+    };
+    let term = Term::Lam(Rc::new(case));
+    let version = Program::version_triple(1, 1, 0);
+    Program { version, term }.to_cbor().expect("encodes")
+}
+
+/// A transaction whose scripts decide otherwise after the fork stays, with the new flag. What it
+/// no longer creates is gone for the ones behind it, and so is what it spends now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_verdict_can_change_at_a_fork() {
+    let dijkstra = Era::Dijkstra.to_era_index() as u16;
+    for (before, after) in [(11, 10), (10, 11)] {
+        let now_valid = after == 11;
+        let mut p = params();
+        p.protocol_version_major = before;
+        let (f, slot) = node(&p);
+        let changes = tx_bytes_with_script(0, SCRIPT, &p, passes_from_version_11());
+        let apart = tx_bytes(1, SCRIPT, &p);
+        for sent in [&changes, &apart] {
+            assert_eq!(f.submit_n2n(sent).await, TxAdmission::Accepted);
+        }
+        let pooled = f.mempool.get_tx(&id(&changes)).expect("pooled");
+        assert_eq!(pooled.is_valid, !now_valid, "control");
+        // Behind it: one that needs what only the old verdict leaves. Before, a valid one makes its
+        // output, and a failed one leaves its input.
+        let input = match now_valid {
+            true => pooled.body.inputs[0].clone(),
+            false => pooled.created_outputs().next().expect("an output").0,
+        };
+        let mut behind = f.mempool.get_tx(&id(&apart)).expect("pooled");
+        behind.hash = Hash32::from_bytes([0xbe; 32]);
+        behind.body.inputs = vec![input];
+        behind.body.collateral.clear();
+        let hash = behind.hash;
+        let added = f.mempool.add_tx(hash, behind, 300);
+        added.expect("control: free before the fork");
+
+        let mut ls = f.validator.ledger.read().await.clone();
+        ls.era = Era::Dijkstra;
+        ls.epochs.protocol_params.protocol_version_major = after;
+        let _window = f.mempool.begin_sync().await;
+        let config = &f.validator.slot_config;
+        let evicted =
+            tokio::task::block_in_place(|| rematch_pool(&f.mempool, &ls, dijkstra, slot, config));
+        assert_eq!(evicted, 1, "now valid: {now_valid}");
+        assert!(!f.mempool.contains(&hash), "now valid: {now_valid}");
+        let pooled = f.mempool.get_tx(&id(&changes)).expect("stays");
+        assert_eq!((pooled.era, pooled.is_valid), (Era::Dijkstra, now_valid));
+        assert!(f.mempool.contains(&id(&apart)));
+        let spent = |tag| f.mempool.is_spent_by_a_pooled_tx(&txin(0, tag));
+        assert_eq!([spent(0x10), spent(0x11)], [now_valid, !now_valid]);
     }
 }

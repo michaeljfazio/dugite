@@ -1796,18 +1796,12 @@ impl Mempool {
         }
 
         // Release every input claimed by this tx so that replacement or
-        // successor transactions can now be admitted.
-        for input in entry.tx.spent_inputs() {
-            self.claimed_inputs.remove(input);
-        }
-
-        // Remove this tx's outputs from the virtual UTxO.
+        // successor transactions can now be admitted, and remove its outputs
+        // from the virtual UTxO.
         // For Evicted/Manual removals the cascade below will evict dependent txs.
         // For Mined removals, dependent txs remain valid (their inputs now resolve
         // against the confirmed on-chain UTxO set); the cascade is skipped below.
-        for (outpoint, _) in entry.tx.created_outputs() {
-            self.virtual_utxo.remove(&outpoint);
-        }
+        self.release(tx_hash, &entry.tx);
 
         // Remove from fee-density sorted index
         let key = FeeDensityKey::new(entry.fee.0, entry.size_bytes, *tx_hash);
@@ -1913,9 +1907,7 @@ impl Mempool {
                         left.push(*child_hash);
                         self.order_tombstones.write().insert(*child_hash);
 
-                        for input in child_entry.tx.spent_inputs() {
-                            self.claimed_inputs.remove(input);
-                        }
+                        self.release(child_hash, &child_entry.tx);
                         // A descendant may also hang off a parent OUTSIDE the
                         // cascade; that parent must not keep an edge to it.
                         child_links.extend(
@@ -1924,9 +1916,6 @@ impl Mempool {
                                 .all_inputs()
                                 .map(|i| (i.transaction_id, *child_hash)),
                         );
-                        for (outpoint, _) in child_entry.tx.created_outputs() {
-                            self.virtual_utxo.remove(&outpoint);
-                        }
 
                         child_keys.push(FeeDensityKey::new(
                             child_entry.fee.0,
@@ -2034,17 +2023,41 @@ impl Mempool {
             .collect()
     }
 
-    /// Replace the stored object of a pooled tx by `tx`, the same transaction decoded again
-    /// (a hard fork re-decodes the mempool in the new era's decoder). Refused, returning
-    /// `false`, unless `tx` has the same id and spends the same inputs, so the fee index, the claimed
-    /// inputs and the virtual UTxO overlay stay valid.
+    /// Replace the stored object of a pooled tx by `tx`, the same transaction decoded again (a hard
+    /// fork re-decodes the mempool in the new era's decoder). `false` if it is not pooled.
+    ///
+    /// Its scripts can decide otherwise in the new era, and then it spends other inputs and creates
+    /// other outputs. It keeps its place, its measure and its validation time, as in cardano-node
+    /// (`foldApplyTxs`, ouroboros-consensus 12.0.1 `HardFork/Combinator/Mempool.hs`). A tx behind
+    /// it that needs what it now spends, or no longer creates, is the caller's to judge.
     pub fn replace_tx_object(&self, tx: Transaction) -> bool {
-        match self.txs.get_mut(&tx.hash) {
-            Some(mut entry) if entry.tx.spent_inputs().eq(tx.spent_inputs()) => {
-                entry.tx = Arc::new(tx);
-                true
+        let hash = tx.hash;
+        let tx = Arc::new(tx);
+        let old = match self.txs.get_mut(&hash) {
+            Some(mut entry) => std::mem::replace(&mut entry.tx, Arc::clone(&tx)),
+            None => return false,
+        };
+        if old.is_valid != tx.is_valid {
+            self.release(&hash, &old);
+            for input in tx.spent_inputs() {
+                self.claimed_inputs.insert(input.clone(), hash);
             }
-            _ => false,
+            for (outpoint, output) in tx.created_outputs() {
+                self.virtual_utxo.insert(outpoint, output.clone());
+            }
+            self.forget_pooled_state();
+        }
+        true
+    }
+
+    /// Give up the inputs that `tx` claimed, and take its outputs out of the virtual UTxO. An input
+    /// that a tx before it has claimed since ([`Self::replace_tx_object`]) stays with that one.
+    fn release(&self, hash: &TransactionHash, tx: &Transaction) {
+        for input in tx.spent_inputs() {
+            self.claimed_inputs.remove_if(input, |_, by| by == hash);
+        }
+        for (outpoint, _) in tx.created_outputs() {
+            self.virtual_utxo.remove(&outpoint);
         }
     }
 
@@ -6236,6 +6249,78 @@ mod tests {
         assert_eq!(mempool.claimed_inputs_count(), 3);
         mempool.remove_tx(&parent_hash).expect("pooled");
         assert_eq!((mempool.len(), mempool.claimed_inputs_count()), (0, 0));
+    }
+
+    /// The scripts of a pooled tx decide otherwise after a hard fork: it stays, and the pool holds
+    /// what it spends and creates now, also where both verdicts spend the same.
+    #[test]
+    fn a_replaced_tx_can_change_its_verdict() {
+        let at = |id: u8, index| TransactionInput {
+            transaction_id: Hash32::from_bytes([id; 32]),
+            index,
+        };
+        let hash = Hash32::from_bytes([0xA0; 32]);
+        let tx = |is_valid, collateral| {
+            let (mut tx, _) = make_tx_with_outputs(&[5, 6]);
+            tx.hash = hash;
+            tx.is_valid = is_valid;
+            tx.body.inputs = vec![at(1, 0)];
+            tx.body.collateral = vec![collateral];
+            tx.body.collateral_return = Some(tx.body.outputs[0].clone());
+            tx
+        };
+        for collateral in [at(2, 0), at(1, 0)] {
+            for is_valid in [true, false] {
+                let mempool = Mempool::new(default_config());
+                let old = tx(!is_valid, collateral.clone());
+                mempool.add_tx(hash, old, 100).unwrap();
+                let new = tx(is_valid, collateral.clone());
+                assert!(mempool.replace_tx_object(new.clone()));
+
+                let expected = Mempool::new(default_config());
+                expected.add_tx(hash, new, 100).unwrap();
+                let indexes = |pool: &Mempool| {
+                    let mut claimed: Vec<_> = pool
+                        .claimed_inputs
+                        .iter()
+                        .map(|e| e.key().clone())
+                        .collect();
+                    claimed.sort();
+                    let mut outputs: Vec<_> =
+                        pool.virtual_utxo.iter().map(|e| e.key().clone()).collect();
+                    outputs.sort();
+                    (claimed, outputs)
+                };
+                assert_eq!(indexes(&mempool), indexes(&expected), "now {is_valid}");
+                mempool.remove_tx(&hash).expect("pooled");
+                assert_eq!(indexes(&mempool), (Vec::new(), Vec::new()));
+            }
+        }
+    }
+
+    /// What it spends now can be claimed by a tx behind it, which has to go. That one takes only
+    /// its own claims with it.
+    #[test]
+    fn a_replaced_tx_takes_what_a_later_one_claimed() {
+        let at = |id: u8| TransactionInput {
+            transaction_id: Hash32::from_bytes([id; 32]),
+            index: 0,
+        };
+        let mempool = Mempool::new(default_config());
+        let (mut failed, first) = make_tx_with_outputs(&[5]);
+        failed.is_valid = false;
+        failed.body.inputs = vec![at(1)];
+        failed.body.collateral = vec![at(2)];
+        let (mut later, second) = make_tx_with_outputs(&[5]);
+        later.body.inputs = vec![at(1), at(3)];
+        mempool.add_tx(first, failed.clone(), 100).unwrap();
+        mempool.add_tx(second, later, 100).unwrap();
+
+        failed.is_valid = true;
+        assert!(mempool.replace_tx_object(failed));
+        mempool.remove_tx(&second).expect("pooled");
+        let spent = [1, 2, 3].map(|id| mempool.is_spent_by_a_pooled_tx(&at(id)));
+        assert_eq!(spent, [true, false, false]);
     }
 
     /// A tx needs its collateral and reference inputs too: once a pooled tx has spent one, it is

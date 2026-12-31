@@ -146,6 +146,10 @@ mod counted {
             tick(1);
             self.0.remove(k)
         }
+        pub(crate) fn remove_if(&self, k: &K, f: impl FnOnce(&K, &V) -> bool) -> Option<(K, V)> {
+            tick(1);
+            self.0.remove_if(k, f)
+        }
         pub(crate) fn iter(&self) -> impl Iterator<Item = RefMulti<'_, K, V>> {
             self.0.iter().inspect(|_| tick(1))
         }
