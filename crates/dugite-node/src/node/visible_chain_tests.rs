@@ -442,3 +442,47 @@ async fn a_cancelled_flush_shows_nothing() {
         }
     }
 }
+
+/// The forge builds on nothing that is not visible, says so, and goes on when the visible chain
+/// has caught up. Here a step was forgotten, or the ledger is not on the visible chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_forge_waits_for_the_visible_chain() {
+    use super::client_error_tests::Log;
+    for behind in [true, false] {
+        let mut h = Harness::new(9).await;
+        let a = h.bootstrap(Era::Conway, 9).await;
+        h.enable_forging().await;
+        let stake = h.node.ledger_state.read().await.epochs.snapshots.clone();
+        let b = h.forge_first_block_in(a.0 + 1, EPOCH_LENGTH - 1).await;
+        let b = b.expect("a slot to lead");
+        match behind {
+            true => {
+                let hidden = h.node.chain_db.write().await.hide_blocks(&[b.1]);
+                assert_eq!(hidden, Some(b.1), "control");
+            }
+            false => assert!(h.node.handle_ledger_rollback(&point(a)).await, "control"),
+        }
+        let before = (visible(&h).await, h.chain_db_tip_point().await);
+        let (log, guard) = Log::capture();
+        let end = b.0 + 40;
+        for slot in b.0 + 1..end {
+            h.node.try_forge_block_at(SlotNo(slot)).await;
+        }
+        drop(guard);
+        let said = log.lines_with("not at the tip of the selected and validated");
+        assert_eq!(said.len(), 39, "in every slot");
+        let after = (visible(&h).await, h.chain_db_tip_point().await);
+        assert_eq!(after, before, "no block");
+
+        h.node.check_visible_chain().await;
+        assert_eq!(h.node.visible_chain.take_faults().len(), 1);
+        if h.node.reselect.take() {
+            h.node.reprocess_stored_blocks().await;
+        }
+        assert_all_at(&h, point(b)).await;
+        // The test's stake is in no block, so a rollback loses it.
+        h.node.ledger_state.write().await.epochs.snapshots = stake;
+        let next = h.forge_first_block_in(end, EPOCH_LENGTH - 1).await;
+        assert_all_at(&h, point(next.expect("it goes on"))).await;
+    }
+}

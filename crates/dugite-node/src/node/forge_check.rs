@@ -457,9 +457,9 @@ impl LeadershipChecks {
         //
         // The fragment is empty when the chain ends with the immutable tip, whether or not the
         // VolatileDB still has a copy of that block.
-        let (immutable_tip, chain_tip) = {
+        let (immutable_tip, chain_tip, visible_tip) = {
             let db = ctx.chain_db.read().await;
-            (db.get_immutable_tip(), db.get_tip())
+            (db.get_immutable_tip(), db.get_tip(), db.visible_tip())
         };
         let ends_immutable = chain_tip.point == immutable_tip.point && facts.tip == chain_tip.point;
         if ends_immutable && own_tip_slot.is_some_and(|slot| slot >= current_slot) {
@@ -560,14 +560,20 @@ impl LeadershipChecks {
         // NodeKernel/Forge.hs L212-258, ouroboros-consensus 5.5.0.0). Our state is the ledger's,
         // which follows the selection inside the run loop, so the two agree here unless a
         // selected block could not be applied. A block on the ledger's tip would then lose to
-        // the chain we have. (A ledger past the selection does no harm: selecting our block
-        // brings the ledger's blocks with it.)
+        // the chain we have.
+        //
+        // Haskell's current chain is validated to its end, and so is our visible one. A ledger
+        // that is not at its tip is ahead of the store, has scripts still to run, or is on a
+        // chain that a selection is about to leave. The maintenance tick sees to it that this
+        // ends (`check_visible_chain`).
         //
         // Unless the ledger has moved since the facts were read: then they are old, not the
         // ledger. As in Haskell the election goes on at the point it was begun at, and the
         // caller, which compares that point with the ledger, checks the slot again.
         let ahead = chain_tip.point != facts.tip && chain_tip.block_number >= facts.block_number;
-        if ahead && ctx.ledger_state.read().await.tip.point == facts.tip {
+        if (ahead || visible_tip != facts.tip)
+            && ctx.ledger_state.read().await.tip.point == facts.tip
+        {
             ctx.metrics
                 .forge_slots_missed_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -575,9 +581,10 @@ impl LeadershipChecks {
                 target: "forge",
                 current_slot,
                 chain_tip = %chain_tip.point,
+                %visible_tip,
                 ledger_tip = %facts.tip,
-                "TraceNoLedgerState: the ledger is not at the tip of the selected chain — \
-                 skipping forge",
+                "TraceNoLedgerState: the ledger is not at the tip of the selected and validated \
+                 chain — skipping forge",
             );
             return None;
         }
