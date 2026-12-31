@@ -96,18 +96,14 @@ pub enum ChainSelMessage {
 /// and those still preferable to the CURRENT chain are tried).
 ///
 /// Haskell validates a candidate before it replaces the current chain. dugite
-/// has switched the selection by then and rolled it back to the intersection,
-/// so the chain that was selected has to be named to compete as the current
-/// one, and with it the candidates of that selection.
+/// has switched the selection by then and rolled it back to the last good block.
+/// The current chain is still the visible one, which `run_selection_pass` compares
+/// with; the candidates of that selection are named here.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FailedSwitch {
     /// The block whose arrival started the selection: only candidates containing
     /// it are considered. `None` for a reprocess, which considers all.
     pub trigger: Option<BlockHeaderHash>,
-    /// The tip of the chain selected before the switch, `None` when the switch
-    /// only extended the selection. A candidate must be strictly preferred over
-    /// it.
-    pub incumbent: Option<BlockHeaderHash>,
     /// The blocks of each plan tried so far, oldest first. A refused block may
     /// be gone from the store, which cuts the candidates it was in off from
     /// `trigger`; what precedes it is still a candidate.
@@ -115,7 +111,7 @@ pub struct FailedSwitch {
 }
 
 /// Which stored chains a selection pass looks at.
-enum Candidates {
+pub(crate) enum Candidates {
     /// Those containing this block, which was just stored
     /// (`chainSelectionForBlock`).
     Containing(BlockHeaderHash),
@@ -565,8 +561,7 @@ pub async fn add_block_runner(
 ///   that leaves it. A stored chain is reached from its last block here, and
 ///   one that does not connect is refused by `switch_to_fork`.
 /// - `After(failed)`: the candidates of the pass that chose the refused chain,
-///   each cut before its first invalid block (`truncateRejectedBlocks`), and
-///   the chain selected before it.
+///   each cut before its first invalid block (`truncateRejectedBlocks`).
 fn candidate_tips(
     db: &ChainDB,
     candidates: &Candidates,
@@ -628,13 +623,20 @@ fn candidate_tips(
 /// the praos fast path), keeps those preferred over the current chain, and
 /// selects the best that connects to it.
 ///
+/// The current chain (`curChain`, 12.0.1 `Impl/ChainSel.hs`) is the selected one,
+/// unless the visible chain has left it: then a switch failed and the selection
+/// has not settled since. The visible chain is what the node was on before, so
+/// the candidates have to beat that. What the failed switches left selected is
+/// validated and one of the candidates. If none beats the visible chain, the
+/// selection goes back to it.
+///
 /// Returns:
 /// - `Some(AddedAsTip{..})` — the selection was extended with the added block
 ///   and nothing else;
 /// - `Some(TriggeredFork{..})` — any other change of selection, for the caller
 ///   to replay on the ledger;
 /// - `None` — the selection stands.
-fn run_selection_pass(
+pub(crate) fn run_selection_pass(
     db: &mut ChainDB,
     candidates: Candidates,
     invalid: Option<&HashSet<Hash32>>,
@@ -656,7 +658,10 @@ fn run_selection_pass(
         Some(&excluded)
     };
 
-    let current_tip_info = db.get_tip_info();
+    let selected_tip = db.get_tip_info();
+    // The tip of the visible chain, if that is not on the selected one.
+    let left = db.visible_tip_off_selection();
+    let current_tip_info = left.or(selected_tip);
     let current_tip_block_no: u64 = current_tip_info
         .as_ref()
         .map(|(_slot, _hash, bn)| bn.0)
@@ -669,16 +674,12 @@ fn run_selection_pass(
         Candidates::Containing(block) if db.fits_on_selection(block) => Some(*block),
         _ => None,
     };
-    let incumbent = match &candidates {
-        Candidates::After(failed) => failed.incumbent,
-        _ => None,
-    };
 
     // `trimToLoE` (Ouroboros Genesis): refresh the published LoE and trim every
     // candidate. `Allowed` passes through; `TrimmedTo` candidates participate as
     // their trimmed ancestor; `Deferred` candidates are invisible to this pass
     // and re-enter when the LoE changes. With the LoE disabled (praos) this is
-    // the identity. The incumbent is the current chain, which is not trimmed.
+    // the identity. The current chain is not trimmed, nor is what is selected.
     db.refresh_loe_view();
     let fork_tips: Vec<(Hash32, BlockNo, SlotNo)> = candidate_tips(db, &candidates, invalid)
         .into_iter()
@@ -687,7 +688,7 @@ fn run_selection_pass(
             crate::loe_trim::LoeVerdict::TrimmedTo(ancestor) => Some(ancestor),
             crate::loe_trim::LoeVerdict::Deferred => None,
         })
-        .chain(incumbent)
+        .chain(left.and(selected_tip).map(|(_, tip, _)| tip))
         .filter_map(|tip| {
             db.get_volatile_block_meta(&tip)
                 .map(|(slot, block_no)| (tip, block_no, slot))
@@ -725,7 +726,7 @@ fn run_selection_pass(
         }
     }
 
-    // Candidates preferred over the CURRENT chain (the selected tip), as
+    // Candidates preferred over the CURRENT chain, as
     // Haskell's `constructPreferableCandidates` / `preferAnchoredCandidate`
     // filter them. Callers that submit without a view get the length rule alone.
     let preferred: Vec<(Hash32, BlockNo, SlotNo)> = {
@@ -736,8 +737,8 @@ fn run_selection_pass(
             // of a chain (number 0) and a Byron EBB (its parent's number).
             let extends = match (&current_tip_info, &extension) {
                 (None, _) => true,
-                (Some(_), Some(block)) => db.stored_chain_contains(h, block),
-                (Some((_, tip, _)), None) => db
+                (Some(_), Some(block)) if left.is_none() => db.stored_chain_contains(h, block),
+                (Some((_, tip, _)), _) => db
                     .get_volatile_block_link(h)
                     .is_some_and(|(_, _, prev)| prev == *tip),
             };
@@ -757,46 +758,28 @@ fn run_selection_pass(
         out
     };
 
-    // The best of `cands`. With an `incumbent` (the tip of the chain selected
-    // before a failed switch, the current chain in Haskell's terms) among them,
-    // only the candidates strictly preferred over it under the RESTRICTED
-    // tiebreak are eligible; if none is, the incumbent stays. The eligible
-    // ones (or all of `cands` when there is no incumbent) are ranked by the
-    // total order: the maximum of length, then the unrestricted tiebreak.
-    fn pick_best(
-        cands: &[(Hash32, BlockNo, SlotNo)],
-        incumbent: Option<Hash32>,
-        db: &mut ChainDB,
-    ) -> Option<usize> {
-        if cands.is_empty() {
-            return None;
-        }
+    // The best of the eligible candidates: the maximum of length, then the
+    // unrestricted tiebreak.
+    fn pick_best(cands: &[(Hash32, BlockNo, SlotNo)], db: &mut ChainDB) -> Option<usize> {
         let tip = |i: usize| (&cands[i].0, cands[i].1 .0);
-        let inc = incumbent.and_then(|inc| cands.iter().position(|c| c.0 == inc));
-        let eligible: Vec<usize> = match inc {
-            Some(inc) => {
-                let e: Vec<usize> = (0..cands.len())
-                    .filter(|&i| i != inc && beats(tip(inc), tip(i), db, true))
-                    .collect();
-                if e.is_empty() {
-                    return Some(inc);
-                }
-                e
-            }
-            None => (0..cands.len()).collect(),
-        };
-        let mut best = eligible[0];
-        for &i in &eligible[1..] {
+        let mut best = 0;
+        for i in 1..cands.len() {
             if beats(tip(best), tip(i), db, false) {
                 best = i;
             }
         }
-        Some(best)
+        (!cands.is_empty()).then_some(best)
     }
 
     let mut remaining = preferred;
-    while let Some(i) = pick_best(&remaining, incumbent, db) {
-        let (fork_hash, fork_bn, fork_slot) = remaining.remove(i);
+    // Tried when no candidate is left.
+    let mut go_back = left.map(|(slot, tip, block_no)| (tip, block_no, slot));
+    loop {
+        let best = pick_best(&remaining, db).map(|i| remaining.remove(i));
+        let (fork_hash, fork_bn, fork_slot) = best.or_else(|| go_back.take())?;
+        if left.is_some() && selected_tip.is_some_and(|(_, tip, _)| tip == fork_hash) {
+            return None;
+        }
         if extension == Some(fork_hash) {
             db.extend_selection_with(&fork_hash);
             return Some(AddBlockResult::AddedAsTip {
@@ -810,6 +793,7 @@ fn run_selection_pass(
             fork_block_no = fork_bn.0,
             fork_slot = fork_slot.0,
             current_tip_block_no,
+            back = left.is_some_and(|(_, tip, _)| tip == fork_hash),
             "chain_sel: switching to a preferred chain"
         );
 
@@ -850,8 +834,6 @@ fn run_selection_pass(
             "chain_sel: fork unreachable — StoreButDontChange"
         );
     }
-
-    None
 }
 
 /// Core processing logic for a single `AddBlock` message.
@@ -2033,14 +2015,16 @@ mod tests {
                 .unwrap();
             }
             // Both are fork tips off A, as after a failed switch.
+            if let Some(tip) = incumbent.map(|b| Hash32::from_bytes([b; 32])) {
+                let (slot, _) = db.get_volatile_block_meta(&tip).unwrap();
+                let shown = db.show_chain_to(&Point::Specific(slot, tip));
+                assert_eq!(shown, crate::Shown::Moved);
+            }
             db.rollback_to_point(&Point::Specific(SlotNo(100), Hash32::from_bytes(a)))
                 .unwrap();
         }
         let r = handle
-            .reselect_after_failed_fork(FailedSwitch {
-                incumbent: incumbent.map(|b| Hash32::from_bytes([b; 32])),
-                ..Default::default()
-            })
+            .reselect_after_failed_fork(FailedSwitch::default())
             .await
             .unwrap();
         match r {
@@ -2127,14 +2111,16 @@ mod tests {
                 )
                 .unwrap();
             }
+            if let Some(tip) = incumbent.map(|b| Hash32::from_bytes([b; 32])) {
+                let (slot, _) = db.get_volatile_block_meta(&tip).unwrap();
+                let shown = db.show_chain_to(&Point::Specific(slot, tip));
+                assert_eq!(shown, crate::Shown::Moved);
+            }
             db.rollback_to_point(&Point::Specific(SlotNo(100), Hash32::from_bytes(a)))
                 .unwrap();
         }
         let r = handle
-            .reselect_after_failed_fork(FailedSwitch {
-                incumbent: incumbent.map(|b| Hash32::from_bytes([b; 32])),
-                ..Default::default()
-            })
+            .reselect_after_failed_fork(FailedSwitch::default())
             .await
             .unwrap();
         match r {

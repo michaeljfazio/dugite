@@ -1247,20 +1247,16 @@ async fn a_stored_block_that_cannot_be_read_is_not_missing() {
         h.node.chain_db.read().await.has_block(&hash),
         "the copy is kept"
     );
-    // The chain from before the switch may be the better one: the stored blocks are looked at
-    // again though no block arrives.
-    assert_eq!(h.node.unsettled_selections, 1);
-    let again = h.node.reselect.requested();
-    tokio::time::timeout(std::time::Duration::from_secs(30), again)
-        .await
-        .expect("a later selection is asked for");
+    // The block in the later chunk is on no chain of this ledger.
+    let visible = &h.node.visible_chain;
+    visible.assert_one_fault("does not connect");
+    // As cardano-node, which shuts down.
+    let halted = h.node.ledger_halted().expect("the node stops");
+    assert!(halted.contains("storage failure: "), "{halted}");
     assert!(
         !h.is_marked_invalid(&hash).await,
         "nothing is held against the block"
     );
-    // The block in the later chunk is on no chain of this ledger.
-    let visible = &h.node.visible_chain;
-    visible.assert_one_fault("does not connect");
 }
 
 /// More checks at once than there is room for: never more run than that, and every

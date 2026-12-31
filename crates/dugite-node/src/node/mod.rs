@@ -2052,8 +2052,6 @@ enum ReplayOutcome {
     /// A block of the fork was rejected, and so put in the invalid set or discarded: a fresh
     /// selection pass is worth running.
     Abandoned,
-    /// A block of the fork could not be read. A selection at once would find the same.
-    Unreadable,
 }
 
 /// What a fork switch has applied to the ledger since the intersection.
@@ -2181,6 +2179,18 @@ fn halt_node(halt: &watch::Sender<Option<String>>, reason: String) -> bool {
         halt.get_or_insert(reason);
         first
     })
+}
+
+/// Whether `point` is on the selected chain, at or above the ImmutableDB's tip.
+fn can_cut_selection_to(db: &ChainDB, point: &Point) -> bool {
+    let immutable_tip = db.get_immutable_tip_point();
+    match point.hash() {
+        None => immutable_tip.is_none(),
+        Some(hash) => {
+            immutable_tip.as_ref() == Some(point)
+                || (db.is_on_chain(hash) && point.slot() > immutable_tip.and_then(|tip| tip.slot()))
+        }
+    }
 }
 
 /// See [`Node::halt_ledger`].
@@ -9847,8 +9857,8 @@ impl Node {
     /// current chain in place, or hands over its valid prefix when that is
     /// preferred (`ChainSel.hs`, `chainSelection`'s `go`, ouroboros-consensus
     /// 5.5.0.0, L1115-1188). So the selection goes on over the candidates it
-    /// had, with the chain selected before the switch competing as the current
-    /// chain, and its result is replayed. Each round that goes round again has
+    /// had, with the chain from before the switch, which is still the visible one,
+    /// as the current chain, and its result is replayed. Each round that goes round again has
     /// put another block in the invalid set or removed a bad copy, so the
     /// candidates shrink; the cap is a backstop (#1321).
     ///
@@ -9863,11 +9873,8 @@ impl Node {
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
     ) {
-        // `rollback` is newest first: its head is the tip selected before the
-        // switch.
         let mut failed = dugite_storage::FailedSwitch {
             trigger: trigger.map(|added| added.hash),
-            incumbent: rollback.first().copied(),
             tried: vec![apply.clone()],
         };
         let mut replay = None;
@@ -9929,17 +9936,6 @@ impl Node {
                 )
                 .await;
         }
-        if outcome == ReplayOutcome::Unreadable {
-            // The chain from before the switch is stored and may be the better one, and
-            // nothing but a new block would have it selected again.
-            settled = false;
-            let wait = self.ask_for_a_later_reselection();
-            warn!(
-                retry_in_secs = wait.as_secs(),
-                "A block of the fork could not be read: the node looks at the stored blocks \
-                 again later"
-            );
-        }
         if settled {
             self.unsettled_selections = 0;
         }
@@ -9968,16 +9964,7 @@ impl Node {
         let ledger_tip = self.ledger_state.read().await.tip.point.clone();
         let (agrees, chain_tip) = {
             let db = self.chain_db.read().await;
-            let immutable_tip = db.get_immutable_tip_point();
-            let agrees = match ledger_tip.hash() {
-                None => immutable_tip.is_none(),
-                Some(hash) => {
-                    immutable_tip.as_ref() == Some(&ledger_tip)
-                        || (db.is_on_chain(hash)
-                            && ledger_tip.slot() > immutable_tip.and_then(|tip| tip.slot()))
-                }
-            };
-            (agrees, db.get_tip().point)
+            (can_cut_selection_to(&db, &ledger_tip), db.get_tip().point)
         };
         if !agrees {
             self.halt_for_a_restart(
@@ -10081,6 +10068,10 @@ impl Node {
             replay.get_or_insert_with(ForkReplay::default);
             return ReplayOutcome::Done;
         }
+        // The ledger is still on the chain that is left. If the switch fails, chain selection
+        // compares with that chain, up to the last block whose scripts have run by now.
+        self.show_applied_chain(visible_chain::Step::BeforeSwitch)
+            .await;
 
         // Chain selection determined a competing fork is strictly
         // preferred.  The VolatileDB chain switch is already
@@ -10517,16 +10508,25 @@ impl Node {
                         }
                     }
                 }
-                // Our disk failed, not the block: the copy stays, and the fork can
-                // be tried again. Not at once, the read would fail again.
+                // Our disk failed, not the block. cardano-node shuts down for every
+                // `FsError` and `UnexpectedFailure` of its stores (`RethrowPolicy.hs`,
+                // ouroboros-consensus 12.0.1).
                 StoredCopy::Unreadable(cause) => {
                     error!(
                         hash = %fork_hash.to_hex(),
-                        "Fork replay: a stored block cannot be read: {cause} — \
-                         back to the intersection, the stored copy is kept"
+                        "Fork replay: a stored block cannot be read: {cause}"
                     );
-                    self.truncate_selected_chain(&rollback_point).await;
-                    outcome = ReplayOutcome::Unreadable;
+                    if !self.halt_if_storage_stopped(&*self.chain_db.read().await) {
+                        self.halt_ledger(
+                            &format!(
+                                "The stored block {} of the chain to switch to cannot be read: \
+                                 {cause}.",
+                                fork_hash.to_hex()
+                            ),
+                            "Check the disk and restart the node: the start checks the stored \
+                             blocks, and those that are lost are fetched again.",
+                        );
+                    }
                     break;
                 }
                 StoredCopy::Missing => {
@@ -11159,14 +11159,20 @@ impl Node {
         // blocks that extend the current chain; others are stored in ChainDB
         // (via ChainSelQueue above) and will be applied when the chain catches up.
         let prev_hash = *block.prev_hash();
-        let connects_to_tip = {
+        let (connects_to_tip, is_the_tip) = {
             let ls = self.ledger_state.read().await;
             match ls.tip.point.hash() {
-                Some(tip_hash) => prev_hash == *tip_hash,
-                None => true, // Origin — any block connects
+                Some(tip_hash) => (prev_hash == *tip_hash, block_hash == *tip_hash),
+                None => (true, false), // Origin — any block connects
             }
         };
 
+        // The ledger was ahead of the store (after a Mithril import), and the store has
+        // caught up with it.
+        if is_the_tip {
+            self.show_applied_chain(visible_chain::Step::Settled).await;
+            return BlockOutcome::NotConnecting;
+        }
         if !connects_to_tip {
             // Out-of-order during healthy pipelined sync (normal); a SUSTAINED
             // rise while the applied tip is frozen and the ledger tip is ahead
@@ -11935,10 +11941,19 @@ impl Node {
                     "Deferred Phase-2 flush cancelled by shutdown — rolling the \
                      ledger back to the last confirmed block and disabling deferral."
                 );
-                if let Some(rb) = anchor {
-                    self.rollback_ledger_and_settle(&rb).await;
-                }
                 self.defer_phase2_window = 0;
+                if let Some(rb) = anchor {
+                    if !self.handle_ledger_rollback(&rb).await {
+                        // Nobody may see or save a state whose scripts have not run.
+                        self.halt_ledger(
+                            "The deferred Phase-2 flush was cancelled by the shutdown, and the \
+                             ledger could not be rolled back to the last confirmed block.",
+                            "Start the node again: the startup replay validates the stored \
+                             blocks.",
+                        );
+                    }
+                    self.show_applied_chain(visible_chain::Step::Rollback).await;
+                }
                 return Phase2FlushOutcome::Cancelled;
             }
         };

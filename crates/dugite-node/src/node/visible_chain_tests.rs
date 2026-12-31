@@ -286,3 +286,159 @@ async fn it_follows_a_ledger_that_catches_up_over_stored_blocks() {
     h.node.rollback_ledger_and_settle(&point(b)).await;
     assert_all_at(&h, point(b)).await;
 }
+
+/// Our chain O is visible. The selection has stopped at the last common block with a fork F of
+/// O's length and a better VRF output, whose tip is too far away for that to count (Conway). By
+/// their order alone F would be selected, and the visible chain would refuse it for good: a node
+/// that makes the only blocks would make no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selection_that_did_not_settle_goes_back_to_the_visible_chain() {
+    let (mut h, a) = node().await;
+    let vrf = |h: &Harness, cbor: &[u8]| h.decode(cbor).unwrap().header.vrf_result.output;
+    // O is the block with the higher output.
+    let mut from = a.0 + 1;
+    let (ours, fork) = loop {
+        let mut next = async |from| {
+            let to = from + 300;
+            h.honest_leader_block(Era::Conway, PV, from, to, 2, a.1)
+                .await
+        };
+        let first = next(from).await;
+        let second = next(first.0 + 10).await;
+        if vrf(&h, &first.1) > vrf(&h, &second.1) {
+            break (first, second);
+        }
+        from = first.0 + 1;
+    };
+    let ours = (ours.0, *h.deliver(&ours.1).await.hash());
+    let fork = *h.deliver(&fork.1).await.hash();
+    assert_all_at(&h, point(ours)).await;
+
+    // Where the cap of rounds leaves a selection.
+    h.node.unsettled_selections = 1;
+    h.node.truncate_selected_chain(&point(a)).await;
+    assert_eq!(h.ledger_tip_point().await, point(a), "control");
+    assert_eq!(visible(&h).await, point(ours), "control");
+    h.node.reprocess_stored_blocks().await;
+    assert_all_at(&h, point(ours)).await;
+    assert!(h.node.chain_db.read().await.has_block(&fork), "control");
+    // And goes on from there.
+    let next = extend(&mut h, ours.0 + 1, 3, ours.1).await;
+    assert_all_at(&h, point(next)).await;
+}
+
+/// The same for a chain whose blocks were deferred when the switch began: their scripts run
+/// first, and then it is the current chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_fails_goes_back_to_deferred_blocks() {
+    let (mut h, a) = deferring_harness().await;
+    let b = deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
+    let c = deliver_deferred(&mut h, (b.slot().0, *b.hash()), 3, Some(utxo(0x47))).await;
+    let ours = (c.slot().0, *c.hash());
+    // As long as our chain, with a better VRF output, and too far away for that to count.
+    let mut from = ours.0 + 10;
+    let (slot, fork) = loop {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, from, from + 300, 3, *b.hash())
+            .await;
+        let block = h.decode(&cbor).unwrap();
+        if block.header.vrf_result.output < c.header.vrf_result.output {
+            break (slot, *h.deliver(&cbor).await.hash());
+        }
+        from = slot + 1;
+    };
+    assert_eq!(h.chain_db_tip_point().await, point(ours), "control");
+    assert_eq!(visible(&h).await, point(a), "control");
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, slot + 1, slot + 300, 4, fork)
+        .await;
+    let bad = forge_with(&mut h, slot, 4, fork, vec![missing_input_spend()]).await;
+    let bad = *h.deliver(&bad).await.hash();
+    assert!(h.is_marked_invalid(&bad).await, "control");
+    assert_all_at(&h, point(ours)).await;
+}
+
+/// The ledger and the visible chain apart, whatever the cause: the next selection brings them
+/// together.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tick_brings_the_chains_together() {
+    let (mut h, a) = node().await;
+    let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+    assert!(h.node.handle_ledger_rollback(&point(a)).await, "control");
+    h.node.check_visible_chain().await;
+    h.node.visible_chain.assert_one_fault("is not better");
+    assert!(h.node.reselect.take(), "a selection is asked for");
+    h.node.reprocess_stored_blocks().await;
+    assert_all_at(&h, point(b)).await;
+    assert_eq!(h.node.ledger_halted(), None);
+}
+
+/// If it does not, the node stops and says why. Here the visible block is marked as one that
+/// cannot be selected, and nobody has taken it off the visible chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn chains_that_stay_apart_stop_the_node() {
+    let (mut h, a) = node().await;
+    let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+    assert!(h.node.handle_ledger_rollback(&point(a)).await, "control");
+    h.node.chain_sel_handle = None;
+    for halted in [false, true] {
+        assert_eq!(h.node.ledger_halted(), None);
+        h.node.check_visible_chain().await;
+        h.node.visible_chain.assert_one_fault("is not better");
+        assert_eq!(h.node.ledger_halted().is_some(), halted);
+        h.node.reselect.take();
+        h.node.reprocess_stored_blocks().await;
+    }
+    let why = h.node.ledger_halted().unwrap();
+    assert!(why.contains(&point(a).to_string()) && why.contains(&point(b).to_string()));
+    // No step after a halt.
+    h.node.chain_db.write().await.hide_blocks(&[b.1]);
+    let before = visible(&h).await;
+    h.node.show_applied_chain(Step::Settled).await;
+    assert_eq!(visible(&h).await, before);
+}
+
+/// The ledger is ahead of the store, as after a Mithril import. The block at its tip arrives.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_that_catches_up_with_the_ledger_is_shown() {
+    let (mut h, a) = node().await;
+    let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let cbor = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_block(&b.1)
+        .unwrap()
+        .unwrap();
+    h.node.chain_db.write().await.remove_volatile_block(&b.1);
+    h.node.check_visible_chain().await;
+    h.node.visible_chain.assert_not_stored();
+    assert_eq!(h.node.ledger_halted(), None);
+    assert_eq!(visible(&h).await, point(a), "control");
+    h.deliver(&cbor).await;
+    assert_all_at(&h, point(b)).await;
+}
+
+/// A shutdown cancels the scripts of deferred blocks, and the ledger cannot go back: nobody sees
+/// a block whose scripts have not run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_flush_shows_nothing() {
+    for goes_back in [true, false] {
+        let (mut h, a) = deferring_harness().await;
+        let b = deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
+        poison(&mut h, 0); // a script to run
+        if !goes_back {
+            // On no chain, and with no snapshot to go back to.
+            h.node.pending_phase2_anchor = Some(point((a.0, Hash32::from_bytes([9; 32]))));
+        }
+        let (_stop, stopped) = tokio::sync::watch::channel(true);
+        h.node.shutdown_rx_for_flush = Some(stopped);
+        h.node.flush_pending_phase2(true, None).await;
+        assert_eq!(visible(&h).await, point(a), "{goes_back}");
+        assert_eq!(h.node.ledger_halted().is_none(), goes_back);
+        if !goes_back {
+            assert_eq!(h.ledger_tip_point().await.hash(), Some(b.hash()), "control");
+        }
+    }
+}

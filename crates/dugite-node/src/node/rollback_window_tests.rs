@@ -1421,11 +1421,16 @@ impl OverASnapshot {
 
     /// Store a fork from the snapshot's block with these bodies, and switch to it.
     /// Returns its blocks.
-    async fn switch_to(&mut self, bodies: Vec<Vec<Transaction>>) -> Vec<(u64, Hash32)> {
+    /// `selected` is whether the store follows.
+    async fn switch_to(
+        &mut self,
+        bodies: Vec<Vec<Transaction>>,
+        selected: bool,
+    ) -> Vec<(u64, Hash32)> {
         let fork = self
             .store_fork(bodies.into_iter().map(|txs| (0, txs)).collect())
             .await;
-        self.switch(&fork).await;
+        self.switch(&fork, selected).await;
         fork
     }
 
@@ -1446,13 +1451,13 @@ impl OverASnapshot {
         fork
     }
 
-    async fn switch(&mut self, fork: &[(u64, Hash32)]) {
+    async fn switch(&mut self, fork: &[(u64, Hash32)], selected: bool) {
         let tip = fork.last().expect("it has blocks").1;
         let apply = fork.iter().map(|(_, hash)| *hash).collect();
         // As chain selection does before the ledger follows. The store refuses a fork from
         // below the ImmutableDB's tip.
         let mut db = self.h.node.chain_db.write().await;
-        db.switch_to_fork(&tip, true);
+        assert_eq!(db.switch_to_fork(&tip, true).is_some(), selected);
         drop(db);
         let (slot, hash) = self.saved;
         self.h
@@ -1475,12 +1480,13 @@ async fn a_switch_over_a_snapshot_keeps_the_child_of_a_tx_on_both_forks() {
     assert!(!node.is_in_the_window(node.saved).await, "control");
     node.h.node.chain_sel_handle = None;
     let parent = node.parent.clone();
-    let fork = node.switch_to(vec![vec![parent]]).await;
+    let fork = node.switch_to(vec![vec![parent]], false).await;
 
     assert_eq!(node.h.ledger_tip_point().await, at(fork[0]));
     assert_eq!(node.h.node.mempool.tx_hashes_ordered(), vec![node.child]);
+    // No selection makes this switch: the store refuses it, and the fork is the shorter chain.
     let visible = &node.h.node.visible_chain;
-    visible.assert_one_fault("but the selected chain does not");
+    visible.assert_one_fault("is not better than the visible one");
 }
 
 /// The fork's 4th block is refused. The switch starts inside the window, which reaches back
@@ -1493,7 +1499,9 @@ async fn a_switch_that_fails_after_k_blocks_keeps_the_child_of_a_tx_on_both_fork
     // The state in which the 4th block is refused: the same switch without that block.
     let mut before = OverASnapshot::new(2).await;
     let parent = before.parent.clone();
-    let fork = before.switch_to(vec![vec![parent], vec![], vec![]]).await;
+    let fork = before
+        .switch_to(vec![vec![parent], vec![], vec![]], true)
+        .await;
     assert_eq!(before.h.ledger_tip_point().await, at(fork[2]), "control");
     assert!(!before.is_in_the_window(before.saved).await, "control");
 
@@ -1503,7 +1511,7 @@ async fn a_switch_that_fails_after_k_blocks_keeps_the_child_of_a_tx_on_both_fork
     let bad = signed_spend(&spender(), input(0x99), 10_000_000);
     let parent = node.parent.clone();
     let fork = node
-        .switch_to(vec![vec![parent], vec![], vec![], vec![bad]])
+        .switch_to(vec![vec![parent], vec![], vec![], vec![bad]], true)
         .await;
 
     assert!(node.h.is_marked_invalid(&fork[3].1).await, "control");
@@ -1539,7 +1547,7 @@ async fn a_switch_into_the_next_epoch_judges_the_pool_there() {
         .store_fork(vec![(0, vec![parent]), (0, vec![]), (boundary, vec![])])
         .await;
     assert!(fork[1].0 < boundary && fork[2].0 >= boundary, "control");
-    node.switch(&fork).await;
+    node.switch(&fork, true).await;
 
     assert_eq!(node.h.ledger_tip_point().await, at(fork[2]));
     assert_eq!(node.h.ledger_epoch().await, epoch + 1);
@@ -1632,7 +1640,7 @@ async fn a_halt_during_the_replay_leaves_the_pool_and_costs_no_later_start() {
     let halt = node.h.node.ledger_halt.clone();
     {
         let mut held = ledger.write().await;
-        let mut switch = std::pin::pin!(node.switch(&fork));
+        let mut switch = std::pin::pin!(node.switch(&fork, true));
         while held.tip.point != at(fork[0]) {
             // Until it waits for the ledger, or for a while: then nothing is missed either.
             let wait = std::time::Duration::from_millis(20);
