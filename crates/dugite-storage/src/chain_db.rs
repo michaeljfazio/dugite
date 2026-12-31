@@ -26,7 +26,7 @@ use crate::immutable_validation::{
 };
 use crate::leios_db::{EbStoreError, EndorserBlocks, Finals, InHeader, LeiosDb, Limits};
 use crate::stop::{StopCause, StopState};
-use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
+use crate::volatile_db::{Durability, Shown, UnreachablePrune, VolatileDB};
 use crate::write_failure::WriteFailure;
 
 // ---------------------------------------------------------------------------
@@ -1959,6 +1959,56 @@ impl ChainDB {
             // the ImmutableDB has noted that failure, which stops the node.
             Ok(None) | Err(_) => immutable_or_origin(),
         }
+    }
+
+    // -- The visible chain ----------------------------------------------------
+
+    /// Move the visible chain to `tip`, which the ledger has validated: the one way it goes
+    /// forward (`switchTo`, ouroboros-consensus 12.0.1 `ChainDB/Impl/ChainSel.hs`).
+    pub fn show_chain_to(&mut self, tip: &Point) -> Shown {
+        let immutable_tip = self.immutable_tip.map(|(_, hash, _)| hash);
+        let Some(hash) = tip.hash() else {
+            return match self.visible_tip() {
+                Point::Origin => Shown::NothingToDo,
+                Point::Specific(..) => Shown::NotBetter,
+            };
+        };
+        match self.volatile.show_chain_to(hash, immutable_tip.as_ref()) {
+            // Below the immutable tip: a step back.
+            Shown::NotStored | Shown::DoesNotConnect if self.immutable.has_block(hash) => {
+                Shown::NotBetter
+            }
+            shown => shown,
+        }
+    }
+
+    /// Take the blocks `refused`, which stay stored, and those after them off the visible chain.
+    /// Returns the first one if any was on it.
+    ///
+    /// The storage does not know which blocks are invalid: whoever refuses one names it here.
+    pub fn hide_blocks(&mut self, refused: &[Hash32]) -> Option<Hash32> {
+        self.volatile
+            .hide_blocks(&refused.iter().copied().collect())
+    }
+
+    /// The last block of the visible chain.
+    pub fn visible_tip(&self) -> Point {
+        let volatile = self.volatile.visible_blocks().next_back();
+        let block = volatile.and_then(|hash| Some((hash, self.volatile.get_block(hash)?)));
+        match block {
+            Some((hash, block)) => Point::Specific(SlotNo(block.slot), *hash),
+            None => self.get_immutable_tip().point,
+        }
+    }
+
+    /// The first volatile block of the visible chain that is in `hashes`.
+    pub fn first_visible_of(&self, hashes: &HashSet<Hash32>) -> Option<Hash32> {
+        self.volatile.first_visible_of(hashes)
+    }
+
+    /// The visible blocks after the immutable tip, oldest first.
+    pub fn visible_volatile_blocks(&self) -> Vec<Hash32> {
+        self.volatile.visible_blocks().copied().collect()
     }
 
     // -- Rollback -----------------------------------------------------------

@@ -35,7 +35,7 @@ fn server() -> std::net::SocketAddr {
 /// Store a block with `txs` on top of `parent` in the VolatileDB, as a peer's
 /// block is stored before the ledger applies it, and remember its server.
 /// The ledger is NOT touched.
-async fn store_unapplied(
+pub(super) async fn store_unapplied(
     h: &mut Harness,
     parent: (u64, Hash32),
     block_no: u64,

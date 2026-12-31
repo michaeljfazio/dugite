@@ -1447,7 +1447,13 @@ impl OverASnapshot {
     }
 
     async fn switch(&mut self, fork: &[(u64, Hash32)]) {
+        let tip = fork.last().expect("it has blocks").1;
         let apply = fork.iter().map(|(_, hash)| *hash).collect();
+        // As chain selection does before the ledger follows. The store refuses a fork from
+        // below the ImmutableDB's tip.
+        let mut db = self.h.node.chain_db.write().await;
+        db.switch_to_fork(&tip, true);
+        drop(db);
         let (slot, hash) = self.saved;
         self.h
             .node
@@ -1473,6 +1479,8 @@ async fn a_switch_over_a_snapshot_keeps_the_child_of_a_tx_on_both_forks() {
 
     assert_eq!(node.h.ledger_tip_point().await, at(fork[0]));
     assert_eq!(node.h.node.mempool.tx_hashes_ordered(), vec![node.child]);
+    let visible = &node.h.node.visible_chain;
+    visible.assert_one_fault("but the selected chain does not");
 }
 
 /// The fork's 4th block is refused. The switch starts inside the window, which reaches back
@@ -1528,18 +1536,18 @@ async fn a_switch_into_the_next_epoch_judges_the_pool_there() {
 
     let parent = node.parent.clone();
     let fork = node
-        .store_fork(vec![(0, vec![parent]), (boundary, vec![])])
+        .store_fork(vec![(0, vec![parent]), (0, vec![]), (boundary, vec![])])
         .await;
-    assert!(fork[0].0 < boundary && fork[1].0 >= boundary, "control");
+    assert!(fork[1].0 < boundary && fork[2].0 >= boundary, "control");
     node.switch(&fork).await;
 
-    assert_eq!(node.h.ledger_tip_point().await, at(fork[1]));
+    assert_eq!(node.h.ledger_tip_point().await, at(fork[2]));
     assert_eq!(node.h.ledger_epoch().await, epoch + 1);
     let shown = &node.h.node.metrics.epoch_number;
     let shown = shown.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(shown, epoch + 1);
     let state = node.h.node.local_states.current().await.expect("a state");
-    assert_eq!((state.epoch.0, &state.tip.point), (epoch + 1, &at(fork[1])));
+    assert_eq!((state.epoch.0, &state.tip.point), (epoch + 1, &at(fork[2])));
     assert_eq!(pool.tx_hashes_ordered(), vec![node.child]);
 }
 
@@ -1595,6 +1603,9 @@ async fn a_switch_into_the_next_era_takes_the_pool_along() {
         prev = hash;
     }
     h.node.chain_sel_handle = None;
+    let mut db = h.node.chain_db.write().await;
+    db.switch_to_fork(&prev, true).expect("the store follows");
+    drop(db);
     h.node
         .apply_fork_switch_plan(None, a.1, SlotNo(a.0), vec![*x.hash()], fork)
         .await;

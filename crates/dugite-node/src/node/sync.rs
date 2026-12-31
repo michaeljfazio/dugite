@@ -514,6 +514,15 @@ impl Node {
         {
             self.reselect.request();
         }
+        // The way to the target can go over stored blocks that the ledger had not applied. A
+        // fork switch shows its chain when it has settled.
+        if !self
+            .switching_fork
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.show_applied_chain(super::visible_chain::Step::Rollback)
+                .await;
+        }
     }
 
     async fn handle_ledger_rollback_boxed(&self, rollback_point: &Point) -> bool {

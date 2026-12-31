@@ -697,6 +697,10 @@ async fn a_hole_in_the_chain_to_copy_halts_the_node() {
         let db = h.node.chain_db.read().await;
         assert_eq!(db.get_immutable_tip(), before, "nothing was copied");
         assert_eq!(db.volatile_block_count(), 4);
+        if !at_shutdown {
+            let visible = &h.node.visible_chain;
+            visible.assert_one_fault("does not connect");
+        }
     }
 }
 
