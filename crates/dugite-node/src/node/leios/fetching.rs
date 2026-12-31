@@ -53,7 +53,18 @@ impl ReplyHandler for Fetching {
         let arrived = body.len();
         let net = Arc::clone(&self.peer.net);
         let taken = blocking(move || net.take_body(point, body, limits)).await;
-        taken.map_err(offence)?;
+        if let Stored::NotNow { no_room } = taken.map_err(offence)? {
+            let asked = Asked::Body {
+                point,
+                size,
+                limits,
+            };
+            self.peer
+                .net
+                .fetch
+                .lock()
+                .not_stored(self.peer.run, asked, no_room);
+        }
         self.peer.net.changed.notify_one();
         // Judged last: the body is right, and only the offer was not.
         if arrived != size as usize {
@@ -95,17 +106,34 @@ impl ReplyHandler for Fetching {
         }
         let net = Arc::clone(&self.peer.net);
         let stored = blocking(move || net.take_transactions(point, &pending, &transactions)).await;
-        if stored.map_err(offence)? {
-            let net = &self.peer.net;
-            let complete = net.fetch.lock().has_transactions(point, &jobs);
-            if complete {
-                info!(endorser_block = %point, "All transactions of an endorser block are here");
-                net.log.transactions(point);
+        let net = &self.peer.net;
+        match stored.map_err(offence)? {
+            Stored::Yes => {
+                let complete = net.fetch.lock().has_transactions(point, &jobs);
+                if complete {
+                    info!(endorser_block = %point, "All transactions of an endorser block are here");
+                    net.log.transactions(point);
+                }
             }
+            Stored::NotNow { no_room } => {
+                let asked = Asked::Transactions { point, jobs };
+                net.fetch.lock().not_stored(self.peer.run, asked, no_room);
+            }
+            Stored::BodyIsGone => net.fetch.lock().body_is_gone(point),
         }
         self.peer.net.changed.notify_one();
         Ok(())
     }
+}
+
+/// What became of a body, or of transactions, that are right.
+enum Stored {
+    Yes,
+    /// They have to be asked for again.
+    NotNow {
+        no_room: bool,
+    },
+    BodyIsGone,
 }
 
 /// On the blocking pool. A panic there is one here.
@@ -126,13 +154,13 @@ impl LeiosNet {
         point: LeiosPoint,
         body: Vec<u8>,
         limits: EndorserBlockLimits,
-    ) -> Result<(), String> {
+    ) -> Result<Stored, String> {
         if blake2b_256(&body) != point.hash {
             return Err(format!("another endorser block than {point}"));
         }
         // Somebody else was faster, or it is not needed any more.
         if !self.fetch.lock().wants_body(point) {
-            return Ok(());
+            return Ok(Stored::Yes);
         }
         // Nothing is stored of one that breaks a limit, and nothing more is fetched for it.
         let references = dugite_serialization::leios::decode_endorser_block(&body)
@@ -159,11 +187,14 @@ impl LeiosNet {
                 true => Ok(progress),
                 false => self.store.put_transactions(point, &own),
             });
-        if let Err(e) = stored {
-            not_stored(point, &e);
-            return Ok(());
-        }
-        let missing = self.store.missing(point).unwrap_or_default();
+        // Another one can have taken its room at once.
+        let missing = stored.and_then(|_| self.store.missing(point).ok_or(EbStoreError::NoBody));
+        let missing = match missing {
+            Ok(missing) => missing,
+            Err(e) => {
+                return Ok(not_stored(point, &e));
+            }
+        };
         let jobs = Job::split(&references, &missing);
         let (all, left) = (references.len(), missing.len());
         if self.fetch.lock().has_body(point, jobs) {
@@ -179,30 +210,32 @@ impl LeiosNet {
                 self.log.transactions(point);
             }
         }
-        Ok(())
+        Ok(Stored::Yes)
     }
 
-    /// Checks and stores the transactions of `jobs`. `false` if they could not be stored, the
-    /// error is the peer's fault.
+    /// Checks and stores the transactions of `jobs`. The error is the peer's fault.
     fn take_transactions(
         &self,
         point: LeiosPoint,
         jobs: &[Arc<Job>],
         transactions: &HashMap<usize, Vec<u8>>,
-    ) -> Result<bool, String> {
+    ) -> Result<Stored, String> {
         let indices = jobs.iter().flat_map(|job| &job.indices);
         let batch: Vec<(usize, &[u8])> = indices
             .map(|index| (*index, transactions[index].as_slice()))
             .collect();
         match self.store.put_transactions(point, &batch) {
-            Ok(_) => Ok(true),
+            Ok(_) => Ok(Stored::Yes),
             Err(
                 e
                 @ (EbStoreError::WrongTransaction { .. } | EbStoreError::NoSuchTransaction { .. }),
             ) => Err(format!("{point}: {e}")),
             Err(e) => {
-                not_stored(point, &e);
-                Ok(false)
+                let stored = not_stored(point, &e);
+                Ok(match e {
+                    EbStoreError::NoBody => Stored::BodyIsGone,
+                    _ => stored,
+                })
             }
         }
     }
@@ -222,12 +255,15 @@ impl LeiosNet {
     }
 }
 
-fn not_stored(point: LeiosPoint, why: &EbStoreError) {
+fn not_stored(point: LeiosPoint, why: &EbStoreError) -> Stored {
     match why {
         // It is older than our last final block.
         EbStoreError::TooOld | EbStoreError::NoBody => {
             debug!(endorser_block = %point, %why, "An endorser block was not stored");
         }
         _ => warn!(endorser_block = %point, %why, "An endorser block could not be stored"),
+    }
+    Stored::NotNow {
+        no_room: *why == EbStoreError::Full,
     }
 }

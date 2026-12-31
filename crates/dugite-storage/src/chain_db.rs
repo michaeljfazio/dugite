@@ -360,13 +360,13 @@ pub struct BlocksBack {
     pub complete: bool,
 }
 
-/// A stored block that waits for the endorser block that it certifies.
+/// A stored block that claims to certify an endorser block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParkedBlock {
+pub struct CertifyingBlock {
     pub hash: Hash32,
     /// Its predecessor, whose header announces the endorser block.
     pub announced_by: Hash32,
-    pub awaits: LeiosPoint,
+    pub certifies: LeiosPoint,
 }
 
 /// Block storage coordinator: ImmutableDB (on-disk) + VolatileDB (in-memory).
@@ -807,18 +807,25 @@ impl ChainDB {
         parked.map(|(hash, _)| *hash).collect()
     }
 
-    /// The [`Self::parked`] blocks whose predecessor is known, with what they wait for.
-    pub fn parked_blocks(&self) -> Vec<ParkedBlock> {
+    /// The blocks that are not final and claim to certify an endorser block which is not known to
+    /// be certified, or which is not complete. A block of a fork can have a complete one: its
+    /// certificate was verified before the last start, and until it is again the endorser block
+    /// can be deleted to make room.
+    pub fn uncertain_certificates(&self) -> Vec<CertifyingBlock> {
+        let Some(store) = &self.leios else {
+            return Vec::new();
+        };
         let blocks = self.volatile.blocks();
-        let parked = blocks.filter(|(_, b)| self.is_parked(&b.prev_hash, b.leios));
-        let parked = parked.filter_map(|(hash, b)| {
-            Some(ParkedBlock {
+        let blocks = blocks.filter(|(_, b)| b.leios.certifies);
+        let blocks = blocks.filter_map(|(hash, b)| {
+            Some(CertifyingBlock {
                 hash: *hash,
                 announced_by: b.prev_hash,
-                awaits: self.announced_by(&b.prev_hash).ok().flatten()?,
+                certifies: self.announced_by(&b.prev_hash).ok().flatten()?,
             })
         });
-        parked.collect()
+        let done = |point| store.is_certified(point) && store.is_complete(point);
+        blocks.filter(|block| !done(block.certifies)).collect()
     }
 
     /// Whether a block after `prev` with this in its header waits. It does also if its

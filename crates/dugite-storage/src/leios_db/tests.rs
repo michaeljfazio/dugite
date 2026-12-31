@@ -703,8 +703,8 @@ fn of_a_final_one_only_what_is_asked_for_is_read() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path(), 0);
     let all: Vec<(usize, &[u8])> = eb.txs.iter().map(|tx| &tx[..]).enumerate().collect();
-    db.put_body(eb.point, &eb.body).unwrap();
-    db.put_transactions(eb.point, &all).unwrap();
+    let _ = db.put_body(eb.point, &eb.body).unwrap();
+    let _ = db.put_transactions(eb.point, &all).unwrap();
     db.promote(&[eb.point]).unwrap();
     db.set_final(SlotNo(4));
     while db.collect(2).unwrap() > 0 {}
@@ -782,8 +782,8 @@ fn the_cost_of_a_request_of_a_final_one() {
         },
     );
     let all: Vec<(usize, &[u8])> = eb.txs.iter().map(|tx| &tx[..]).enumerate().collect();
-    db.put_body(eb.point, &eb.body).unwrap();
-    db.put_transactions(eb.point, &all).unwrap();
+    let _ = db.put_body(eb.point, &eb.body).unwrap();
+    let _ = db.put_transactions(eb.point, &all).unwrap();
     db.promote(&[eb.point]).unwrap();
     db.set_final(SlotNo(4));
     while db.collect(2).unwrap() > 0 {}

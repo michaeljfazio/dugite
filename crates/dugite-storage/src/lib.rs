@@ -25,7 +25,7 @@ pub mod write_failure;
 #[cfg(test)]
 mod write_failure_tests;
 
-pub use chain_db::{BlocksBack, ChainDB, ChangingChainDb, ParkedBlock, SharedChainDb};
+pub use chain_db::{BlocksBack, CertifyingBlock, ChainDB, ChangingChainDb, SharedChainDb};
 pub use chain_sel_queue::{
     AddBlockResult, ChainSelHandle, ChainSelMessage, FailedSwitch, InvalidBlockCache, InvalidCause,
 };
