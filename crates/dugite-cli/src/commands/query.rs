@@ -1723,25 +1723,6 @@ fn parse_stake_pools_set(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     })
 }
 
-/// Read a Haskell `Seq` / `StrictSeq` / `OMap` (no set tag) and hand each element
-/// to `item`, which must consume exactly one CBOR value.
-///
-/// These are written by `encodeSeq` = `variableListLenEncoding`
-/// (cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs` L512-518,
-/// L464-467): a definite array up to 23 elements and an indefinite `9f .. ff`
-/// array above. Pool relays, `GovState` proposals and `rsEnacted` all use it, so
-/// a reader that calls `decoder.array()` and takes only `Some(n)` silently reads
-/// nothing from a real mainnet reply with 24 or more of them.
-///
-/// Returns `false`, with the position restored, when the next value is not an
-/// array.
-pub(crate) fn read_seq<'b>(
-    decoder: &mut minicbor::Decoder<'b>,
-    item: impl FnMut(&mut minicbor::Decoder<'b>),
-) -> bool {
-    read_container(decoder, false, item)
-}
-
 /// Read a Haskell `Map` and hand each ENTRY (key and value) to `item`, which
 /// must consume exactly one key and one value.
 ///
@@ -1751,25 +1732,12 @@ pub(crate) fn read_seq<'b>(
 /// `decoder.map()`'s `Some(n)` sees an empty map for 24 or more entries.
 ///
 /// Returns `false`, with the position restored, when the next value is not a map.
-pub(crate) fn read_map_items<'b>(
+fn read_map_items<'b>(
     decoder: &mut minicbor::Decoder<'b>,
-    item: impl FnMut(&mut minicbor::Decoder<'b>),
-) -> bool {
-    read_container(decoder, true, item)
-}
-
-fn read_container<'b>(
-    decoder: &mut minicbor::Decoder<'b>,
-    is_map: bool,
     mut item: impl FnMut(&mut minicbor::Decoder<'b>),
 ) -> bool {
     let start = decoder.position();
-    let header = if is_map {
-        decoder.map()
-    } else {
-        decoder.array()
-    };
-    match header {
+    match decoder.map() {
         Ok(Some(n)) => {
             for _ in 0..n {
                 // A declared length larger than the input cannot be honest.
@@ -4692,34 +4660,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn read_seq_reads_both_forms_and_restores_on_a_non_array() {
-        for n in SEQ_SIZES {
-            let bytes = framed(&vec![vec![0x07u8]; n]);
-            let mut dec = minicbor::Decoder::new(&bytes);
-            let mut seen = 0usize;
-            assert!(read_seq(&mut dec, |d| {
-                assert_eq!(d.u8().unwrap(), 7);
-                seen += 1;
-            }));
-            assert_eq!(seen, n);
-            assert_eq!(dec.position(), bytes.len(), "{n}: break consumed");
-        }
-        let not_array = [0xa0u8];
-        let mut dec = minicbor::Decoder::new(&not_array);
-        assert!(!read_seq(&mut dec, |_| unreachable!()));
-        assert_eq!(dec.position(), 0);
-        // A lying definite length does not spin.
-        let lying = [0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07];
-        let mut dec = minicbor::Decoder::new(&lying);
-        let mut seen = 0;
-        read_seq(&mut dec, |d| {
-            let _ = d.u8();
-            seen += 1;
-        });
-        assert_eq!(seen, 1);
-    }
-
     // ── Map readers above lengthThreshold ────────────────────────────────────
     //
     // `encodeMap` (cardano-ledger-binary rev 95b369053fd3, `Encoder.hs`
@@ -4845,6 +4785,17 @@ mod tests {
         let mut dec = minicbor::Decoder::new(&not_map);
         assert!(!read_map_items(&mut dec, |_| unreachable!()));
         assert_eq!(dec.position(), 0);
+        // A lying definite length does not spin.
+        let lying = [
+            0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07, 0x07,
+        ];
+        let mut dec = minicbor::Decoder::new(&lying);
+        let mut seen = 0;
+        read_map_items(&mut dec, |d| {
+            let _ = (d.u8(), d.u8());
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
     }
 
     // ── enter_msg_result ─────────────────────────────────────────────────────

@@ -10,9 +10,8 @@
 //! the node. The file is read by the reader of all `transaction` commands (`tx_file.rs`), which also
 //! takes the body files of earlier versions. As in cardano-cli, none of an era before Conway is shown.
 
-use super::friendly::json_yaml;
-use super::ledger_json;
-use super::terminal::{printable, printable_json};
+use super::friendly;
+use super::terminal::printable;
 use super::tx_file::Envelope;
 use super::tx_metadata::with_nesting_stack;
 use super::tx_view;
@@ -265,25 +264,12 @@ fn cmd_view(
             // Data and scripts can be nested as deep as they like.
             with_nesting_stack(|| {
                 let json = tx_view::view(tx.era, &cbor, unsigned)?;
-                Ok(match output_yaml {
-                    true => json_yaml(&json),
-                    false => ledger_json::pretty(&json),
-                })
+                Ok(friendly::shown(&json, output_yaml))
             })?
             .map_err(|e: anyhow::Error| e.context(path.display().to_string()))?
         }
     };
-    match out_file {
-        Some(p) => std::fs::write(p, &shown)
-            .map_err(|e| anyhow::anyhow!("failed to write '{}': {e}", p.display()))?,
-        None => {
-            use std::io::Write;
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(printable_json(&shown).as_bytes())?;
-            stdout.flush()?;
-        }
-    }
-    Ok(())
+    friendly::write(&shown, out_file)
 }
 
 #[cfg(test)]

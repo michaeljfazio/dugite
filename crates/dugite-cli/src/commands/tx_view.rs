@@ -142,6 +142,43 @@ pub(super) fn voter(d: &mut Decoder<'_>) -> Result<Voter> {
     Ok((tag / 2, read(&key, credential)?))
 }
 
+fn voter_text((kind, credential): &Voter) -> String {
+    let kind = ["committee", "drep", "stakepool"][usize::from(*kind)];
+    format!("{kind}-{}", credential.text())
+}
+
+/// The votes of `governance vote view` (`runGovernanceVoteViewCmd`), from their CBOR.
+pub(super) fn votes_view(cbor: &[u8]) -> Result<Json> {
+    let votes = read(cbor, |d| {
+        map(d, |d| Ok((voter_text(&voter(d)?), votes(d)?)))
+    })?;
+    Ok(Json::Object(votes))
+}
+
+type Proposal = BTreeMap<String, Json>;
+
+fn proposal(cbor: &[u8], era: TxEra) -> Result<Proposal> {
+    match read(cbor, |d| procedure(d, era.index() as u8))? {
+        Json::Object(fields) => Ok(fields),
+        _ => bail!("a proposal is an object"),
+    }
+}
+
+/// `friendlyProposalImpl` of cardano-cli.
+fn proposal_json(proposal: &Proposal) -> Json {
+    object([
+        ("deposit", proposal["deposit"].clone()),
+        ("return address", proposal["returnAddr"].clone()),
+        ("governance action", proposal["govAction"].clone()),
+        ("anchor", proposal["anchor"].clone()),
+    ])
+}
+
+/// What `governance action view` shows of a proposal in CBOR.
+pub(super) fn proposal_view(cbor: &[u8], era: TxEra) -> Result<Json> {
+    Ok(proposal_json(&proposal(cbor, era)?))
+}
+
 /// The parts of the body that a redeemer can point at, in the ledger's order, and the others.
 struct Body<'a> {
     era: TxEra,
@@ -151,7 +188,7 @@ struct Body<'a> {
     certificates: Vec<&'a [u8]>,
     withdrawals: BTreeMap<(bool, Credential), u64>,
     votes: BTreeMap<Voter, Json>,
-    proposals: Vec<BTreeMap<String, Json>>,
+    proposals: Vec<Proposal>,
 }
 
 fn sorted(inputs: &[TransactionInput]) -> Vec<&TransactionInput> {
@@ -172,13 +209,9 @@ impl<'a> Body<'a> {
             Some(cbor) => read(cbor, |d| map(d, |d| Ok((voter(d)?, votes(d)?))))?,
             None => BTreeMap::new(),
         };
-        let mut proposals = Vec::new();
-        for proposal in raw.get(&20).map_or(Ok(Vec::new()), |cbor| elements(cbor))? {
-            match read(proposal, |d| procedure(d, era.index() as u8))? {
-                Json::Object(fields) => proposals.push(fields),
-                _ => bail!("a proposal is an object"),
-            }
-        }
+        let proposals = raw.get(&20).map_or(Ok(Vec::new()), |cbor| elements(cbor))?;
+        let proposals = proposals.into_iter().map(|cbor| proposal(cbor, era));
+        let proposals = proposals.collect::<Result<_>>()?;
         Ok(Self {
             era,
             tx,
@@ -213,18 +246,9 @@ impl<'a> Body<'a> {
             .map(|(policy, assets)| policy_json(policy.to_hex(), assets));
         let mint: BTreeMap<_, _> = mint.collect();
         let outputs = body.outputs.iter().map(output);
-        let proposals = self.proposals.iter().map(|proposal| {
-            object([
-                ("deposit", proposal["deposit"].clone()),
-                ("return address", proposal["returnAddr"].clone()),
-                ("governance action", proposal["govAction"].clone()),
-                ("anchor", proposal["anchor"].clone()),
-            ])
-        });
-        let votes = self.votes.iter().map(|((kind, credential), votes)| {
-            let kind = ["committee", "drep", "stakepool"][usize::from(*kind)];
-            (format!("{kind}-{}", credential.text()), votes.clone())
-        });
+        let proposals = self.proposals.iter().map(proposal_json);
+        let votes = self.votes.iter();
+        let votes = votes.map(|(voter, votes)| (voter_text(voter), votes.clone()));
         let mut fields = vec![
             ("certificates", list_or_null(certificates)),
             (

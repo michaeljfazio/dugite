@@ -279,6 +279,16 @@ dugite-cli governance action hash-anchor-data \
   --file-text proposal.txt
 ```
 
+## Viewing Actions and Votes
+
+```bash
+dugite-cli governance action view --action-file info-action.json
+dugite-cli governance vote view --vote-file vote.json --output-yaml
+```
+
+The output is that of cardano-cli 12: JSON, or YAML with `--output-yaml`, and with `--out-file` it goes
+into a file. An action with parameters that only Dijkstra has needs `dijkstra` in front.
+
 ## Submitting Governance Actions
 
 Governance actions and votes are submitted as part of transactions. Include the certificate or vote file when building the transaction:

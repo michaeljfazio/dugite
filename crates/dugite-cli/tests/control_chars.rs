@@ -61,7 +61,7 @@ fn an_action_and_a_vote_are_shown_as_safe_json() {
         &anchor,
     ]
     .concat();
-    let envelope = serde_json::json!({"cborHex": hex::encode(action)});
+    let envelope = serde_json::json!({"type": "Governance proposal", "description": "", "cborHex": hex::encode(action)});
     std::fs::write(&file, envelope.to_string()).unwrap();
     let view = ["governance", "action", "view", "--action-file"];
     let output = cli(&view, &file);
@@ -79,7 +79,7 @@ fn an_action_and_a_vote_are_shown_as_safe_json() {
         &anchor,
     ]
     .concat();
-    let envelope = serde_json::json!({"cborHex": hex::encode(vote)});
+    let envelope = serde_json::json!({"type": "Governance voting procedures", "description": "", "cborHex": hex::encode(vote)});
     std::fs::write(&file, envelope.to_string()).unwrap();
     let output = cli(&["governance", "vote", "view", "--vote-file"], &file);
     assert!(output.status.success(), "{output:?}");

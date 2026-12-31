@@ -614,6 +614,12 @@ fields of their own. A script that hashes or decodes `cborHex` itself has to tak
 parts now; `dugite-cli transaction txid` gives the transaction id of either. Files that an earlier
 version built can still be signed.
 
+**The files of `dugite-cli governance action` and `governance vote create` are those of cardano-cli**,
+an action with the type `Governance proposal`. It was `GovernanceActionConway`, which neither
+`transaction build` nor cardano-cli took: write such a file again. `action view` and `vote view` print
+what cardano-cli 12 prints, the parameters of an update by their names, and refuse a file that is
+damaged or has another type.
+
 **`dugite-cli transaction txid` prints JSON**, `{"txhash": ...}`, as cardano-cli does. It was the hash
 alone. A script that uses the output needs `--output-text` now.
 

@@ -1,0 +1,1334 @@
+{
+ "cardano_cli": "cardano-cli 12.0.0.0 - darwin-aarch64 - ghc-9.6 git rev 3d11801b2dbec354dfcd66943981f553a6b0093b",
+ "files": {
+  "stake": "{\"type\": \"StakeVerificationKeyShelley_ed25519\", \"description\": \"\", \"cborHex\": \"58204242424242424242424242424242424242424242424242424242424242424242\"}",
+  "drep": "{\"type\": \"DRepVerificationKey_ed25519\", \"description\": \"\", \"cborHex\": \"58204343434343434343434343434343434343434343434343434343434343434343\"}",
+  "pool": "{\"type\": \"StakePoolVerificationKey_ed25519\", \"description\": \"\", \"cborHex\": \"58204444444444444444444444444444444444444444444444444444444444444444\"}",
+  "hot": "{\"type\": \"ConstitutionalCommitteeHotVerificationKey_ed25519\", \"description\": \"\", \"cborHex\": \"58204545454545454545454545454545454545454545454545454545454545454545\"}",
+  "changes": "{\"txFeePerByte\": 44}"
+ },
+ "create": [
+  {
+   "era": "conway",
+   "args": "action create-info --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Info proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f0781068268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-info --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Info proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f0781068268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-info --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 0 --return-addr stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Info proposal\",\n    \"cborHex\": \"8400581de1de798a883255564bcdf1a8537049d13868955156587101e656e5c50981068268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-info --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 0 --return-addr stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Info proposal\",\n    \"cborHex\": \"8400581de1de798a883255564bcdf1a8537049d13868955156587101e656e5c50981068268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-no-confidence --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Motion of no confidence proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078203f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-no-confidence --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Motion of no confidence proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078203f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-no-confidence --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Motion of no confidence proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078203825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-no-confidence --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Motion of no confidence proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078203825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-constitution --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --constitution-url http://c --constitution-hash abababababababababababababababababababababababababababababababab",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Update to the Constitution or policy proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078305f6828268687474703a2f2f635820ababababababababababababababababababababababababababababababababf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-constitution --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --constitution-url http://c --constitution-hash abababababababababababababababababababababababababababababababab",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Update to the Constitution or policy proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078305f6828268687474703a2f2f635820ababababababababababababababababababababababababababababababababf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-constitution --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --constitution-url http://c --constitution-hash abababababababababababababababababababababababababababababababab --constitution-script-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Update to the Constitution or policy proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078305825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03828268687474703a2f2f635820abababababababababababababababababababababababababababababababab581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-constitution --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --constitution-url http://c --constitution-hash abababababababababababababababababababababababababababababababab --constitution-script-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Update to the Constitution or policy proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078305825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03828268687474703a2f2f635820abababababababababababababababababababababababababababababababab581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-hardfork --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --protocol-major-version 12 --protocol-minor-version 0",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Hardfork initiation proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078301f6820c008268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-hardfork --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --protocol-major-version 12 --protocol-minor-version 0",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Hardfork initiation proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078301f6820c008268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-hardfork --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --protocol-major-version 11 --protocol-minor-version 1",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Hardfork initiation proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078301825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03820b018268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-hardfork --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --protocol-major-version 11 --protocol-minor-version 1",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Hardfork initiation proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078301825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03820b018268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action update-committee --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --threshold 2/3",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"New constitutional committee and/or threshold and/or terms proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078504f6d9010280a0d81e8202038268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action update-committee --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --threshold 2/3",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"New constitutional committee and/or threshold and/or terms proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078504f6d9010280a0d81e8202038268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action update-committee --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --threshold 1/2 --remove-cc-cold-verification-key-hash 6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b --remove-cc-cold-verification-key-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a --add-cc-cold-verification-key-hash 7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c,9 --add-cc-cold-verification-key-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a,8",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"New constitutional committee and/or threshold and/or terms proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078504825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03d90102828200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8200581c6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6ba28200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a088200581c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c09d81e8201028268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action update-committee --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --threshold 1/2 --remove-cc-cold-verification-key-hash 6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b --remove-cc-cold-verification-key-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a --add-cc-cold-verification-key-hash 7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c,9 --add-cc-cold-verification-key-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a,8",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"New constitutional committee and/or threshold and/or terms proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078504825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03d90102828200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8200581c6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6ba28200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a088200581c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c09d81e8201028268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-treasury-withdrawal --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --funds-receiving-stake-verification-key-file stake --transfer 5",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Treasury withdrawal proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078302a1581de0f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c05f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-treasury-withdrawal --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --funds-receiving-stake-verification-key-file stake --transfer 5",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Treasury withdrawal proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078302a1581de0f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c05f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-treasury-withdrawal --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 1 --return-addr stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph --funds-receiving-stake-verification-key-file stake --transfer 0",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Treasury withdrawal proposal\",\n    \"cborHex\": \"8401581de1de798a883255564bcdf1a8537049d13868955156587101e656e5c5098302a1581de1f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c00f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-treasury-withdrawal --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 1 --return-addr stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph --funds-receiving-stake-verification-key-file stake --transfer 0",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Treasury withdrawal proposal\",\n    \"cborHex\": \"8401581de1de798a883255564bcdf1a8537049d13868955156587101e656e5c5098302a1581de1f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c00f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "action create-protocol-parameters-update --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --protocol-parameters-update changes",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Update protocol parameters proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a100182cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "action create-protocol-parameters-update --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --protocol-parameters-update changes",
+   "file": "{\n    \"type\": \"Governance proposal\",\n    \"description\": \"Update protocol parameters proposal\",\n    \"cborHex\": \"8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a100182cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "vote create --vote yes --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --drep-verification-key-file drep",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18202581cf82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "vote create --vote yes --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --drep-verification-key-file drep",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18202581cf82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "vote create --vote no --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --drep-verification-key-file drep --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18202581cf82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0382008268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "vote create --vote no --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --drep-verification-key-file drep --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18202581cf82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0382008268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "vote create --vote abstain --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --cold-verification-key-file pool",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18204581c28b2f9e859982578b6017e9b8f769656bace829ca3b6a6bb434e92d5a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038202f6\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "vote create --vote abstain --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --cold-verification-key-file pool",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18204581c28b2f9e859982578b6017e9b8f769656bace829ca3b6a6bb434e92d5a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038202f6\"\n}\n"
+  },
+  {
+   "era": "conway",
+   "args": "vote create --vote yes --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --cc-hot-verification-key-file hot --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18200581cdc833a6afdd54062986239a25a59810a0c1394bc0ce7751f104fa93ea1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0382018268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  },
+  {
+   "era": "dijkstra",
+   "args": "vote create --vote yes --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --cc-hot-verification-key-file hot --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab",
+   "file": "{\n    \"type\": \"Governance voting procedures\",\n    \"description\": \"\",\n    \"cborHex\": \"a18200581cdc833a6afdd54062986239a25a59810a0c1394bc0ce7751f104fa93ea1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0382018268687474703a2f2f615820abababababababababababababababababababababababababababababababab\"\n}\n"
+  }
+ ],
+ "view": [
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-info --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Info proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f0781068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-info --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 0 --return-addr stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Info proposal",
+    "cborHex": "8400581de1de798a883255564bcdf1a8537049d13868955156587101e656e5c50981068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 0,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"de798a883255564bcdf1a8537049d13868955156587101e656e5c509\"\n        },\n        \"network\": \"Mainnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 0\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: de798a883255564bcdf1a8537049d13868955156587101e656e5c509\n  network: Mainnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-no-confidence --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Motion of no confidence proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078203f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": null,\n        \"tag\": \"NoConfidence\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents: null\n  tag: NoConfidence\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-no-confidence --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Motion of no confidence proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078203825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": {\n            \"govActionIx\": 3,\n            \"txId\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"\n        },\n        \"tag\": \"NoConfidence\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n    govActionIx: 3\n    txId: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n  tag: NoConfidence\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-constitution --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --constitution-url http://c --constitution-hash abababababababababababababababababababababababababababababababab",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Update to the Constitution or policy proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078305f6828268687474703a2f2f635820ababababababababababababababababababababababababababababababababf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"anchor\": {\n                    \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n                    \"url\": \"http://c\"\n                }\n            }\n        ],\n        \"tag\": \"NewConstitution\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - anchor:\n      dataHash: abababababababababababababababababababababababababababababababab\n      url: http://c\n  tag: NewConstitution\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-constitution --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --constitution-url http://c --constitution-hash abababababababababababababababababababababababababababababababab --constitution-script-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Update to the Constitution or policy proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078305825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03828268687474703a2f2f635820abababababababababababababababababababababababababababababababab581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            {\n                \"govActionIx\": 3,\n                \"txId\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"\n            },\n            {\n                \"anchor\": {\n                    \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n                    \"url\": \"http://c\"\n                },\n                \"script\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n            }\n        ],\n        \"tag\": \"NewConstitution\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - govActionIx: 3\n    txId: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n  - anchor:\n      dataHash: abababababababababababababababababababababababababababababababab\n      url: http://c\n    script: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  tag: NewConstitution\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-hardfork --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --protocol-major-version 12 --protocol-minor-version 0",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Hardfork initiation proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078301f6820c008268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"major\": 12,\n                \"minor\": 0\n            }\n        ],\n        \"tag\": \"HardForkInitiation\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - major: 12\n    minor: 0\n  tag: HardForkInitiation\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-hardfork --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --protocol-major-version 11 --protocol-minor-version 1",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Hardfork initiation proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078301825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03820b018268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            {\n                \"govActionIx\": 3,\n                \"txId\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"\n            },\n            {\n                \"major\": 11,\n                \"minor\": 1\n            }\n        ],\n        \"tag\": \"HardForkInitiation\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - govActionIx: 3\n    txId: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n  - major: 11\n    minor: 1\n  tag: HardForkInitiation\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action update-committee --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --threshold 2/3",
+   "file": {
+    "type": "Governance proposal",
+    "description": "New constitutional committee and/or threshold and/or terms proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078504f6d9010280a0d81e8202038268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            [],\n            {},\n            {\n                \"denominator\": 3,\n                \"numerator\": 2\n            }\n        ],\n        \"tag\": \"UpdateCommittee\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - []\n  - {}\n  - denominator: 3\n    numerator: 2\n  tag: UpdateCommittee\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action update-committee --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --threshold 1/2 --remove-cc-cold-verification-key-hash 6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b --remove-cc-cold-verification-key-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a --add-cc-cold-verification-key-hash 7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c,9 --add-cc-cold-verification-key-hash 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a,8",
+   "file": {
+    "type": "Governance proposal",
+    "description": "New constitutional committee and/or threshold and/or terms proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078504825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03d90102828200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8200581c6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6ba28200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a088200581c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c09d81e8201028268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            {\n                \"govActionIx\": 3,\n                \"txId\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"\n            },\n            [\n                {\n                    \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n                },\n                {\n                    \"keyHash\": \"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\"\n                }\n            ],\n            {\n                \"keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": 8,\n                \"keyHash-7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c\": 9\n            },\n            0.5\n        ],\n        \"tag\": \"UpdateCommittee\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - govActionIx: 3\n    txId: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n  - - keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n    - keyHash: 6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b\n  - keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a: 8\n    keyHash-7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c: 9\n  - 0.5\n  tag: UpdateCommittee\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-treasury-withdrawal --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --funds-receiving-stake-verification-key-file stake --transfer 5",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Treasury withdrawal proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078302a1581de0f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c05f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            [\n                [\n                    {\n                        \"credential\": {\n                            \"keyHash\": \"f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c\"\n                        },\n                        \"network\": \"Testnet\"\n                    },\n                    5\n                ]\n            ],\n            null\n        ],\n        \"tag\": \"TreasuryWithdrawals\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - - - credential:\n          keyHash: f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c\n        network: Testnet\n      - 5\n  - null\n  tag: TreasuryWithdrawals\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-treasury-withdrawal --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 1 --return-addr stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph --funds-receiving-stake-verification-key-file stake --transfer 0",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Treasury withdrawal proposal",
+    "cborHex": "8401581de1de798a883255564bcdf1a8537049d13868955156587101e656e5c5098302a1581de1f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c00f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 1,\n    \"governance action\": {\n        \"contents\": [\n            [\n                [\n                    {\n                        \"credential\": {\n                            \"keyHash\": \"f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c\"\n                        },\n                        \"network\": \"Mainnet\"\n                    },\n                    0\n                ]\n            ],\n            null\n        ],\n        \"tag\": \"TreasuryWithdrawals\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"de798a883255564bcdf1a8537049d13868955156587101e656e5c509\"\n        },\n        \"network\": \"Mainnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 1\ngovernance action:\n  contents:\n  - - - credential:\n          keyHash: f3edd4f4310295c8f985db0d16fe0b6fbf9105018a6782f0160a0c4c\n        network: Mainnet\n      - 0\n  - null\n  tag: TreasuryWithdrawals\nreturn address:\n  credential:\n    keyHash: de798a883255564bcdf1a8537049d13868955156587101e656e5c509\n  network: Mainnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "action create-protocol-parameters-update --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab --deposit 7 --return-addr stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch --protocol-parameters-update changes",
+   "file": {
+    "type": "Governance proposal",
+    "description": "Update protocol parameters proposal",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a100182cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"txFeePerByte\": 44\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - txFeePerByte: 44\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "vote create --vote yes --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --drep-verification-key-file drep",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18202581cf82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6"
+   },
+   "json": "{\n    \"drep-keyHash-f82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    }\n}",
+   "yaml": "drep-keyHash-f82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "vote create --vote no --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --drep-verification-key-file drep --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18202581cf82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0382008268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"drep-keyHash-f82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": {\n                \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n                \"url\": \"http://a\"\n            },\n            \"decision\": \"VoteNo\"\n        }\n    }\n}",
+   "yaml": "drep-keyHash-f82bce0a51fd5506f15d331b878f78a3167c42d87ba0ad3af8ce1c60:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor:\n      dataHash: abababababababababababababababababababababababababababababababab\n      url: http://a\n    decision: VoteNo\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "vote create --vote abstain --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --cold-verification-key-file pool",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18204581c28b2f9e859982578b6017e9b8f769656bace829ca3b6a6bb434e92d5a1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038202f6"
+   },
+   "json": "{\n    \"stakepool-keyHash-28b2f9e859982578b6017e9b8f769656bace829ca3b6a6bb434e92d5\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"Abstain\"\n        }\n    }\n}",
+   "yaml": "stakepool-keyHash-28b2f9e859982578b6017e9b8f769656bace829ca3b6a6bb434e92d5:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: Abstain\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "vote create --vote yes --governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --governance-action-index 3 --cc-hot-verification-key-file hot --anchor-url http://a --anchor-data-hash abababababababababababababababababababababababababababababababab",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18200581cdc833a6afdd54062986239a25a59810a0c1394bc0ce7751f104fa93ea1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0382018268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"committee-keyHash-dc833a6afdd54062986239a25a59810a0c1394bc0ce7751f104fa93e\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": {\n                \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n                \"url\": \"http://a\"\n            },\n            \"decision\": \"VoteYes\"\n        }\n    }\n}",
+   "yaml": "committee-keyHash-dc833a6afdd54062986239a25a59810a0c1394bc0ce7751f104fa93e:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor:\n      dataHash: abababababababababababababababababababababababababababababababab\n      url: http://a\n    decision: VoteYes\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--min-fee-linear 44",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a100182cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"txFeePerByte\": 44\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - txFeePerByte: 44\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--min-fee-constant 155381",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1011a00025ef5f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"txFeeFixed\": 155381\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - txFeeFixed: 155381\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-block-body-size 90112",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1021a00016000f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"maxBlockBodySize\": 90112\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - maxBlockBodySize: 90112\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-tx-size 16384",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a103194000f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"maxTxSize\": 16384\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - maxTxSize: 16384\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-block-header-size 1100",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10419044cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"maxBlockHeaderSize\": 1100\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - maxBlockHeaderSize: 1100\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--key-reg-deposit-amt 2000000",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1051a001e8480f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"stakeAddressDeposit\": 2000000\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - stakeAddressDeposit: 2000000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--pool-reg-deposit 500000000",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1061a1dcd6500f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"stakePoolDeposit\": 500000000\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - stakePoolDeposit: 500000000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--pool-retirement-epoch-interval 18",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10712f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"poolRetireMaxEpoch\": 18\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - poolRetireMaxEpoch: 18\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--number-of-pools 500",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1081901f4f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"stakePoolTargetNum\": 500\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - stakePoolTargetNum: 500\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--pool-influence 0.3",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a109d81e82030af68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"poolPledgeInfluence\": 0.3\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - poolPledgeInfluence: 0.3\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--treasury-expansion 2e-1",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10bd81e820105f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"treasuryCut\": 0.2\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - treasuryCut: 0.2\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--monetary-expansion 0.003",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10ad81e82031903e8f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"monetaryExpansion\": 3.0e-3\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - monetaryExpansion: 3.0e-3\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--min-pool-cost 170000000",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1101a0a21fe80f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"minPoolCost\": 170000000\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - minPoolCost: 170000000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--price-execution-steps 0.0000721 --price-execution-memory 0.0577",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a11382d81e82190241192710d81e821902d11a00989680f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"executionUnitPrices\": {\n                    \"priceMemory\": 5.77e-2,\n                    \"priceSteps\": 7.21e-5\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - executionUnitPrices:\n      priceMemory: 5.77e-2\n      priceSteps: 7.21e-5\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-tx-execution-units (10000000000,14000000)",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a114821a00d59f801b00000002540be400f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"maxTxExecutionUnits\": {\n                    \"memory\": 14000000,\n                    \"steps\": 10000000000\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - maxTxExecutionUnits:\n      memory: 14000000\n      steps: 10000000000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-block-execution-units (20000000000,62000000)",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a115821a03b20b801b00000004a817c800f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"maxBlockExecutionUnits\": {\n                    \"memory\": 62000000,\n                    \"steps\": 20000000000\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - maxBlockExecutionUnits:\n      memory: 62000000\n      steps: 20000000000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-value-size 5000",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a116191388f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"maxValueSize\": 5000\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - maxValueSize: 5000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--collateral-percent 150",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1171896f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"collateralPercentage\": 150\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - collateralPercentage: 150\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-collateral-inputs 3",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181803f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"maxCollateralInputs\": 3\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - maxCollateralInputs: 3\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--utxo-cost-per-byte 4310",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1111910d6f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"utxoCostPerByte\": 4310\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - utxoCostPerByte: 4310\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--pool-voting-threshold-motion-no-confidence 0.51 --pool-voting-threshold-committee-normal 0.52 --pool-voting-threshold-committee-no-confidence 0.53 --pool-voting-threshold-hard-fork-initiation 0.54 --pool-voting-threshold-pp-security-group 0.55",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181985d81e8218331864d81e820d1819d81e8218351864d81e82181b1832d81e820b14f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"poolVotingThresholds\": {\n                    \"committeeNoConfidence\": 0.53,\n                    \"committeeNormal\": 0.52,\n                    \"hardForkInitiation\": 0.54,\n                    \"motionNoConfidence\": 0.51,\n                    \"ppSecurityGroup\": 0.55\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - poolVotingThresholds:\n      committeeNoConfidence: 0.53\n      committeeNormal: 0.52\n      hardForkInitiation: 0.54\n      motionNoConfidence: 0.51\n      ppSecurityGroup: 0.55\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--drep-voting-threshold-motion-no-confidence 0.61 --drep-voting-threshold-committee-normal 0.62 --drep-voting-threshold-committee-no-confidence 0.63 --drep-voting-threshold-update-to-constitution 0.64 --drep-voting-threshold-hard-fork-initiation 0.65 --drep-voting-threshold-pp-network-group 0.66 --drep-voting-threshold-pp-economic-group 0.67 --drep-voting-threshold-pp-technical-group 0.68 --drep-voting-threshold-pp-governance-group 0.69 --drep-voting-threshold-treasury-withdrawal 0.70",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181a8ad81e82183d1864d81e82181f1832d81e82183f1864d81e82101819d81e820d14d81e8218211832d81e8218431864d81e82111819d81e8218451864d81e82070af68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"dRepVotingThresholds\": {\n                    \"committeeNoConfidence\": 0.63,\n                    \"committeeNormal\": 0.62,\n                    \"hardForkInitiation\": 0.65,\n                    \"motionNoConfidence\": 0.61,\n                    \"ppEconomicGroup\": 0.67,\n                    \"ppGovGroup\": 0.69,\n                    \"ppNetworkGroup\": 0.66,\n                    \"ppTechnicalGroup\": 0.68,\n                    \"treasuryWithdrawal\": 0.7,\n                    \"updateToConstitution\": 0.64\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - dRepVotingThresholds:\n      committeeNoConfidence: 0.63\n      committeeNormal: 0.62\n      hardForkInitiation: 0.65\n      motionNoConfidence: 0.61\n      ppEconomicGroup: 0.67\n      ppGovGroup: 0.69\n      ppNetworkGroup: 0.66\n      ppTechnicalGroup: 0.68\n      treasuryWithdrawal: 0.7\n      updateToConstitution: 0.64\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--min-committee-size 7",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181b07f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"committeeMinSize\": 7\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - committeeMinSize: 7\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--committee-term-length 146",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181c1892f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"committeeMaxTermLength\": 146\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - committeeMaxTermLength: 146\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--governance-action-lifetime 6",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181d06f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"govActionLifetime\": 6\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - govActionLifetime: 6\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--new-governance-action-deposit 100000000000",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181e1b000000174876e800f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"govActionDeposit\": 100000000000\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - govActionDeposit: 100000000000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--drep-deposit 500000000",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181f1a1dcd6500f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"dRepDeposit\": 500000000\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - dRepDeposit: 500000000\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--drep-activity 20",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1182014f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"dRepActivity\": 20\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - dRepActivity: 20\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--ref-script-cost-per-byte 15.5",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a11821d81e82181f02f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"minFeeRefScriptCostPerByte\": 15.5\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - minFeeRefScriptCostPerByte: 15.5\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--cost-model-file cm.json",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a112a300830102030181040283052519012cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"costModels\": {\n                    \"PlutusV1\": [\n                        1,\n                        2,\n                        3\n                    ],\n                    \"PlutusV2\": [\n                        4\n                    ],\n                    \"PlutusV3\": [\n                        5,\n                        -6,\n                        300\n                    ]\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - costModels:\n      PlutusV1:\n      - 1\n      - 2\n      - 3\n      PlutusV2:\n      - 4\n      PlutusV3:\n      - 5\n      - -6\n      - 300\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--cost-model-file cm2.json",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a112a1009f000102030405060708090a0b0c0d0e0f101112131415161718181819181a181b181c181d181e181f1820182118221823182418251826182718281829182a182b182c182d182e182f1830183118321833183418351836183718381839183a183b183c183d183e183f1840184118421843184418451846184718481849184a184b184c184d184e184f1850185118521853185418551856185718581859185a185b185c185d185e185f1860186118621863186418651866186718681869186a186b186c186d186e186f1870187118721873187418751876187718781879187a187b187c187d187e187f1880188118821883188418851886188718881889188a188b188c188d188e188f1890189118921893189418951896189718981899189a189b189c189d189e189f18a018a118a218a318a418a5fff68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"costModels\": {\n                    \"PlutusV1\": [\n                        0,\n                        1,\n                        2,\n                        3,\n                        4,\n                        5,\n                        6,\n                        7,\n                        8,\n                        9,\n                        10,\n                        11,\n                        12,\n                        13,\n                        14,\n                        15,\n                        16,\n                        17,\n                        18,\n                        19,\n                        20,\n                        21,\n                        22,\n                        23,\n                        24,\n                        25,\n                        26,\n                        27,\n                        28,\n                        29,\n                        30,\n                        31,\n                        32,\n                        33,\n                        34,\n                        35,\n                        36,\n                        37,\n                        38,\n                        39,\n                        40,\n                        41,\n                        42,\n                        43,\n                        44,\n                        45,\n                        46,\n                        47,\n                        48,\n                        49,\n                        50,\n                        51,\n                        52,\n                        53,\n                        54,\n                        55,\n                        56,\n                        57,\n                        58,\n                        59,\n                        60,\n                        61,\n                        62,\n                        63,\n                        64,\n                        65,\n                        66,\n                        67,\n                        68,\n                        69,\n                        70,\n                        71,\n                        72,\n                        73,\n                        74,\n                        75,\n                        76,\n                        77,\n                        78,\n                        79,\n                        80,\n                        81,\n                        82,\n                        83,\n                        84,\n                        85,\n                        86,\n                        87,\n                        88,\n                        89,\n                        90,\n                        91,\n                        92,\n                        93,\n                        94,\n                        95,\n                        96,\n                        97,\n                        98,\n                        99,\n                        100,\n                        101,\n                        102,\n                        103,\n                        104,\n                        105,\n                        106,\n                        107,\n                        108,\n                        109,\n                        110,\n                        111,\n                        112,\n                        113,\n                        114,\n                        115,\n                        116,\n                        117,\n                        118,\n                        119,\n                        120,\n                        121,\n                        122,\n                        123,\n                        124,\n                        125,\n                        126,\n                        127,\n                        128,\n                        129,\n                        130,\n                        131,\n                        132,\n                        133,\n                        134,\n                        135,\n                        136,\n                        137,\n                        138,\n                        139,\n                        140,\n                        141,\n                        142,\n                        143,\n                        144,\n                        145,\n                        146,\n                        147,\n                        148,\n                        149,\n                        150,\n                        151,\n                        152,\n                        153,\n                        154,\n                        155,\n                        156,\n                        157,\n                        158,\n                        159,\n                        160,\n                        161,\n                        162,\n                        163,\n                        164,\n                        165\n                    ]\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - costModels:\n      PlutusV1:\n      - 0\n      - 1\n      - 2\n      - 3\n      - 4\n      - 5\n      - 6\n      - 7\n      - 8\n      - 9\n      - 10\n      - 11\n      - 12\n      - 13\n      - 14\n      - 15\n      - 16\n      - 17\n      - 18\n      - 19\n      - 20\n      - 21\n      - 22\n      - 23\n      - 24\n      - 25\n      - 26\n      - 27\n      - 28\n      - 29\n      - 30\n      - 31\n      - 32\n      - 33\n      - 34\n      - 35\n      - 36\n      - 37\n      - 38\n      - 39\n      - 40\n      - 41\n      - 42\n      - 43\n      - 44\n      - 45\n      - 46\n      - 47\n      - 48\n      - 49\n      - 50\n      - 51\n      - 52\n      - 53\n      - 54\n      - 55\n      - 56\n      - 57\n      - 58\n      - 59\n      - 60\n      - 61\n      - 62\n      - 63\n      - 64\n      - 65\n      - 66\n      - 67\n      - 68\n      - 69\n      - 70\n      - 71\n      - 72\n      - 73\n      - 74\n      - 75\n      - 76\n      - 77\n      - 78\n      - 79\n      - 80\n      - 81\n      - 82\n      - 83\n      - 84\n      - 85\n      - 86\n      - 87\n      - 88\n      - 89\n      - 90\n      - 91\n      - 92\n      - 93\n      - 94\n      - 95\n      - 96\n      - 97\n      - 98\n      - 99\n      - 100\n      - 101\n      - 102\n      - 103\n      - 104\n      - 105\n      - 106\n      - 107\n      - 108\n      - 109\n      - 110\n      - 111\n      - 112\n      - 113\n      - 114\n      - 115\n      - 116\n      - 117\n      - 118\n      - 119\n      - 120\n      - 121\n      - 122\n      - 123\n      - 124\n      - 125\n      - 126\n      - 127\n      - 128\n      - 129\n      - 130\n      - 131\n      - 132\n      - 133\n      - 134\n      - 135\n      - 136\n      - 137\n      - 138\n      - 139\n      - 140\n      - 141\n      - 142\n      - 143\n      - 144\n      - 145\n      - 146\n      - 147\n      - 148\n      - 149\n      - 150\n      - 151\n      - 152\n      - 153\n      - 154\n      - 155\n      - 156\n      - 157\n      - 158\n      - 159\n      - 160\n      - 161\n      - 162\n      - 163\n      - 164\n      - 165\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "all of them",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6b81e00182c011a00025ef5021a00016000031940000419044c051a001e8480061a1dcd65000712081901f409d81e82030a0ad81e82031903e80bd81e820105101a0a21fe80111910d612a300830102030181040283052519012c1382d81e82190241192710d81e821902d11a0098968014821a00d59f801b00000002540be40015821a03b20b801b00000004a817c80016191388171896181803181985d81e8218331864d81e820d1819d81e8218351864d81e82181b1832d81e820b14181a8ad81e82183d1864d81e82181f1832d81e82183f1864d81e82101819d81e820d14d81e8218211832d81e8218431864d81e82111819d81e8218451864d81e82070a181b07181c1892181d06181e1b000000174876e800181f1a1dcd65001820141821d81e82181f02f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"collateralPercentage\": 150,\n                \"committeeMaxTermLength\": 146,\n                \"committeeMinSize\": 7,\n                \"costModels\": {\n                    \"PlutusV1\": [\n                        1,\n                        2,\n                        3\n                    ],\n                    \"PlutusV2\": [\n                        4\n                    ],\n                    \"PlutusV3\": [\n                        5,\n                        -6,\n                        300\n                    ]\n                },\n                \"dRepActivity\": 20,\n                \"dRepDeposit\": 500000000,\n                \"dRepVotingThresholds\": {\n                    \"committeeNoConfidence\": 0.63,\n                    \"committeeNormal\": 0.62,\n                    \"hardForkInitiation\": 0.65,\n                    \"motionNoConfidence\": 0.61,\n                    \"ppEconomicGroup\": 0.67,\n                    \"ppGovGroup\": 0.69,\n                    \"ppNetworkGroup\": 0.66,\n                    \"ppTechnicalGroup\": 0.68,\n                    \"treasuryWithdrawal\": 0.7,\n                    \"updateToConstitution\": 0.64\n                },\n                \"executionUnitPrices\": {\n                    \"priceMemory\": 5.77e-2,\n                    \"priceSteps\": 7.21e-5\n                },\n                \"govActionDeposit\": 100000000000,\n                \"govActionLifetime\": 6,\n                \"maxBlockBodySize\": 90112,\n                \"maxBlockExecutionUnits\": {\n                    \"memory\": 62000000,\n                    \"steps\": 20000000000\n                },\n                \"maxBlockHeaderSize\": 1100,\n                \"maxCollateralInputs\": 3,\n                \"maxTxExecutionUnits\": {\n                    \"memory\": 14000000,\n                    \"steps\": 10000000000\n                },\n                \"maxTxSize\": 16384,\n                \"maxValueSize\": 5000,\n                \"minFeeRefScriptCostPerByte\": 15.5,\n                \"minPoolCost\": 170000000,\n                \"monetaryExpansion\": 3.0e-3,\n                \"poolPledgeInfluence\": 0.3,\n                \"poolRetireMaxEpoch\": 18,\n                \"poolVotingThresholds\": {\n                    \"committeeNoConfidence\": 0.53,\n                    \"committeeNormal\": 0.52,\n                    \"hardForkInitiation\": 0.54,\n                    \"motionNoConfidence\": 0.51,\n                    \"ppSecurityGroup\": 0.55\n                },\n                \"stakeAddressDeposit\": 2000000,\n                \"stakePoolDeposit\": 500000000,\n                \"stakePoolTargetNum\": 500,\n                \"treasuryCut\": 0.2,\n                \"txFeeFixed\": 155381,\n                \"txFeePerByte\": 44,\n                \"utxoCostPerByte\": 4310\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - collateralPercentage: 150\n    committeeMaxTermLength: 146\n    committeeMinSize: 7\n    costModels:\n      PlutusV1:\n      - 1\n      - 2\n      - 3\n      PlutusV2:\n      - 4\n      PlutusV3:\n      - 5\n      - -6\n      - 300\n    dRepActivity: 20\n    dRepDeposit: 500000000\n    dRepVotingThresholds:\n      committeeNoConfidence: 0.63\n      committeeNormal: 0.62\n      hardForkInitiation: 0.65\n      motionNoConfidence: 0.61\n      ppEconomicGroup: 0.67\n      ppGovGroup: 0.69\n      ppNetworkGroup: 0.66\n      ppTechnicalGroup: 0.68\n      treasuryWithdrawal: 0.7\n      updateToConstitution: 0.64\n    executionUnitPrices:\n      priceMemory: 5.77e-2\n      priceSteps: 7.21e-5\n    govActionDeposit: 100000000000\n    govActionLifetime: 6\n    maxBlockBodySize: 90112\n    maxBlockExecutionUnits:\n      memory: 62000000\n      steps: 20000000000\n    maxBlockHeaderSize: 1100\n    maxCollateralInputs: 3\n    maxTxExecutionUnits:\n      memory: 14000000\n      steps: 10000000000\n    maxTxSize: 16384\n    maxValueSize: 5000\n    minFeeRefScriptCostPerByte: 15.5\n    minPoolCost: 170000000\n    monetaryExpansion: 3.0e-3\n    poolPledgeInfluence: 0.3\n    poolRetireMaxEpoch: 18\n    poolVotingThresholds:\n      committeeNoConfidence: 0.53\n      committeeNormal: 0.52\n      hardForkInitiation: 0.54\n      motionNoConfidence: 0.51\n      ppSecurityGroup: 0.55\n    stakeAddressDeposit: 2000000\n    stakePoolDeposit: 500000000\n    stakePoolTargetNum: 500\n    treasuryCut: 0.2\n    txFeeFixed: 155381\n    txFeePerByte: 44\n    utxoCostPerByte: 4310\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--max-tx-size 1",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03a10301581cefefefefefefefefefefefefefefefefefefefefefefefefefefefef8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            {\n                \"govActionIx\": 3,\n                \"txId\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"\n            },\n            {\n                \"maxTxSize\": 1\n            },\n            \"efefefefefefefefefefefefefefefefefefefefefefefefefefefef\"\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - govActionIx: 3\n    txId: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n  - maxTxSize: 1\n  - efefefefefefefefefefefefefefefefefefefefefefefefefefefef\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "--cost-model-file cm4.json",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a112a20081070383000102f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"costModels\": {\n                    \"PlutusV1\": [\n                        7\n                    ],\n                    \"PlutusV4\": [\n                        0,\n                        1,\n                        2\n                    ]\n                }\n            },\n            null\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - costModels:\n      PlutusV1:\n      - 7\n      PlutusV4:\n      - 0\n      - 1\n      - 2\n  - null\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f07\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "info",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "script-return",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581df15a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"scriptHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Mainnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    scriptHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Mainnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "big-deposit",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "841bffffffffffffffff581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 1.8446744073709551615e19,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 18446744073709551615\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "withdrawals",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8302a3581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a05581df01111111111111111111111111111111111111111111111111111111106581de12222222222222222222222222222222222222222222222222222222200581c333333333333333333333333333333333333333333333333333333338268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            [\n                [\n                    {\n                        \"credential\": {\n                            \"scriptHash\": \"11111111111111111111111111111111111111111111111111111111\"\n                        },\n                        \"network\": \"Testnet\"\n                    },\n                    6\n                ],\n                [\n                    {\n                        \"credential\": {\n                            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n                        },\n                        \"network\": \"Testnet\"\n                    },\n                    5\n                ],\n                [\n                    {\n                        \"credential\": {\n                            \"keyHash\": \"22222222222222222222222222222222222222222222222222222222\"\n                        },\n                        \"network\": \"Mainnet\"\n                    },\n                    0\n                ]\n            ],\n            \"33333333333333333333333333333333333333333333333333333333\"\n        ],\n        \"tag\": \"TreasuryWithdrawals\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - - - credential:\n          scriptHash: '11111111111111111111111111111111111111111111111111111111'\n        network: Testnet\n      - 6\n    - - credential:\n          keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n        network: Testnet\n      - 5\n    - - credential:\n          keyHash: '22222222222222222222222222222222222222222222222222222222'\n        network: Mainnet\n      - 0\n  - '33333333333333333333333333333333333333333333333333333333'\n  tag: TreasuryWithdrawals\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "no-withdrawals",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8302a0f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            [],\n            null\n        ],\n        \"tag\": \"TreasuryWithdrawals\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - []\n  - null\n  tag: TreasuryWithdrawals\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "committee",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8504825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03d90102828201581c666666666666666666666666666666666666666666666666666666668200581c55555555555555555555555555555555555555555555555555555555a28200581c88888888888888888888888888888888888888888888888888888888182a8201581c7777777777777777777777777777777777777777777777777777777707d81e8202038268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            {\n                \"govActionIx\": 3,\n                \"txId\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"\n            },\n            [\n                {\n                    \"scriptHash\": \"66666666666666666666666666666666666666666666666666666666\"\n                },\n                {\n                    \"keyHash\": \"55555555555555555555555555555555555555555555555555555555\"\n                }\n            ],\n            {\n                \"keyHash-88888888888888888888888888888888888888888888888888888888\": 42,\n                \"scriptHash-77777777777777777777777777777777777777777777777777777777\": 7\n            },\n            {\n                \"denominator\": 3,\n                \"numerator\": 2\n            }\n        ],\n        \"tag\": \"UpdateCommittee\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - govActionIx: 3\n    txId: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n  - - scriptHash: '66666666666666666666666666666666666666666666666666666666'\n    - keyHash: '55555555555555555555555555555555555555555555555555555555'\n  - keyHash-88888888888888888888888888888888888888888888888888888888: 42\n    scriptHash-77777777777777777777777777777777777777777777777777777777: 7\n  - denominator: 3\n    numerator: 2\n  tag: UpdateCommittee\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "committee-one",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8504f6d9010280a0d81e8201018268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            [],\n            {},\n            1\n        ],\n        \"tag\": \"UpdateCommittee\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - []\n  - {}\n  - 1\n  tag: UpdateCommittee\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "committee-untagged",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8504f6818200581c66666666666666666666666666666666666666666666666666666666a0d81e8201028268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            [\n                {\n                    \"keyHash\": \"66666666666666666666666666666666666666666666666666666666\"\n                }\n            ],\n            {},\n            0.5\n        ],\n        \"tag\": \"UpdateCommittee\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - - keyHash: '66666666666666666666666666666666666666666666666666666666'\n  - {}\n  - 0.5\n  tag: UpdateCommittee\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "constitution-script",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8305825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03828268687474703a2f2f635820abababababababababababababababababababababababababababababababab581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            {\n                \"govActionIx\": 3,\n                \"txId\": \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\"\n            },\n            {\n                \"anchor\": {\n                    \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n                    \"url\": \"http://c\"\n                },\n                \"script\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n            }\n        ],\n        \"tag\": \"NewConstitution\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - govActionIx: 3\n    txId: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd\n  - anchor:\n      dataHash: abababababababababababababababababababababababababababababababab\n      url: http://c\n    script: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  tag: NewConstitution\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "conway",
+   "view": "action",
+   "name": "dijkstra-parameters",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8400f6a2181f0718221903e8581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "dijkstra",
+   "view": "action",
+   "name": "dijkstra-parameters",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8400f6a2181f0718221903e8581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            {\n                \"dRepDeposit\": 7,\n                \"maxRefScriptSizePerBlock\": 1000\n            },\n            \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        ],\n        \"tag\": \"ParameterChange\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - dRepDeposit: 7\n    maxRefScriptSizePerBlock: 1000\n  - 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  tag: ParameterChange\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "indefinite-committee",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a9f04f6d9010280a0d81e820102ff8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            [],\n            {},\n            0.5\n        ],\n        \"tag\": \"UpdateCommittee\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - []\n  - {}\n  - 0.5\n  tag: UpdateCommittee\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "indefinite-open",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a9f0606ff8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "bad-action",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81078268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "bad-address",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de25a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "trailing",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab00"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "short",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820ababababababababababababababababababababababababababababababab"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "indefinite",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a9f06ff8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-0",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a810682605820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: ''\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-1",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068264613a20625820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"a: b\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: 'a: b'\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-2",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a810682632d20785820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"- x\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: '- x'\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-3",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8106826c6974277320227122205c202f5820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"it's \\\"q\\\" \\\\ /\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: it's \"q\" \\ /\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-4",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a810682656109620a635820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"a\\tb\\nc\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: \"a\\tb\\nc\"\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-5",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8106826b1b5b33316d7fc285e2808b5820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"\\u001b[31m\u007f\u0085\u200b\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: \"\\e[31m\\x7F\\N\u200b\"\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-6",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068269c3a9e4b8adf09f98805820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"\u00e9\u4e2d\ud83d\ude00\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: \"\u00e9\u4e2d\\U0001F600\"\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-7",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a810682646e756c6c5820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"null\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: 'null'\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-8",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8106826231325820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"12\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: '12'\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-9",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a810682633c263e5820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"<&>\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: <&>\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "url-10",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a810682632061205820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \" a \"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: ' a '\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "committee-many",
+   "file": {
+    "type": "Governance proposal",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a8504f6d901029f8200581c000000000000000000000000000000000000000000000000000000008200581c010101010101010101010101010101010101010101010101010101018200581c020202020202020202020202020202020202020202020202020202028200581c030303030303030303030303030303030303030303030303030303038200581c040404040404040404040404040404040404040404040404040404048200581c050505050505050505050505050505050505050505050505050505058200581c060606060606060606060606060606060606060606060606060606068200581c070707070707070707070707070707070707070707070707070707078200581c080808080808080808080808080808080808080808080808080808088200581c090909090909090909090909090909090909090909090909090909098200581c0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a8200581c0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b8200581c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c8200581c0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d8200581c0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e8200581c0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f8200581c101010101010101010101010101010101010101010101010101010108200581c111111111111111111111111111111111111111111111111111111118200581c121212121212121212121212121212121212121212121212121212128200581c131313131313131313131313131313131313131313131313131313138200581c141414141414141414141414141414141414141414141414141414148200581c151515151515151515151515151515151515151515151515151515158200581c161616161616161616161616161616161616161616161616161616168200581c171717171717171717171717171717171717171717171717171717178200581c181818181818181818181818181818181818181818181818181818188200581c191919191919191919191919191919191919191919191919191919198200581c1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a8200581c1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b8200581c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c8200581c1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1dffbf8201581c00000000000000000000000000000000000000000000000000000000058201581c01010101010101010101010101010101010101010101010101010101058201581c02020202020202020202020202020202020202020202020202020202058201581c03030303030303030303030303030303030303030303030303030303058201581c04040404040404040404040404040404040404040404040404040404058201581c05050505050505050505050505050505050505050505050505050505058201581c06060606060606060606060606060606060606060606060606060606058201581c07070707070707070707070707070707070707070707070707070707058201581c08080808080808080808080808080808080808080808080808080808058201581c09090909090909090909090909090909090909090909090909090909058201581c0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a058201581c0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b058201581c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c058201581c0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d058201581c0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e058201581c0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f058201581c10101010101010101010101010101010101010101010101010101010058201581c11111111111111111111111111111111111111111111111111111111058201581c12121212121212121212121212121212121212121212121212121212058201581c13131313131313131313131313131313131313131313131313131313058201581c14141414141414141414141414141414141414141414141414141414058201581c15151515151515151515151515151515151515151515151515151515058201581c16161616161616161616161616161616161616161616161616161616058201581c17171717171717171717171717171717171717171717171717171717058201581c18181818181818181818181818181818181818181818181818181818058201581c19191919191919191919191919191919191919191919191919191919058201581c1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a058201581c1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b058201581c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c058201581c1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d05ffd81e8201028268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"contents\": [\n            null,\n            [\n                {\n                    \"keyHash\": \"00000000000000000000000000000000000000000000000000000000\"\n                },\n                {\n                    \"keyHash\": \"01010101010101010101010101010101010101010101010101010101\"\n                },\n                {\n                    \"keyHash\": \"02020202020202020202020202020202020202020202020202020202\"\n                },\n                {\n                    \"keyHash\": \"03030303030303030303030303030303030303030303030303030303\"\n                },\n                {\n                    \"keyHash\": \"04040404040404040404040404040404040404040404040404040404\"\n                },\n                {\n                    \"keyHash\": \"05050505050505050505050505050505050505050505050505050505\"\n                },\n                {\n                    \"keyHash\": \"06060606060606060606060606060606060606060606060606060606\"\n                },\n                {\n                    \"keyHash\": \"07070707070707070707070707070707070707070707070707070707\"\n                },\n                {\n                    \"keyHash\": \"08080808080808080808080808080808080808080808080808080808\"\n                },\n                {\n                    \"keyHash\": \"09090909090909090909090909090909090909090909090909090909\"\n                },\n                {\n                    \"keyHash\": \"0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\"\n                },\n                {\n                    \"keyHash\": \"0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\"\n                },\n                {\n                    \"keyHash\": \"0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\"\n                },\n                {\n                    \"keyHash\": \"0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\"\n                },\n                {\n                    \"keyHash\": \"0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\"\n                },\n                {\n                    \"keyHash\": \"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\"\n                },\n                {\n                    \"keyHash\": \"10101010101010101010101010101010101010101010101010101010\"\n                },\n                {\n                    \"keyHash\": \"11111111111111111111111111111111111111111111111111111111\"\n                },\n                {\n                    \"keyHash\": \"12121212121212121212121212121212121212121212121212121212\"\n                },\n                {\n                    \"keyHash\": \"13131313131313131313131313131313131313131313131313131313\"\n                },\n                {\n                    \"keyHash\": \"14141414141414141414141414141414141414141414141414141414\"\n                },\n                {\n                    \"keyHash\": \"15151515151515151515151515151515151515151515151515151515\"\n                },\n                {\n                    \"keyHash\": \"16161616161616161616161616161616161616161616161616161616\"\n                },\n                {\n                    \"keyHash\": \"17171717171717171717171717171717171717171717171717171717\"\n                },\n                {\n                    \"keyHash\": \"18181818181818181818181818181818181818181818181818181818\"\n                },\n                {\n                    \"keyHash\": \"19191919191919191919191919191919191919191919191919191919\"\n                },\n                {\n                    \"keyHash\": \"1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\"\n                },\n                {\n                    \"keyHash\": \"1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b\"\n                },\n                {\n                    \"keyHash\": \"1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c\"\n                },\n                {\n                    \"keyHash\": \"1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d\"\n                }\n            ],\n            {\n                \"scriptHash-00000000000000000000000000000000000000000000000000000000\": 5,\n                \"scriptHash-01010101010101010101010101010101010101010101010101010101\": 5,\n                \"scriptHash-02020202020202020202020202020202020202020202020202020202\": 5,\n                \"scriptHash-03030303030303030303030303030303030303030303030303030303\": 5,\n                \"scriptHash-04040404040404040404040404040404040404040404040404040404\": 5,\n                \"scriptHash-05050505050505050505050505050505050505050505050505050505\": 5,\n                \"scriptHash-06060606060606060606060606060606060606060606060606060606\": 5,\n                \"scriptHash-07070707070707070707070707070707070707070707070707070707\": 5,\n                \"scriptHash-08080808080808080808080808080808080808080808080808080808\": 5,\n                \"scriptHash-09090909090909090909090909090909090909090909090909090909\": 5,\n                \"scriptHash-0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\": 5,\n                \"scriptHash-0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\": 5,\n                \"scriptHash-0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\": 5,\n                \"scriptHash-0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\": 5,\n                \"scriptHash-0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\": 5,\n                \"scriptHash-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\": 5,\n                \"scriptHash-10101010101010101010101010101010101010101010101010101010\": 5,\n                \"scriptHash-11111111111111111111111111111111111111111111111111111111\": 5,\n                \"scriptHash-12121212121212121212121212121212121212121212121212121212\": 5,\n                \"scriptHash-13131313131313131313131313131313131313131313131313131313\": 5,\n                \"scriptHash-14141414141414141414141414141414141414141414141414141414\": 5,\n                \"scriptHash-15151515151515151515151515151515151515151515151515151515\": 5,\n                \"scriptHash-16161616161616161616161616161616161616161616161616161616\": 5,\n                \"scriptHash-17171717171717171717171717171717171717171717171717171717\": 5,\n                \"scriptHash-18181818181818181818181818181818181818181818181818181818\": 5,\n                \"scriptHash-19191919191919191919191919191919191919191919191919191919\": 5,\n                \"scriptHash-1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\": 5,\n                \"scriptHash-1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b\": 5,\n                \"scriptHash-1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c\": 5,\n                \"scriptHash-1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d\": 5\n            },\n            0.5\n        ],\n        \"tag\": \"UpdateCommittee\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  contents:\n  - null\n  - - keyHash: '00000000000000000000000000000000000000000000000000000000'\n    - keyHash: '01010101010101010101010101010101010101010101010101010101'\n    - keyHash: '02020202020202020202020202020202020202020202020202020202'\n    - keyHash: '03030303030303030303030303030303030303030303030303030303'\n    - keyHash: '04040404040404040404040404040404040404040404040404040404'\n    - keyHash: '05050505050505050505050505050505050505050505050505050505'\n    - keyHash: '06060606060606060606060606060606060606060606060606060606'\n    - keyHash: '07070707070707070707070707070707070707070707070707070707'\n    - keyHash: '08080808080808080808080808080808080808080808080808080808'\n    - keyHash: '09090909090909090909090909090909090909090909090909090909'\n    - keyHash: 0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a\n    - keyHash: 0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b\n    - keyHash: 0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c\n    - keyHash: 0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d\n    - keyHash: 0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e\n    - keyHash: 0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f\n    - keyHash: '10101010101010101010101010101010101010101010101010101010'\n    - keyHash: '11111111111111111111111111111111111111111111111111111111'\n    - keyHash: '12121212121212121212121212121212121212121212121212121212'\n    - keyHash: '13131313131313131313131313131313131313131313131313131313'\n    - keyHash: '14141414141414141414141414141414141414141414141414141414'\n    - keyHash: '15151515151515151515151515151515151515151515151515151515'\n    - keyHash: '16161616161616161616161616161616161616161616161616161616'\n    - keyHash: '17171717171717171717171717171717171717171717171717171717'\n    - keyHash: '18181818181818181818181818181818181818181818181818181818'\n    - keyHash: '19191919191919191919191919191919191919191919191919191919'\n    - keyHash: 1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a\n    - keyHash: 1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b\n    - keyHash: 1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c\n    - keyHash: 1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d\n  - scriptHash-00000000000000000000000000000000000000000000000000000000: 5\n    scriptHash-01010101010101010101010101010101010101010101010101010101: 5\n    scriptHash-02020202020202020202020202020202020202020202020202020202: 5\n    scriptHash-03030303030303030303030303030303030303030303030303030303: 5\n    scriptHash-04040404040404040404040404040404040404040404040404040404: 5\n    scriptHash-05050505050505050505050505050505050505050505050505050505: 5\n    scriptHash-06060606060606060606060606060606060606060606060606060606: 5\n    scriptHash-07070707070707070707070707070707070707070707070707070707: 5\n    scriptHash-08080808080808080808080808080808080808080808080808080808: 5\n    scriptHash-09090909090909090909090909090909090909090909090909090909: 5\n    scriptHash-0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a: 5\n    scriptHash-0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b: 5\n    scriptHash-0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c: 5\n    scriptHash-0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d: 5\n    scriptHash-0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e: 5\n    scriptHash-0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f: 5\n    scriptHash-10101010101010101010101010101010101010101010101010101010: 5\n    scriptHash-11111111111111111111111111111111111111111111111111111111: 5\n    scriptHash-12121212121212121212121212121212121212121212121212121212: 5\n    scriptHash-13131313131313131313131313131313131313131313131313131313: 5\n    scriptHash-14141414141414141414141414141414141414141414141414141414: 5\n    scriptHash-15151515151515151515151515151515151515151515151515151515: 5\n    scriptHash-16161616161616161616161616161616161616161616161616161616: 5\n    scriptHash-17171717171717171717171717171717171717171717171717171717: 5\n    scriptHash-18181818181818181818181818181818181818181818181818181818: 5\n    scriptHash-19191919191919191919191919191919191919191919191919191919: 5\n    scriptHash-1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a: 5\n    scriptHash-1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b: 5\n    scriptHash-1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c: 5\n    scriptHash-1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d: 5\n  - 0.5\n  tag: UpdateCommittee\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "every-voter",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a58200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68201581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68202581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68203581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68204581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6"
+   },
+   "json": "{\n    \"committee-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"committee-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"drep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"drep-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"stakepool-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    }\n}",
+   "yaml": "committee-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\ncommittee-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\ndrep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\ndrep-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\nstakepool-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "other-order",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a58204581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68203581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68202581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68201581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6"
+   },
+   "json": "{\n    \"committee-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"committee-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"drep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"drep-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    },\n    \"stakepool-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    }\n}",
+   "yaml": "committee-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\ncommittee-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\ndrep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\ndrep-scriptHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\nstakepool-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "every-vote",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18202581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa3825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0c8200f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd028201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd018202f6"
+   },
+   "json": "{\n    \"drep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#1\": {\n            \"anchor\": null,\n            \"decision\": \"Abstain\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#12\": {\n            \"anchor\": null,\n            \"decision\": \"VoteNo\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#2\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    }\n}",
+   "yaml": "drep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#1:\n    anchor: null\n    decision: Abstain\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#12:\n    anchor: null\n    decision: VoteNo\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#2:\n    anchor: null\n    decision: VoteYes\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "anchor",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18204581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038200826c6974277320227122205c202f5820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"stakepool-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": {\n                \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n                \"url\": \"it's \\\"q\\\" \\\\ /\"\n            },\n            \"decision\": \"VoteNo\"\n        }\n    }\n}",
+   "yaml": "stakepool-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor:\n      dataHash: abababababababababababababababababababababababababababababababab\n      url: it's \"q\" \\ /\n    decision: VoteNo\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "none",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a0"
+   },
+   "json": "{}",
+   "yaml": "{}\n"
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "no-actions",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa0"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "bad-voter",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18205581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "bad-vote",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038203f6"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "trailing",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f600"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "many",
+   "file": {
+    "type": "Governance voting procedures",
+    "description": "",
+    "cborHex": "a18202581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5abf825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd008201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd018201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd028201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd048201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd058201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd068201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd078201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd088201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd098201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0a8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0b8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0c8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0d8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0e8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0f8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd108201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd118201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd128201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd138201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd148201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd158201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd168201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd178201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd18188201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd18198201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd181a8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd181b8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd181c8201f6825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd181d8201f6ff"
+   },
+   "json": "{\n    \"drep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\": {\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#0\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#1\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#10\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#11\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#12\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#13\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#14\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#15\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#16\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#17\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#18\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#19\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#2\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#20\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#21\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#22\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#23\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#24\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#25\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#26\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#27\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#28\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#29\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#4\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#5\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#6\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#7\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#8\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        },\n        \"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#9\": {\n            \"anchor\": null,\n            \"decision\": \"VoteYes\"\n        }\n    }\n}",
+   "yaml": "drep-keyHash-5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a:\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#0:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#1:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#10:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#11:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#12:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#13:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#14:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#15:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#16:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#17:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#18:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#19:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#2:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#20:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#21:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#22:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#23:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#24:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#25:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#26:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#27:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#28:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#29:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#3:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#4:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#5:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#6:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#7:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#8:\n    anchor: null\n    decision: VoteYes\n  cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd#9:\n    anchor: null\n    decision: VoteYes\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "other type",
+   "file": {
+    "type": "GovernanceActionConway",
+    "description": "",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "description",
+   "file": {
+    "type": "Governance proposal",
+    "description": "x",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": "{\n    \"anchor\": {\n        \"dataHash\": \"abababababababababababababababababababababababababababababababab\",\n        \"url\": \"http://a\"\n    },\n    \"deposit\": 7,\n    \"governance action\": {\n        \"tag\": \"InfoAction\"\n    },\n    \"return address\": {\n        \"credential\": {\n            \"keyHash\": \"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\"\n        },\n        \"network\": \"Testnet\"\n    }\n}",
+   "yaml": "anchor:\n  dataHash: abababababababababababababababababababababababababababababababab\n  url: http://a\ndeposit: 7\ngovernance action:\n  tag: InfoAction\nreturn address:\n  credential:\n    keyHash: 5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\n  network: Testnet\n"
+  },
+  {
+   "era": "both",
+   "view": "action",
+   "name": "no description",
+   "file": {
+    "type": "Governance proposal",
+    "cborHex": "8407581de05a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a81068268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "other type",
+   "file": {
+    "type": "VoteConway",
+    "description": "",
+    "cborHex": "a58200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68201581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68202581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68203581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68204581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6"
+   },
+   "json": null,
+   "yaml": null
+  },
+  {
+   "era": "both",
+   "view": "vote",
+   "name": "no description",
+   "file": {
+    "type": "Governance voting procedures",
+    "cborHex": "a58200581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68201581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68202581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68203581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f68204581c5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5aa1825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd038201f6"
+   },
+   "json": null,
+   "yaml": null
+  }
+ ]
+}

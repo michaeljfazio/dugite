@@ -1,4 +1,5 @@
 //! `--vote-file`: the votes of all files in one `VotingProcedures`, as cardano-cli writes it.
+//! Also the text envelope of `--proposal-file` and `--action-file`.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use dugite_primitives::credentials::Credential;
@@ -11,29 +12,48 @@ use std::path::Path;
 
 type Votes = BTreeMap<GovActionId, VotingProcedure>;
 
-/// The CBOR in a vote file, a text envelope.
+pub(crate) const VOTES: &str = "Governance voting procedures";
+pub(crate) const PROPOSAL: &str = "Governance proposal";
+
+/// The CBOR in a vote file. A transaction has no use for one without votes.
 pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
-    const TYPE: &str = "Governance voting procedures";
+    let cbor = read_any(path)?;
+    ensure!(cbor != [0xa0], "no votes in vote file '{}'", path.display());
+    Ok(cbor)
+}
+
+/// The CBOR in a vote file, which may have no votes.
+pub(crate) fn read_any(path: &Path) -> Result<Vec<u8>> {
+    let cbor = envelope(path, "vote", VOTES)?;
+    decode(&cbor).with_context(|| format!("Invalid votes in vote file '{}'", path.display()))?;
+    Ok(cbor)
+}
+
+/// The CBOR in the file of a governance action.
+pub(crate) fn read_proposal(path: &Path) -> Result<Vec<u8>> {
+    envelope(path, "proposal", PROPOSAL)
+}
+
+/// The CBOR in a text envelope of the type `expected`.
+fn envelope(path: &Path, what: &str, expected: &str) -> Result<Vec<u8>> {
     let name = path.display();
     let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read vote file '{name}'"))?;
+        .with_context(|| format!("Failed to read {what} file '{name}'"))?;
     let envelope: serde_json::Value = serde_json::from_str(&content)
-        .with_context(|| format!("Invalid JSON in vote file '{name}'"))?;
+        .with_context(|| format!("Invalid JSON in {what} file '{name}'"))?;
     // cardano-cli's reader of text envelopes needs it.
     ensure!(
         envelope["description"].is_string(),
         "'{name}' has no \"description\", which has to be a text, also an empty one"
     );
     let kind = envelope["type"].as_str().unwrap_or("");
-    if kind != TYPE {
-        bail!("Expected a vote file, type '{TYPE}', but got type '{kind}' in '{name}'");
+    if kind != expected {
+        bail!("Expected a {what} file, type '{expected}', but got type '{kind}' in '{name}'");
     }
     let cbor = envelope["cborHex"]
         .as_str()
         .with_context(|| format!("Missing cborHex in '{name}'"))?;
-    let cbor = hex::decode(cbor).with_context(|| format!("Invalid hex in vote file '{name}'"))?;
-    decode(&cbor).with_context(|| format!("Invalid votes in vote file '{name}'"))?;
-    Ok(cbor)
+    hex::decode(cbor).with_context(|| format!("Invalid hex in {what} file '{name}'"))
 }
 
 /// `{voter => {action id => procedure}}` of all `files`, each of which has that form.
@@ -78,7 +98,7 @@ pub(crate) fn first_voters(files: &[Vec<u8>]) -> Result<Vec<usize>> {
 }
 
 /// `VotingProcedures`, with the checks of the ledger's decoder: no voter and no action twice,
-/// and no voter without votes. cardano-cli also refuses a file without a voter.
+/// and no voter without votes.
 fn decode(cbor: &[u8]) -> Result<BTreeMap<Voter, Votes>> {
     let mut decoder = Decoder::new(cbor);
     let voters = map(&mut decoder, "voter", voter, |d| {
@@ -86,7 +106,6 @@ fn decode(cbor: &[u8]) -> Result<BTreeMap<Voter, Votes>> {
         ensure!(!votes.is_empty(), "a voter without votes");
         Ok(votes)
     })?;
-    ensure!(!voters.is_empty(), "no votes");
     ensure!(decoder.position() == cbor.len(), "bytes after the votes");
     Ok(voters)
 }

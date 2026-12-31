@@ -5,7 +5,7 @@
 
 use anyhow::{bail, ensure, Result};
 use dugite_network::pparams_json::{pparams_json, pparams_update_json};
-use minicbor::Decoder;
+use minicbor::{data::Type, Decoder};
 
 use super::ledger_json::{
     account, anchor, credential, fields, hash, list, map, maybe, nullable, number, object, or_null,
@@ -212,15 +212,25 @@ pub(super) fn procedure(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
 
 fn gov_action(d: &mut Decoder<'_>, era: u8) -> Result<Json> {
     let len = d.array()?;
+    let action = gov_action_fields(d, len, era)?;
+    // A proposal in a file can have it without a length, as in cardano-cli.
+    if len.is_none() {
+        ensure!(d.datatype()? == Type::Break, "a governance action goes on");
+        d.skip()?;
+    }
+    Ok(action)
+}
+
+fn gov_action_fields(d: &mut Decoder<'_>, len: Option<u64>, era: u8) -> Result<Json> {
     let kind = d.u8()?;
     let name = match (kind, len) {
-        (0, Some(4)) => "ParameterChange",
-        (1, Some(3)) => "HardForkInitiation",
-        (2, Some(3)) => "TreasuryWithdrawals",
-        (3, Some(2)) => "NoConfidence",
-        (4, Some(5)) => "UpdateCommittee",
-        (5, Some(3)) => "NewConstitution",
-        (6, Some(1)) => return Ok(object([("tag", string("InfoAction"))])),
+        (0, Some(4) | None) => "ParameterChange",
+        (1, Some(3) | None) => "HardForkInitiation",
+        (2, Some(3) | None) => "TreasuryWithdrawals",
+        (3, Some(2) | None) => "NoConfidence",
+        (4, Some(5) | None) => "UpdateCommittee",
+        (5, Some(3) | None) => "NewConstitution",
+        (6, Some(1) | None) => return Ok(object([("tag", string("InfoAction"))])),
         other => bail!("unknown governance action {other:?}"),
     };
     let contents = if kind == 2 {

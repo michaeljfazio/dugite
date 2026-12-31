@@ -13,12 +13,14 @@
 //! 4-space indent and NO trailing newline. YAML is libyaml block style via
 //! `Data.Yaml.Pretty`, with a trailing newline.
 
-use super::ledger_json::Drain;
+use super::ledger_json::{self, Drain};
 use super::tx_metadata::Json;
 use super::{terminal, yaml_text};
+use anyhow::Context;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Write};
+use std::path::Path;
 
 /// aeson-pretty's `encodePretty'` with `confCompare = compare`.
 pub fn encode_json(value: &Value) -> String {
@@ -120,6 +122,24 @@ pub(super) fn json_yaml(value: &Json) -> String {
     let mut out = String::new();
     write_yaml(value, &mut out, &mut |_| Ok(())).expect("no output to fail");
     out
+}
+
+/// What the `view` commands print, in the format of cardano-cli: the JSON ends without a line break.
+pub(super) fn shown(value: &Json, yaml: bool) -> String {
+    match yaml {
+        true => json_yaml(value),
+        false => ledger_json::pretty(value),
+    }
+}
+
+/// Write `shown` to the file, or print it.
+pub(super) fn write(shown: &str, out_file: Option<&Path>) -> anyhow::Result<()> {
+    let Some(path) = out_file else {
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(terminal::printable_json(shown).as_bytes())?;
+        return Ok(stdout.flush()?);
+    };
+    std::fs::write(path, shown).with_context(|| format!("failed to write '{}'", path.display()))
 }
 
 /// Append `value` to `out`, see [`json_yaml`].

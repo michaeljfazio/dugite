@@ -48,10 +48,10 @@
 //! opaquely regardless of which CLI (if any) produces or consumes it.
 
 use super::stake_address_info::StakeAddress;
-use super::terminal::printable_json;
 use super::transaction::{cbor_bytes, write_tagged_set, write_var_len_map};
 use super::tx_file::TxEra;
-use super::{key_file, pparams_update};
+use super::vote_files::{self, PROPOSAL, VOTES};
+use super::{friendly, key_file, pparams_update, tx_view};
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -826,22 +826,7 @@ impl GovernanceCmd {
                         4 => "Stake Pool Operator",
                         _ => "DRep",
                     };
-                    // Envelope "type" must be exactly "Governance voting
-                    // procedures" — this function previously wrote
-                    // "VoteConway", which is a genuine other text-envelope
-                    // type dugite-cli also produces (some certificates), but
-                    // not what cardano-cli's own vote-file reader accepts:
-                    // real `cardano-cli … vote view` on the old output
-                    // failed with "TextEnvelope type error: Expected:
-                    // Governance voting procedures Actual: VoteConway".
-                    // Found and fixed alongside the two encoding bugs above.
-                    let vote_env = serde_json::json!({
-                        "type": "Governance voting procedures",
-                        "description": format!("{voter_desc} Governance Vote"),
-                        "cborHex": hex::encode(&vote_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&vote_env)?)?;
+                    std::fs::write(&out_file, key_file::envelope_text(VOTES, "", &vote_cbor))?;
 
                     let vote_str = match vote_value {
                         0 => "No",
@@ -860,82 +845,10 @@ impl GovernanceCmd {
                     output_yaml,
                     out_file,
                 } => {
-                    if output_yaml {
-                        anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                    }
-                    let content = std::fs::read_to_string(&vote_file).map_err(|e| {
-                        anyhow::anyhow!("failed to read '{}': {e}", vote_file.display())
-                    })?;
-                    let env: serde_json::Value = serde_json::from_str(&content)?;
-                    let cbor_hex =
-                        env.get("cborHex").and_then(|v| v.as_str()).ok_or_else(|| {
-                            anyhow::anyhow!("missing cborHex in {}", vote_file.display())
-                        })?;
-                    let cbor = hex::decode(cbor_hex.trim())?;
-
-                    // `voting procedures` = Map<Voter, Map<GovActionId, VotingProcedure>>.
-                    // Voter = array(2)[type, hash28]:
-                    //   0=CC hot key, 1=CC hot script, 2=DRep key, 3=DRep
-                    //   script, 4=stake pool key (no script variant) — Conway
-                    //   `voter` CDDL, oracle-verified against a real
-                    //   `cardano-cli 11.0.0.0 vote view` capture during #1008.
-                    // GovActionId = array(2)[tx_hash(32), index].
-                    // VotingProcedure = array(2)[vote(0=No/1=Yes/2=Abstain), anchor|null].
-                    let mut decoder = minicbor::Decoder::new(&cbor);
-                    let mut out = serde_json::Map::new();
-                    // `encodeMap`: indefinite above 23 entries.
-                    super::query::read_map_items(&mut decoder, |decoder| {
-                        let _ = decoder.array(); // Voter [type, hash]
-                        let voter_type = decoder.u32().unwrap_or(0);
-                        let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                        let (role, kind) = match voter_type {
-                            0 => ("committee", "keyHash"),
-                            1 => ("committee", "scriptHash"),
-                            2 => ("drep", "keyHash"),
-                            3 => ("drep", "scriptHash"),
-                            _ => ("stakepool", "keyHash"),
-                        };
-                        let voter_label = format!("{role}-{kind}-{hash}");
-
-                        let mut actions = serde_json::Map::new();
-                        super::query::read_map_items(decoder, |decoder| {
-                            let _ = decoder.array(); // GovActionId [tx_hash, index]
-                            let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                            let index = decoder.u32().unwrap_or(0);
-                            let action_label = format!("{tx_id}#{index}");
-
-                            let _ = decoder.array(); // VotingProcedure [vote, anchor]
-                            let vote = decoder.u32().unwrap_or(0);
-                            let decision = match vote {
-                                0 => "VoteNo",
-                                1 => "VoteYes",
-                                _ => "Abstain",
-                            };
-                            let anchor_pos = decoder.position();
-                            let anchor = if let Ok(Some(2)) = decoder.array() {
-                                let url = decoder.str().unwrap_or("").to_string();
-                                let dh = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                serde_json::json!({"dataHash": dh, "url": url})
-                            } else {
-                                decoder.set_position(anchor_pos);
-                                decoder.skip().ok(); // null
-                                serde_json::Value::Null
-                            };
-
-                            actions.insert(
-                                action_label,
-                                serde_json::json!({"anchor": anchor, "decision": decision}),
-                            );
-                        });
-                        out.insert(voter_label, serde_json::Value::Object(actions));
-                    });
-
-                    let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(out))?;
-                    match out_file {
-                        Some(path) => std::fs::write(&path, &rendered)?,
-                        None => println!("{}", printable_json(&rendered)),
-                    }
-                    Ok(())
+                    let votes = tx_view::votes_view(&vote_files::read_any(&vote_file)?)
+                        .with_context(|| vote_file.display().to_string())?;
+                    let shown = friendly::shown(&votes, output_yaml);
+                    friendly::write(&shown, out_file.as_deref())
                 }
             },
             GovernanceSubcommand::Action { command } => match command {
@@ -965,13 +878,9 @@ impl GovernanceCmd {
                     enc.str(&anchor_url)?;
                     enc.bytes(&anchor_hash)?;
 
-                    let action_env = serde_json::json!({
-                        "type": "GovernanceActionConway",
-                        "description": "Info Governance Action",
-                        "cborHex": hex::encode(&action_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&action_env)?)?;
+                    let description = "Info proposal";
+                    let file = key_file::envelope_text(PROPOSAL, description, &action_cbor);
+                    std::fs::write(&out_file, file)?;
                     println!("Info action written to: {}", out_file.display());
                     Ok(())
                 }
@@ -1006,13 +915,9 @@ impl GovernanceCmd {
                     enc.str(&anchor_url)?;
                     enc.bytes(&anchor_hash)?;
 
-                    let action_env = serde_json::json!({
-                        "type": "GovernanceActionConway",
-                        "description": "No Confidence Governance Action",
-                        "cborHex": hex::encode(&action_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&action_env)?)?;
+                    let description = "Motion of no confidence proposal";
+                    let file = key_file::envelope_text(PROPOSAL, description, &action_cbor);
+                    std::fs::write(&out_file, file)?;
                     println!("No-confidence action written to: {}", out_file.display());
                     Ok(())
                 }
@@ -1069,13 +974,9 @@ impl GovernanceCmd {
                     enc.str(&anchor_url)?;
                     enc.bytes(&anchor_hash)?;
 
-                    let action_env = serde_json::json!({
-                        "type": "GovernanceActionConway",
-                        "description": "New Constitution Governance Action",
-                        "cborHex": hex::encode(&action_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&action_env)?)?;
+                    let description = "Update to the Constitution or policy proposal";
+                    let file = key_file::envelope_text(PROPOSAL, description, &action_cbor);
+                    std::fs::write(&out_file, file)?;
                     println!("New constitution action written to: {}", out_file.display());
                     Ok(())
                 }
@@ -1116,13 +1017,9 @@ impl GovernanceCmd {
                     enc.str(&anchor_url)?;
                     enc.bytes(&anchor_hash)?;
 
-                    let action_env = serde_json::json!({
-                        "type": "GovernanceActionConway",
-                        "description": "Hard Fork Initiation Governance Action",
-                        "cborHex": hex::encode(&action_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&action_env)?)?;
+                    let description = "Hardfork initiation proposal";
+                    let file = key_file::envelope_text(PROPOSAL, description, &action_cbor);
+                    std::fs::write(&out_file, file)?;
                     println!(
                         "Hard fork initiation action written to: {}",
                         out_file.display()
@@ -1197,13 +1094,9 @@ impl GovernanceCmd {
                     enc.str(&anchor_url)?;
                     enc.bytes(&anchor_hash)?;
 
-                    let action_env = serde_json::json!({
-                        "type": "GovernanceActionConway",
-                        "description": "Protocol Parameters Update Governance Action",
-                        "cborHex": hex::encode(&action_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&action_env)?)?;
+                    let description = "Update protocol parameters proposal";
+                    let file = key_file::envelope_text(PROPOSAL, description, &action_cbor);
+                    std::fs::write(&out_file, file)?;
                     println!(
                         "Protocol parameters update action written to: {}",
                         out_file.display()
@@ -1308,13 +1201,10 @@ impl GovernanceCmd {
                     enc.str(&anchor_url)?;
                     enc.bytes(&anchor_hash)?;
 
-                    let action_env = serde_json::json!({
-                        "type": "GovernanceActionConway",
-                        "description": "Update Committee Governance Action",
-                        "cborHex": hex::encode(&action_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&action_env)?)?;
+                    let description =
+                        "New constitutional committee and/or threshold and/or terms proposal";
+                    let file = key_file::envelope_text(PROPOSAL, description, &action_cbor);
+                    std::fs::write(&out_file, file)?;
                     println!("Update committee action written to: {}", out_file.display());
                     Ok(())
                 }
@@ -1362,13 +1252,9 @@ impl GovernanceCmd {
                     enc.str(&anchor_url)?;
                     enc.bytes(&anchor_hash)?;
 
-                    let action_env = serde_json::json!({
-                        "type": "GovernanceActionConway",
-                        "description": "Treasury Withdrawal Governance Action",
-                        "cborHex": hex::encode(&action_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&action_env)?)?;
+                    let description = "Treasury withdrawal proposal";
+                    let file = key_file::envelope_text(PROPOSAL, description, &action_cbor);
+                    std::fs::write(&out_file, file)?;
                     println!(
                         "Treasury withdrawal action written to: {}",
                         out_file.display()
@@ -1381,262 +1267,11 @@ impl GovernanceCmd {
                     output_yaml,
                     out_file,
                 } => {
-                    if output_yaml {
-                        anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                    }
-                    let content = std::fs::read_to_string(&action_file).map_err(|e| {
-                        anyhow::anyhow!("failed to read '{}': {e}", action_file.display())
-                    })?;
-                    let env: serde_json::Value = serde_json::from_str(&content)?;
-                    let cbor_hex =
-                        env.get("cborHex").and_then(|v| v.as_str()).ok_or_else(|| {
-                            anyhow::anyhow!("missing cborHex in {}", action_file.display())
-                        })?;
-                    let cbor = hex::decode(cbor_hex.trim())?;
-
-                    // ProposalProcedure = array(4)[deposit, return_addr(29),
-                    // gov_action, anchor]. Same shape every `action create-*`
-                    // command above writes. JSON key names for the four
-                    // simplest action types (InfoAction/NoConfidence/
-                    // HardForkInitiation/NewConstitution/UpdateCommittee/
-                    // TreasuryWithdrawals) were captured from a real
-                    // `cardano-cli 11.0.0.0 governance action view` run
-                    // during #1008 and are pinned byte-for-byte in this
-                    // module's tests. ParameterChange's `contents` is NOT a
-                    // live capture — cardano-cli's PParamsUpdate JSON uses
-                    // named fields this project has not indexed here, so it
-                    // is rendered as the raw integer-keyed CBOR map instead
-                    // of fabricated field names (an honest gap rather than a
-                    // confident wrong shape).
-                    let mut decoder = minicbor::Decoder::new(&cbor);
-                    let _ = decoder.array(); // array(4)
-                    let deposit = decoder.u64().unwrap_or(0);
-                    let addr_bytes = decoder.bytes().unwrap_or(&[]).to_vec();
-                    let (network, cred_kind) = if addr_bytes.is_empty() {
-                        ("Testnet", "keyHash")
-                    } else {
-                        let network = if addr_bytes[0] & 0x01 != 0 {
-                            "Mainnet"
-                        } else {
-                            "Testnet"
-                        };
-                        let cred_kind = if addr_bytes[0] & 0x10 != 0 {
-                            "scriptHash"
-                        } else {
-                            "keyHash"
-                        };
-                        (network, cred_kind)
-                    };
-                    let cred_hash = if addr_bytes.len() > 1 {
-                        hex::encode(&addr_bytes[1..])
-                    } else {
-                        String::new()
-                    };
-                    let return_address = serde_json::json!({
-                        "credential": {cred_kind: cred_hash},
-                        "network": network,
-                    });
-
-                    let action_arr_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-                    let action_tag = decoder.u32().unwrap_or(999);
-
-                    let read_prev_action_id = |dec: &mut minicbor::Decoder| -> serde_json::Value {
-                        let pos = dec.position();
-                        if let Ok(Some(2)) = dec.array() {
-                            let tx_id = hex::encode(dec.bytes().unwrap_or(&[]));
-                            let ix = dec.u32().unwrap_or(0);
-                            serde_json::json!({"govActionIx": ix, "txId": tx_id})
-                        } else {
-                            dec.set_position(pos);
-                            dec.skip().ok();
-                            serde_json::Value::Null
-                        }
-                    };
-
-                    let (tag_name, contents): (&str, Option<serde_json::Value>) = match action_tag {
-                        6 => ("InfoAction", None),
-                        3 => {
-                            let prev = read_prev_action_id(&mut decoder);
-                            ("NoConfidence", Some(prev))
-                        }
-                        1 => {
-                            let prev = read_prev_action_id(&mut decoder);
-                            let _ = decoder.array(); // [major, minor]
-                            let major = decoder.u64().unwrap_or(0);
-                            let minor = decoder.u64().unwrap_or(0);
-                            (
-                                "HardForkInitiation",
-                                Some(serde_json::json!([prev, {"major": major, "minor": minor}])),
-                            )
-                        }
-                        5 => {
-                            let prev = read_prev_action_id(&mut decoder);
-                            let _ = decoder.array(); // Constitution [anchor, script?]
-                            let _ = decoder.array(); // anchor [url, hash]
-                            let url = decoder.str().unwrap_or("").to_string();
-                            let dh = hex::encode(decoder.bytes().unwrap_or(&[]));
-                            let script_pos = decoder.position();
-                            let mut constitution = serde_json::json!({
-                                "anchor": {"dataHash": dh, "url": url},
-                            });
-                            if let Ok(script_bytes) = decoder.bytes() {
-                                constitution["script"] =
-                                    serde_json::json!(hex::encode(script_bytes));
-                            } else {
-                                decoder.set_position(script_pos);
-                                decoder.skip().ok(); // null
-                            }
-                            (
-                                "NewConstitution",
-                                Some(serde_json::json!([prev, constitution])),
-                            )
-                        }
-                        4 => {
-                            let prev = read_prev_action_id(&mut decoder);
-                            // Members-to-remove is `tag(258) Set<credential>`
-                            // (confirmed against a real `cardano-cli
-                            // 11.0.0.0` capture — an empty removal set still
-                            // carries the tag, `d90102 80`). Consuming it
-                            // unconditionally is safe: `.tag()` on a
-                            // non-tagged item leaves the decoder position
-                            // unchanged, same pattern already used below for
-                            // `added`'s per-credential array and the
-                            // threshold's `tag(30)`.
-                            let _ = decoder.tag();
-                            let mut removed = Vec::new();
-                            // `encodeSet`: indefinite above 23 elements.
-                            super::query::read_seq(&mut decoder, |decoder| {
-                                let _ = decoder.array(); // credential [type, hash]
-                                let ctype = decoder.u32().unwrap_or(0);
-                                let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                let key = if ctype == 1 { "scriptHash" } else { "keyHash" };
-                                removed.push(serde_json::json!({key: hash}));
-                            });
-                            let mut added = serde_json::Map::new();
-                            super::query::read_map_items(&mut decoder, |decoder| {
-                                let _ = decoder.array(); // credential
-                                let ctype = decoder.u32().unwrap_or(0);
-                                let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                let epoch = decoder.u64().unwrap_or(0);
-                                let label = if ctype == 1 {
-                                    format!("scriptHash-{hash}")
-                                } else {
-                                    format!("keyHash-{hash}")
-                                };
-                                added.insert(label, serde_json::json!(epoch));
-                            });
-                            let _ = decoder.tag(); // tag(30) rational
-                            let _ = decoder.array();
-                            let num = decoder.u64().unwrap_or(0);
-                            let den = decoder.u64().unwrap_or(1);
-                            (
-                                "UpdateCommittee",
-                                Some(serde_json::json!([
-                                    prev,
-                                    removed,
-                                    added,
-                                    {"numerator": num, "denominator": den},
-                                ])),
-                            )
-                        }
-                        2 => {
-                            let mut withdrawals = Vec::new();
-                            super::query::read_map_items(&mut decoder, |decoder| {
-                                let addr = decoder.bytes().unwrap_or(&[]).to_vec();
-                                let amount = decoder.u64().unwrap_or(0);
-                                let (net, kind) = if !addr.is_empty() && addr[0] & 0x10 != 0 {
-                                    (
-                                        if addr[0] & 0x01 != 0 {
-                                            "Mainnet"
-                                        } else {
-                                            "Testnet"
-                                        },
-                                        "scriptHash",
-                                    )
-                                } else if !addr.is_empty() {
-                                    (
-                                        if addr[0] & 0x01 != 0 {
-                                            "Mainnet"
-                                        } else {
-                                            "Testnet"
-                                        },
-                                        "keyHash",
-                                    )
-                                } else {
-                                    ("Testnet", "keyHash")
-                                };
-                                let hash = if addr.len() > 1 {
-                                    hex::encode(&addr[1..])
-                                } else {
-                                    String::new()
-                                };
-                                withdrawals.push(serde_json::json!([
-                                    {"credential": {kind: hash}, "network": net},
-                                    amount,
-                                ]));
-                            });
-                            let policy_pos = decoder.position();
-                            let policy = if let Ok(bytes) = decoder.bytes() {
-                                serde_json::json!(hex::encode(bytes))
-                            } else {
-                                decoder.set_position(policy_pos);
-                                decoder.skip().ok();
-                                serde_json::Value::Null
-                            };
-                            (
-                                "TreasuryWithdrawals",
-                                Some(serde_json::json!([withdrawals, policy])),
-                            )
-                        }
-                        0 => {
-                            let prev = read_prev_action_id(&mut decoder);
-                            // Raw integer-keyed PParamsUpdate map — see the
-                            // doc comment above this match.
-                            let start = decoder.position();
-                            decoder.skip().ok(); // the PParamsUpdate map itself
-                            let end = decoder.position();
-                            let ppu_hex = hex::encode(&cbor[start..end]);
-                            let policy_pos = decoder.position();
-                            let policy = if let Ok(bytes) = decoder.bytes() {
-                                serde_json::json!(hex::encode(bytes))
-                            } else {
-                                decoder.set_position(policy_pos);
-                                decoder.skip().ok();
-                                serde_json::Value::Null
-                            };
-                            (
-                                "ParameterChange",
-                                Some(serde_json::json!([prev, {"cborHex": ppu_hex}, policy])),
-                            )
-                        }
-                        _ => {
-                            anyhow::bail!(
-                                "unknown governance action tag {action_tag} (array len {action_arr_len})"
-                            );
-                        }
-                    };
-
-                    let _ = decoder.array(); // anchor [url, hash]
-                    let anchor_url = decoder.str().unwrap_or("").to_string();
-                    let anchor_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-
-                    let mut gov_action = serde_json::Map::new();
-                    gov_action.insert("tag".to_string(), serde_json::json!(tag_name));
-                    if let Some(c) = contents {
-                        gov_action.insert("contents".to_string(), c);
-                    }
-
-                    let rendered = serde_json::to_string_pretty(&serde_json::json!({
-                        "anchor": {"dataHash": anchor_hash, "url": anchor_url},
-                        "deposit": deposit,
-                        "governance action": gov_action,
-                        "return address": return_address,
-                    }))?;
-                    match out_file {
-                        Some(path) => std::fs::write(&path, &rendered)?,
-                        None => println!("{}", printable_json(&rendered)),
-                    }
-                    Ok(())
+                    let cbor = vote_files::read_proposal(&action_file)?;
+                    let action = tx_view::proposal_view(&cbor, era)
+                        .with_context(|| action_file.display().to_string())?;
+                    let shown = friendly::shown(&action, output_yaml);
+                    friendly::write(&shown, out_file.as_deref())
                 }
             },
             GovernanceSubcommand::Committee { command } => match command {

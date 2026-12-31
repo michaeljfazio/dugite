@@ -478,28 +478,6 @@ fn read_output(out: &TxOut, era: TxEra) -> Result<(ParsedTxOutput, Option<Vec<u8
     Ok((output, embedded))
 }
 
-/// Load a Conway proposal file (text envelope) and return the raw CBOR bytes.
-fn load_proposal_file(path: &Path) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Failed to read proposal file '{}': {e}", path.display()))?;
-    let env: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("Invalid JSON in proposal file '{}': {e}", path.display()))?;
-    let type_str = env["type"].as_str().unwrap_or("");
-    // cardano-cli 11.7 writes proposal files as "Governance proposal".
-    if !type_str.to_ascii_lowercase().contains("proposal") {
-        bail!(
-            "Expected a proposal file but got type '{}' in '{}'",
-            type_str,
-            path.display()
-        );
-    }
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in '{}'", path.display()))?;
-    hex::decode(cbor_hex)
-        .map_err(|e| anyhow::anyhow!("Invalid hex in proposal file '{}': {e}", path.display()))
-}
-
 /// The value of an output, in the ledger's order and without the assets of quantity 0.
 fn output_value(output: &ParsedTxOutput) -> Result<Value> {
     let mut value = Value::lovelace(output.lovelace);
@@ -1917,7 +1895,7 @@ impl TxArgs {
 
         let proposals: Vec<Vec<u8>> = proposal_files
             .iter()
-            .map(|file| load_proposal_file(Path::new(&file.text)))
+            .map(|file| vote_files::read_proposal(Path::new(&file.text)))
             .collect::<Result<_>>()?;
 
         let mut witnesses = ScriptWitnesses::new(within);
