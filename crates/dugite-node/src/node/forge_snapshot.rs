@@ -252,19 +252,27 @@ pub(super) fn rematch_pool(
             // One that was re-decoded is behind the last `tx`, which `order` has passed.
             let _ = reapplied(&earlier, pass, ls, slot, slot_config, false);
         }
-        let judged = pass.reapply(tx, |view, ctx| {
-            dugite_ledger::validation::validate_transaction_with_context(
-                tx,
-                view,
-                &ls.epochs.protocol_params,
-                slot,
-                tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64),
-                Some(slot_config),
-                ctx.clone().of_a_pooled_tx(),
-            )
-            .map_err(PooledTxRefusal::Invalid)
-        });
-        judged.is_ok()
+        let only_a_script_failed = |refusal: &PooledTxRefusal| match refusal {
+            PooledTxRefusal::Invalid(errors) => {
+                dugite_ledger::validation::only_a_script_failed(errors)
+            }
+            _ => false,
+        };
+        let judge = |tx: &Transaction| {
+            pass.reapply(tx, |view, ctx| {
+                dugite_ledger::validation::validate_transaction_with_context(
+                    tx,
+                    view,
+                    &ls.epochs.protocol_params,
+                    slot,
+                    tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64),
+                    Some(slot_config),
+                    ctx.clone().of_a_pooled_tx(),
+                )
+                .map_err(PooledTxRefusal::Invalid)
+            })
+        };
+        dugite_ledger::validation::judge_by_its_scripts(tx, only_a_script_failed, judge).is_ok()
     })
 }
 

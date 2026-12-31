@@ -19,7 +19,7 @@ use dugite_primitives::transaction::ExUnits;
 use dugite_uplc::{term::Term, Program};
 
 use super::forge_snapshot::tests::{block_on, slot_config, with_tip_in_epoch_4};
-use super::forge_snapshot::{forge_snapshot, revalidate_pool_after_rollback};
+use super::forge_snapshot::{forge_snapshot, rematch_pool, revalidate_pool_after_rollback};
 use super::mempool_capacity_tests::*;
 
 const SCRIPT: Shape = Shape {
@@ -305,4 +305,35 @@ async fn a_peers_failing_dijkstra_transaction_is_marked_in_our_block_only() {
     let unspent = |i, tag| ls.utxo.utxo_set.contains(&txin(i, tag));
     assert_eq!((unspent(0, 0x10), unspent(0, 0x11)), (true, false));
     assert_eq!((unspent(1, 0x10), unspent(1, 0x11)), (false, true));
+}
+
+/// After a hard fork the scripts decide again, whoever sent the transaction (`foldApplyTxs`,
+/// ouroboros-consensus 12.0.1 `HardFork/Combinator/Mempool.hs` L205-221). A failing Conway
+/// transaction stays, and what Dijkstra peers get of it has no flag, which their decoder refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failing_transaction_goes_through_the_fork_to_dijkstra() {
+    let dijkstra = Era::Dijkstra.to_era_index() as u16;
+    let p = params();
+    let (f, slot) = node(&p);
+    let (fails, passes) = (failing(0, SCRIPT, &p), tx_bytes(1, SCRIPT, &p));
+    for sent in [&fails, &passes] {
+        assert_eq!(f.submit_n2n(sent).await, TxAdmission::Accepted);
+    }
+    let mut ls = f.validator.ledger.read().await.clone();
+    ls.era = Era::Dijkstra;
+    ls.epochs.protocol_params.protocol_version_major = 12;
+    let _window = f.mempool.begin_sync().await;
+    let config = &f.validator.slot_config;
+    let evicted =
+        tokio::task::block_in_place(|| rematch_pool(&f.mempool, &ls, dijkstra, slot, config));
+    assert_eq!(evicted, 0);
+    for (bytes, is_valid) in [(&fails, false), (&passes, true)] {
+        let pooled = f.mempool.get_tx(&id(bytes)).expect("stays");
+        assert_eq!((pooled.era, pooled.is_valid), (Era::Dijkstra, is_valid));
+        let sent = pooled.raw_cbor.expect("bytes");
+        let read =
+            dugite_serialization::decode_transaction(dijkstra, &sent).expect("a peer reads it");
+        assert_eq!(read.hash, pooled.hash);
+        assert_eq!(sent[0] == 0x83, !is_valid);
+    }
 }

@@ -841,7 +841,7 @@ fn a_hard_fork_re_decodes_and_fully_validates_the_mempool_in_the_new_era() {
     assert_eq!(mempool.get_tx(&readable).unwrap().era, Era::Babbage);
 
     let validated = std::cell::RefCell::new(Vec::new());
-    let validate = |tx: &dugite_primitives::transaction::Transaction| {
+    let validate = |tx: &mut dugite_primitives::transaction::Transaction| {
         validated.borrow_mut().push(tx.hash);
         tx.hash != fails_validation
     };

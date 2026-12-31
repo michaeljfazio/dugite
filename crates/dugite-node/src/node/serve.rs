@@ -1253,7 +1253,10 @@ pub(crate) fn match_tx(
 /// through the new era's `GenTx` (`InjectTxs.hs` `rematchValidatedTxs`), and a re-decoded tx
 /// goes through `ApplyTxs`, i.e. the FULL `applyTx` (`HardFork/Combinator/Mempool.hs`
 /// L198-221), not the cheap reapply. So `validate` (the full admission validation, Phase-2
-/// included) judges each re-decoded tx before its stored object is replaced.
+/// included) judges each re-decoded tx before its stored object is replaced. That is done with
+/// `DoNotIntervene`, whoever sent the tx: `validate` sets the `is_valid` that its scripts give it
+/// in the new era. A Dijkstra tx outside a block has no such flag in its bytes, and one that says
+/// `false` is refused by its decoder, so an invalid tx loses the flag of its old era here.
 ///
 /// Evicted (with dependents): a tx with no raw bytes to re-decode, one the new era's decoder
 /// refuses, and one `validate` refuses. Txs already of the ledger era are never read; when none
@@ -1261,7 +1264,7 @@ pub(crate) fn match_tx(
 pub(crate) fn rematch_mempool_to_ledger_era(
     mempool: &dugite_mempool::Mempool,
     ledger_era: u16,
-    mut validate: impl FnMut(&dugite_primitives::transaction::Transaction) -> bool,
+    mut validate: impl FnMut(&mut dugite_primitives::transaction::Transaction) -> bool,
 ) -> usize {
     let Some(era) = dugite_primitives::era::Era::from_era_index(ledger_era) else {
         return 0;
@@ -1275,10 +1278,24 @@ pub(crate) fn rematch_mempool_to_ledger_era(
         if !mempool.contains(hash) {
             continue; // removed as a dependent of an earlier eviction
         }
-        let replaced = mempool
-            .get_tx_cbor(hash)
+        let bytes = mempool.get_tx(hash).and_then(|old| {
+            if old.is_valid || old.raw_cbor.is_none() {
+                old.raw_cbor
+            } else {
+                dugite_serialization::with_validity(old, true).raw_cbor
+            }
+        });
+        let replaced = bytes
             .and_then(|bytes| dugite_serialization::decode_transaction(ledger_era, &bytes).ok())
-            .is_some_and(|new| validate(&new) && mempool.replace_tx_object(new));
+            .is_some_and(|mut new| {
+                if !validate(&mut new) {
+                    return false;
+                }
+                if !new.is_valid {
+                    new = dugite_serialization::with_validity(new, false);
+                }
+                mempool.replace_tx_object(new)
+            });
         if !replaced {
             mempool.remove_tx_with_reason(hash, dugite_mempool::MempoolRemoveReason::Evicted);
             evicted += 1;
