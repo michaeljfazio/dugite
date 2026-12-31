@@ -88,7 +88,7 @@ fn peer() -> SocketAddr {
 }
 
 /// `[era, #6.24(header)]` of a block `[era + 1, [header, ...]]`, as ChainSync carries it.
-fn wire_header(block: &[u8]) -> Vec<u8> {
+pub(super) fn wire_header(block: &[u8]) -> Vec<u8> {
     let mut d = minicbor::Decoder::new(block);
     d.array().unwrap();
     let era = d.u64().unwrap() - 1;

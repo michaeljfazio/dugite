@@ -1,7 +1,7 @@
 //! What a peer notifies us of (`MiniProtocol/LeiosNotify/Client/State.hs` and
 //! `Client/Announcements/Validation.hs`, ouroboros-consensus 12.0.1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -9,10 +9,11 @@ use dugite_network::error::ProtocolError;
 use dugite_network::protocol::leios_notify::client::NotificationHandler;
 use dugite_network::protocol::leios_notify::Notification;
 use dugite_primitives::hash::{Hash28, Hash32};
-use dugite_primitives::leios::LeiosPoint;
+use dugite_primitives::leios::{LeiosPoint, LeiosVote};
 use dugite_primitives::time::SlotNo;
 use tokio_util::sync::CancellationToken;
 
+use super::votes::{Admitted, Window};
 use super::{Announced, LeiosPeer, ANNOUNCEMENTS_PER_ELECTION};
 use crate::node::early_header::{judge_arrival, wait_for_onset, Arrival};
 use crate::node::header_shadow::Announcement;
@@ -28,9 +29,14 @@ struct Slot {
     announced: Vec<(Hash28, Hash32, Hash32)>,
     bodies: Vec<Hash32>,
     transactions: Vec<Hash32>,
+    /// The headers of these announcements that we could not judge. Haskell notes them and does
+    /// nothing with them.
+    not_judged: Vec<Hash32>,
+    /// The seats whose votes it sent.
+    seats: HashSet<u16>,
 }
 
-pub(super) struct Notified {
+pub(in crate::node) struct Notified {
     peer: Arc<LeiosPeer>,
     slots: BTreeMap<SlotNo, Slot>,
 }
@@ -43,16 +49,30 @@ fn offence(reason: impl Into<String>) -> ProtocolError {
 }
 
 impl Notified {
-    pub(super) fn new(peer: Arc<LeiosPeer>) -> Self {
+    pub(in crate::node) fn new(peer: Arc<LeiosPeer>) -> Self {
         Self {
             peer,
             slots: BTreeMap::new(),
         }
     }
 
+    /// The peer has announced this, and it is not wrong.
+    pub(in crate::node) fn note(
+        &mut self,
+        (pool, header): (Hash28, Hash32),
+        point: LeiosPoint,
+        judged: &Announcement,
+    ) {
+        let slot = self.slots.entry(point.slot).or_default();
+        slot.announced.push((pool, header, point.hash));
+        if *judged != Announcement::Right {
+            slot.not_judged.push(header);
+        }
+    }
+
     async fn announcement(&mut self, header: &[u8]) -> Result<(), ProtocolError> {
         let arrived_at = Utc::now();
-        let net = &self.peer.net;
+        let net = Arc::clone(&self.peer.net);
         let arrived = WireHeader::read(header, 0).map_err(|e| ProtocolError::CborDecode {
             protocol: "LeiosNotify",
             reason: format!("the header of an announcement: {e}"),
@@ -108,10 +128,63 @@ impl Notified {
             return Err(offence(format!("an announcement that is not valid: {why}")));
         }
         self.slots.retain(|slot, _| *slot >= net.last_final());
-        let slot = self.slots.entry(point.slot).or_default();
-        slot.announced.push((pool, hash, point.hash));
         if judged == Announcement::Right {
             net.announced(&announced, header, onset);
+        }
+        self.note((pool, hash), point, &judged);
+        Ok(())
+    }
+
+    /// All votes of a message are judged before the first is passed on.
+    async fn votes(&mut self, votes: Vec<LeiosVote>) -> Result<(), ProtocolError> {
+        let arrived_at = Utc::now();
+        let net = Arc::clone(&self.peer.net);
+        let mut admitted = Vec::with_capacity(votes.len());
+        for vote in votes {
+            let (announcing, seat) = (vote.announcing_block, vote.seat);
+            let found = self.slots.iter_mut().find(|(_, slot)| {
+                let mut announced = slot.announced.iter();
+                announced.any(|(_, header, _)| *header == announcing)
+            });
+            let Some((slot, said)) = found else {
+                return Err(offence(format!(
+                    "a vote for the block {announcing}, which it has not announced"
+                )));
+            };
+            if !said.seats.insert(seat) {
+                return Err(offence(format!(
+                    "a second vote of seat {seat} in slot {}",
+                    slot.0
+                )));
+            }
+            if *slot < net.last_final() {
+                return Err(offence("a vote for a block before our last final block"));
+            }
+            let view = net.shadow.endorser_block_committee(*slot);
+            let (Some((limits, committee)), Some(onset)) = (view, net.onset_of(*slot).await) else {
+                if said.not_judged.contains(&announcing) {
+                    continue;
+                }
+                return Err(offence("a vote for a slot past the range of our forecast"));
+            };
+            let window = Window::of(onset, &limits);
+            let wrong_time = |why| offence(format!("a vote {why}"));
+            window.admits(arrived_at).map_err(wrong_time)?;
+            if committee.len() <= usize::from(seat) {
+                return Err(offence(format!(
+                    "a vote of seat {seat}, which does not exist"
+                )));
+            }
+            admitted.push(Admitted {
+                vote,
+                slot: *slot,
+                window,
+                committee,
+            });
+        }
+        for vote in admitted {
+            let invalid = |why| offence(format!("a vote that is not valid: {why}"));
+            net.add_vote(vote).await.map_err(invalid)?;
         }
         Ok(())
     }
@@ -171,7 +244,7 @@ impl NotificationHandler for Notified {
             Notification::Announcement(header) => self.announcement(&header).await,
             Notification::Body(point, size) => self.body(point, size),
             Notification::Transactions(point) => self.transactions(point),
-            Notification::Votes(_) => Ok(()),
+            Notification::Votes(votes) => self.votes(votes).await,
         }
     }
 }

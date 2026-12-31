@@ -40,7 +40,9 @@ use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 
 use super::substates::ConsensusSubState;
-use super::{next_fork, EpochSnapshots, IssuerView, LedgerState, StakeSnapshot, VersionChange};
+use super::{
+    next_fork, EpochSnapshots, IssuerView, LedgerState, LeiosSeat, StakeSnapshot, VersionChange,
+};
 use crate::eras::common::{compute_epoch_boundary_nonce, fold_header_nonce, EpochNonceMode};
 
 /// The chain's slot arithmetic: genesis constants, the same for every state.
@@ -922,6 +924,8 @@ impl LedgerState {
 struct PoolDistribution {
     pools: HashMap<Hash28, (Hash32, u64)>,
     total_active_stake: u64,
+    /// `llvCommittee`, from the same snapshot. Empty before Dijkstra.
+    leios_committee: Arc<Vec<LeiosSeat>>,
 }
 
 impl PoolDistribution {
@@ -936,6 +940,7 @@ impl PoolDistribution {
                 })
                 .collect(),
             total_active_stake: snapshot.pool_stake.values().map(|s| s.0).sum(),
+            leios_committee: Arc::new(snapshot.leios_committee()),
         }
     }
 
@@ -949,6 +954,7 @@ impl PoolDistribution {
         let stake = ledger.live_pool_stake();
         Self {
             total_active_stake: stake.values().sum(),
+            leios_committee: Arc::default(),
             pools: stake
                 .into_iter()
                 .filter_map(|(id, stake)| {
@@ -998,6 +1004,11 @@ impl EpochHeaderView {
                 pool_stake: *pool_stake,
                 total_active_stake: d.total_active_stake,
             })
+    }
+
+    /// Who votes on the endorser blocks that are announced in the epoch.
+    pub fn leios_committee(&self) -> &Arc<Vec<LeiosSeat>> {
+        &self.pool_distribution.leios_committee
     }
 
     fn of_ledger(

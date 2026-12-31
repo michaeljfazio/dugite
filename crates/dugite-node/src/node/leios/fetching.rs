@@ -15,12 +15,12 @@ use tracing::{debug, info, warn};
 use super::fetch::{Asked, Job};
 use super::{LeiosNet, LeiosPeer};
 
-pub(super) struct Fetching {
+pub(in crate::node) struct Fetching {
     peer: Arc<LeiosPeer>,
 }
 
 impl Fetching {
-    pub(super) fn new(peer: Arc<LeiosPeer>) -> Self {
+    pub(in crate::node) fn new(peer: Arc<LeiosPeer>) -> Self {
         Self { peer }
     }
 
@@ -167,7 +167,7 @@ impl LeiosNet {
         let jobs = Job::split(&references, &missing);
         let (all, left) = (references.len(), missing.len());
         if self.fetch.lock().has_body(point, jobs) {
-            info!(
+            debug!(
                 endorser_block = %point,
                 transactions = all,
                 of_our_mempool = own.len(),
