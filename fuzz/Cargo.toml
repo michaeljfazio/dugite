@@ -194,6 +194,18 @@ test = false
 doc = false
 
 [[bin]]
+name = "fuzz_leios_notify_msg"
+path = "fuzz_targets/leios_notify_msg.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_leios_fetch_msg"
+path = "fuzz_targets/leios_fetch_msg.rs"
+test = false
+doc = false
+
+[[bin]]
 name = "fuzz_keepalive_msg"
 path = "fuzz_targets/keepalive_msg.rs"
 test = false
