@@ -73,7 +73,7 @@ Votes can be cast by DReps, SPOs, or Constitutional Committee members:
 dugite-cli governance vote create \
   --governance-action-tx-id "a1b2c3d4..." \
   --governance-action-index 0 \
-  --vote yes \
+  --yes \
   --drep-verification-key-file drep.vkey \
   --out-file vote.json
 ```
@@ -84,7 +84,7 @@ dugite-cli governance vote create \
 dugite-cli governance vote create \
   --governance-action-tx-id "a1b2c3d4..." \
   --governance-action-index 0 \
-  --vote no \
+  --no \
   --cold-verification-key-file cold.vkey \
   --out-file vote.json
 ```
@@ -95,18 +95,28 @@ dugite-cli governance vote create \
 dugite-cli governance vote create \
   --governance-action-tx-id "a1b2c3d4..." \
   --governance-action-index 0 \
-  --vote yes \
+  --yes \
   --cc-hot-verification-key-file cc-hot.vkey \
   --out-file vote.json
 ```
 
 ### Vote Values
 
-| Value | Description |
+| Option | Description |
 |-------|-------------|
-| `yes` | Vote in favor |
-| `no` | Vote against |
-| `abstain` | Abstain from voting |
+| `--yes` | Vote in favor |
+| `--no` | Vote against |
+| `--abstain` | Abstain from voting |
+
+### Voters
+
+One of these options says who votes:
+
+| Voter | Options |
+|-------|---------|
+| DRep | `--drep-verification-key`, `--drep-verification-key-file`, `--drep-key-hash`, `--drep-script-hash` |
+| Stake pool | `--stake-pool-verification-key`, `--stake-pool-verification-extended-key`, `--cold-verification-key-file`, `--stake-pool-id` |
+| Constitutional committee | `--cc-hot-verification-key`, `--cc-hot-verification-key-file`, `--cc-hot-key-hash`, `--cc-hot-script-hash` |
 
 ### Vote with Anchor
 
@@ -116,14 +126,45 @@ Attach rationale metadata to a vote:
 dugite-cli governance vote create \
   --governance-action-tx-id "a1b2c3d4..." \
   --governance-action-index 0 \
-  --vote yes \
+  --yes \
   --drep-verification-key-file drep.vkey \
   --anchor-url "https://example.com/vote-rationale.json" \
   --anchor-data-hash "e5f6a7b8..." \
   --out-file vote.json
 ```
 
+With `--check-anchor-data-hash`, the text is downloaded and must have this hash.
+
 ## Governance Actions
+
+The commands and their options are those of cardano-cli 12. Every `create-*` command and
+`update-committee` have in common:
+
+| Option | Meaning |
+|--------|---------|
+| `--mainnet` or `--testnet` | The network of the stake addresses in the action |
+| `--governance-action-deposit` | The deposit in lovelace, `govActionDeposit` of the protocol parameters |
+| `--deposit-return-stake-address`, `-verification-key`, `-verification-key-file`, `-key-hash` or `-script-file` | Who gets the deposit back |
+| `--anchor-url`, `--anchor-data-hash` | The text about the proposal, and its hash |
+| `--check-anchor-data` | Download the text and compare the hash |
+
+An `ipfs://` URL is downloaded through the gateway in the environment variable `IPFS_GATEWAY_URI`.
+
+### Old Names
+
+These names of earlier versions still work and are not in the help. A line on stderr gives the new
+name.
+
+| Old | New |
+|-----|-----|
+| `--deposit` | `--governance-action-deposit` |
+| `--return-addr`, which also gave the network | `--deposit-return-stake-address`, with `--mainnet` or `--testnet` |
+| `--vote yes`, `--vote no`, `--vote abstain` | `--yes`, `--no`, `--abstain` |
+| `--add-cc-cold-verification-key-hash HASH,EPOCH` | `--add-cc-cold-verification-key-hash HASH --epoch EPOCH` |
+| `--protocol-parameters-update FILE` | An option for each parameter |
+| `action create-hard-fork-initiation` | `action create-hardfork` |
+| `action create-update-committee` | `action update-committee` |
+| `action hash-anchor-data` | `hash anchor-data` |
 
 ### Info Action
 
@@ -133,8 +174,9 @@ A governance action that carries no on-chain effect (used for signaling):
 dugite-cli governance action create-info \
   --anchor-url "https://example.com/proposal.json" \
   --anchor-data-hash "a1b2c3d4..." \
-  --deposit 100000000000 \
-  --return-addr "stake_test1uq..." \
+  --testnet \
+  --governance-action-deposit 100000000000 \
+  --deposit-return-stake-address "stake_test1uq..." \
   --out-file info-action.json
 ```
 
@@ -146,8 +188,9 @@ Express no confidence in the current constitutional committee:
 dugite-cli governance action create-no-confidence \
   --anchor-url "https://example.com/no-confidence.json" \
   --anchor-data-hash "a1b2c3d4..." \
-  --deposit 100000000000 \
-  --return-addr "stake_test1uq..." \
+  --testnet \
+  --governance-action-deposit 100000000000 \
+  --deposit-return-stake-address "stake_test1uq..." \
   --prev-governance-action-tx-id "d4e5f6a7..." \
   --prev-governance-action-index 0 \
   --out-file no-confidence.json
@@ -161,8 +204,9 @@ Propose a new constitution:
 dugite-cli governance action create-constitution \
   --anchor-url "https://example.com/constitution-proposal.json" \
   --anchor-data-hash "a1b2c3d4..." \
-  --deposit 100000000000 \
-  --return-addr "stake_test1uq..." \
+  --testnet \
+  --governance-action-deposit 100000000000 \
+  --deposit-return-stake-address "stake_test1uq..." \
   --constitution-url "https://example.com/constitution.txt" \
   --constitution-hash "e5f6a7b8..." \
   --constitution-script-hash "b8c9d0e1..." \
@@ -174,11 +218,12 @@ dugite-cli governance action create-constitution \
 Propose a protocol version change:
 
 ```bash
-dugite-cli governance action create-hard-fork-initiation \
+dugite-cli governance action create-hardfork \
   --anchor-url "https://example.com/hardfork.json" \
   --anchor-data-hash "a1b2c3d4..." \
-  --deposit 100000000000 \
-  --return-addr "stake_test1uq..." \
+  --testnet \
+  --governance-action-deposit 100000000000 \
+  --deposit-return-stake-address "stake_test1uq..." \
   --protocol-major-version 10 \
   --protocol-minor-version 0 \
   --out-file hardfork.json
@@ -192,9 +237,12 @@ Propose changes to protocol parameters:
 dugite-cli governance action create-protocol-parameters-update \
   --anchor-url "https://example.com/pp-update.json" \
   --anchor-data-hash "a1b2c3d4..." \
-  --deposit 100000000000 \
-  --return-addr "stake_test1uq..." \
-  --protocol-parameters-update pp-changes.json \
+  --testnet \
+  --governance-action-deposit 100000000000 \
+  --deposit-return-stake-address "stake_test1uq..." \
+  --max-tx-size 16384 \
+  --monetary-expansion 0.003 \
+  --max-tx-execution-units "(10000000000, 14000000)" \
   --prev-governance-action-tx-id "d4e5f6a7..." \
   --prev-governance-action-index 0 \
   --constitution-script-hash "b8c9d0e1..." \
@@ -205,7 +253,12 @@ dugite-cli governance action create-protocol-parameters-update \
 enacted-action chain pointer) and `--constitution-script-hash` (the optional
 guardrail script hash) may be omitted.
 
-The `pp-changes.json` file is an object with the new values of the parameters that change, and no
+There is an option for each parameter; `--help` lists them. The units of `--max-tx-execution-units` and
+its like are `(STEPS, MEMORY)`. The two prices go together, and so do the thresholds of the pools and
+those of the DReps. The parameters of the Dijkstra era need `dijkstra` in front of `governance`.
+
+The changes can also come from a file, with the old option `--protocol-parameters-update pp-changes.json`
+and without the options for single parameters. The file is an object with the new values of the parameters that change, and no
 others. The names and the form of the values are those of `query protocol-parameters`:
 
 ```json
@@ -237,18 +290,22 @@ above, swapped memory and steps, and wrote `govActionLifetime`, `govActionDeposi
 Propose changes to the constitutional committee:
 
 ```bash
-dugite-cli governance action create-update-committee \
+dugite-cli governance action update-committee \
   --anchor-url "https://example.com/committee-update.json" \
   --anchor-data-hash "a1b2c3d4..." \
-  --deposit 100000000000 \
-  --return-addr "stake_test1uq..." \
+  --testnet \
+  --governance-action-deposit 100000000000 \
+  --deposit-return-stake-address "stake_test1uq..." \
   --remove-cc-cold-verification-key-hash "old_member_hash" \
-  --add-cc-cold-verification-key-hash "new_member_hash,500" \
+  --add-cc-cold-verification-key-hash "new_member_hash" \
+  --epoch 500 \
   --threshold "2/3" \
   --out-file committee-update.json
 ```
 
-The `--add-cc-cold-verification-key-hash` uses the format `key_hash,expiry_epoch`.
+`--epoch` is the one in which the term of the added member ends. For more members, repeat the two
+options together. A member can also be given with `-verification-key`, `-verification-key-file` or
+`-script-hash` after `--add-cc-cold` and `--remove-cc-cold`.
 
 ### Treasury Withdrawal
 
@@ -258,12 +315,16 @@ Propose a withdrawal from the treasury:
 dugite-cli governance action create-treasury-withdrawal \
   --anchor-url "https://example.com/withdrawal.json" \
   --anchor-data-hash "a1b2c3d4..." \
-  --deposit 100000000000 \
-  --return-addr "stake_test1uq..." \
+  --testnet \
+  --governance-action-deposit 100000000000 \
+  --deposit-return-stake-address "stake_test1uq..." \
   --funds-receiving-stake-verification-key-file recipient.vkey \
   --transfer 50000000000 \
   --out-file treasury-withdrawal.json
 ```
+
+For more receivers, repeat the two options together. Instead of a key file, a receiver can have
+`-address`, `-verification-key`, `-key-hash` or `-script-file` after `--funds-receiving-stake`.
 
 ## Hash Anchor Data
 
@@ -271,11 +332,11 @@ Compute the Blake2b-256 hash of an anchor data file:
 
 ```bash
 # Binary file
-dugite-cli governance action hash-anchor-data \
+dugite-cli hash anchor-data \
   --file-binary proposal.json
 
 # Text file
-dugite-cli governance action hash-anchor-data \
+dugite-cli hash anchor-data \
   --file-text proposal.txt
 ```
 

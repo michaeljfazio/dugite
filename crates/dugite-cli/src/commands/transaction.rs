@@ -492,7 +492,7 @@ fn output_value(output: &ParsedTxOutput) -> Result<Value> {
 }
 
 /// The number of `--fee`: only digits, as in cardano-cli.
-fn digits(s: &str) -> Result<u64, String> {
+pub(super) fn digits(s: &str) -> Result<u64, String> {
     if !s.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err(format!("'{s}' is not a number of digits only"));
     }

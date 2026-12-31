@@ -379,7 +379,7 @@ constitution, stake and UTxO queries print what cardano-cli 11.7 prints, and a r
 that cannot be read is an error, not a set of default values. `transaction build-raw`
 needs `--fee`; `calculate-min-required-utxo` prints `Coin N`;
 `--calculate-plutus-script-cost` is refused. The `governance action create-*` commands
-take a stake address for `--return-addr`, and no payment address.
+take a stake address for the return of the deposit, and no payment address.
 
 **Pool relays have a port option of their own.** In `dugite-cli stake-pool
 registration-certificate`, write `--pool-relay-ipv4 1.2.3.4 --pool-relay-port 3001` for
@@ -620,8 +620,26 @@ an action with the type `Governance proposal`. It was `GovernanceActionConway`, 
 what cardano-cli 12 prints, the parameters of an update by their names, and refuse a file that is
 damaged or has another type.
 
+**The options of `dugite-cli governance action` and `governance vote` are those of cardano-cli 12.** The
+old names, such as `--deposit`, `--return-addr` and `--vote yes`, still work: scripts need no change, but
+each command prints a line on stderr with the new names. A script that takes any output on stderr for a
+failure has to change to them; [Governance](../cli/governance.md#old-names) has the list. Some values
+are refused that no node takes or that were not used: a second voter in one command, a `+` in front of a
+number, a threshold above 1, a major protocol version above 13, and 0 for `perasHealingFactor`.
+
+Three things differ from cardano-cli on purpose. Execution units above 63 bits are refused, since no
+node takes them. A `--cost-model-file` with an unknown language is refused; cardano-cli leaves that
+language out without a word. And `--add-cc-cold-verification-key` and the other options for a committee
+key take the key in bech32 as well as in hex. The option that cardano-cli 11.7 calls
+`--ref-inputs-cost-per-multi-asset-policy` has the name of version 12,
+`--ref-inputs-cost-per-multi-asset-byte`.
+
 **`dugite-cli transaction txid` prints JSON**, `{"txhash": ...}`, as cardano-cli does. It was the hash
-alone. A script that uses the output needs `--output-text` now.
+alone. A script that uses the plain hash needs `--output-text` now:
+
+```bash
+txid=$(dugite-cli transaction txid --tx-file tx.signed --output-text)
+```
 
 **Four things are refused, as in cardano-cli**: spaces around the number of `--fee`, a vote file
 without a `description`, a `--mint` in which all quantities of a policy are or add up to 0, and a
