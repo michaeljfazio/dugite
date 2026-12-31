@@ -755,6 +755,46 @@ async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
         other => panic!("a Mary tx with key 3: expected a codec failure, got {other:?}"),
     }
 
+    // Only Dijkstra has body key 26 (`account_balance_intervals`): before the hard fork a client
+    // gets WrongEra for such a tx, and the one of a peer is dropped.
+    let dijkstra = Era::Dijkstra.to_era_index();
+    let interval = [
+        &[0xa1, 0x58, 0x1d, 0xe0][..],
+        &[0x33; 28],
+        &[0x82, 0x01, 0xf6],
+    ]
+    .concat();
+    let body = [
+        &[0xa4][..],
+        &readable[2..witnesses],
+        &[0x18, 0x1a],
+        &interval,
+    ]
+    .concat();
+    let dijkstra_tx = [&[0x83][..], &body, &[0xa0, 0xf6]].concat();
+    let tx = dugite_serialization::decode_transaction(dijkstra as u16, &dijkstra_tx)
+        .expect("Dijkstra reads it");
+    match v.validate_tx(dijkstra as u16, &dijkstra_tx) {
+        Err(TxValidationError::HardForkApplyTxErrWrongEra {
+            tx_era_index,
+            ledger_era_index,
+            ..
+        }) => assert_eq!((tx_era_index, ledger_era_index), (7, 6)),
+        other => panic!("a Dijkstra tx: expected WrongEra, got {other:?}"),
+    }
+    let mempool = dugite_mempool::Mempool::new(Default::default());
+    let from_a_peer = crate::node::connection_lifecycle::admit_n2n_tx(
+        "127.0.0.1:3001".parse().unwrap(),
+        dijkstra as u8,
+        *tx.hash.as_bytes(),
+        &dijkstra_tx,
+        &mempool,
+        &h.node.metrics,
+        &v,
+    );
+    assert_eq!(from_a_peer.await, dugite_network::TxAdmission::Rejected);
+    assert!(mempool.is_empty());
+
     // Tagged era 3 (Mary): its decoder refuses a Babbage-shaped tx with an update field.
     for era in [3u16, 8, 200] {
         match v.validate_tx(era, &unreadable) {
