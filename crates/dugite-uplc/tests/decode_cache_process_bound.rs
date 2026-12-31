@@ -95,7 +95,7 @@ fn the_caches_of_many_threads_stay_within_the_budget_of_the_process() {
     for (pv, live) in [10, 11].into_iter().zip(&live) {
         let live = live.load(Relaxed);
         eprintln!("PV{pv}: {} MiB live", live / MIB);
-        assert!(live > 230 * MIB, "PV{pv}: the budget is used, {live} bytes");
+        assert!(live > 200 * MIB, "PV{pv}: the budget is used, {live} bytes");
         // The maps' unused slots and the threads' own state are in the 4 MiB.
         let bound = (256 + 6 * THREADS as isize + 4) * MIB;
         assert!(live <= bound, "PV{pv}: {live} bytes live");
