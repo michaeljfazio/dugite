@@ -574,8 +574,8 @@ async fn a_block_counts_as_ours_once_it_is_validated() {
         let soon = Duration::from_millis(100);
         assert!(tokio::time::timeout(soon, &mut ended).await.is_err());
         us.db.write().await.shown();
-        let ended = tokio::time::timeout(soon, ended).await;
-        ended.expect("it is woken, before it looks again by itself");
+        let ended = futures::poll!(ended);
+        assert!(ended.is_ready(), "it is woken, and does not wait to look");
     }
     assert!(!check.intersects().await);
 }
