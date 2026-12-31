@@ -1655,156 +1655,138 @@ fn compute_pulsed_ratify_state(
     ratify_proposals_impl(epoch, &mut e, &mut c, &mut g)
 }
 
-/// The Conway EPOCH rule's governance step, run once per boundary.
-///
-/// This is deliberately ONE function rather than a reset plus a capture at
-/// each call site. There are two boundary paths in this crate — the per-era
-/// `EraRulesImpl::process_epoch_transition` (production) and the
-/// `#[doc(hidden)]` `LedgerState::process_epoch_transition` (tests) — and
-/// #977's `futurePParams` reset was originally written into the test one
-/// ONLY. Every unit test passed, because the unit tests use that path; the
-/// devnet caught it by diffing against cardano-node across a live boundary.
-/// That is the N-copies trap #985 called out, recurring. Folding both steps
-/// into a single shared function is what makes the drift inexpressible.
-///
-/// Order is load-bearing and matches `Cardano.Ledger.Conway.Rules.Epoch`:
-///
-/// 1. `cgsFuturePParamsL .~ PotentialPParamsUpdate Nothing`, UNCONDITIONALLY
-///    — whatever enacted, the epoch just ended's prediction is discarded
-///    wholesale.
-/// 2. `setFreshDRepPulsingState` — the DRep distribution, the ratification
-///    snapshot, and the frozen pulser result, in that order, each computed
-///    from the state the previous step left. It ends with
-///    `predictFuturePParams` (`Conway/Governance.hs` L496-498), so the boundary
-///    itself leaves the update that its new plan enacts.
-///
-/// The reset must come FIRST: the prediction at the end of step 2 reads the
-/// pulser frozen there, which describes the NEXT boundary, and fills in what the
-/// reset cleared.
-///
-/// # `new_epoch` is Haskell's `eNo`, and it is NOT the epoch that just ended
-///
-/// `Conway.Rules.Epoch.epochTransition` ends with
-/// `setFreshDRepPulsingState eNo stakePoolDistr epochState2`, and NEWEPOCH
-/// reaches EPOCH only when `eNo == succ eL` — so `eNo` is the epoch STARTING
-/// at this boundary. `setFreshDRepPulsingState` stores it as
-/// `dpCurrentEpoch`, and the NEXT boundary's RATIFY runs with
-/// `reCurrentEpoch = dpCurrentEpoch`.
-///
-/// So the pulser must be computed with the epoch the next boundary will
-/// ratify under, not the one just ending. Passing the ending epoch here made
-/// `GetRatifyState` answer from a ratification run one epoch behind — caught
-/// on preview by the #988 detector (`boundary_epoch=743 predicted_at=741`),
-/// not by any test, because both the prediction and the application are
-/// self-consistent in isolation.
-/// Haskell `processDRepUnDelegation` — drop `stake_cred` from whatever DRep it
-/// currently delegates its vote to (`Deleg.hs`).
+/// Haskell `unDelegReDelegDRep` (`Conway/State/VState.hs`): move `stake_cred`
+/// in the DReps' sets of delegators when its delegation goes from `current`
+/// to `new`. `new` is `None` when the account is deregistered.
 ///
 /// ```haskell
-/// unDelegVote vState = \case
-///   DRepCredential dRepCred ->
-///     let removeDelegation dRepState =
-///           dRepState {drepDelegs = Set.delete stakeCred (drepDelegs dRepState)}
-///      in vState & vsDRepsL %~ Map.adjust removeDelegation dRepCred
-///   _ -> vState
+/// unDelegReDelegDRep stakeCred accountState mNewDRep =
+///   fromMaybe (vsDRepsL %~ addNewDelegation) $ do
+///     dRep@(DRepCredential dRepCred) <- accountState ^. dRepDelegationAccountStateL
+///     pure $
+///       if Just dRep == mNewDRep
+///         then id
+///         else
+///           vsDRepsL %~ addNewDelegation . Map.adjust (drepDelegsL %~ Set.delete stakeCred) dRepCred
+///   where
+///     addNewDelegation =
+///       case mNewDRep of
+///         Just (DRepCredential dRepCred) ->
+///           Map.adjust (drepDelegsL %~ Set.insert stakeCred) dRepCred
+///         _ -> id
 /// ```
 ///
-/// `Map.adjust` is a no-op on an absent key, so an unregistered target is
-/// simply skipped, and `Abstain`/`NoConfidence` have no set to leave. Returns
-/// the credential key it removed from, so the #4772 branch below can put it
-/// back — the ONLY reason this reports anything.
-///
-/// Unlike delegation, this has no protocol-version variation: it runs the same
-/// way at every PV, from stake-key deregistration and from the undelegation
-/// half of a re-delegation.
-pub(crate) fn undelegate_vote(
+/// `Map.adjust` does nothing for a DRep that is not registered, and
+/// `Abstain`/`NoConfidence` have no set. A delegation to the DRep the account
+/// already delegates to changes nothing, not even when that DRep does not list
+/// the account.
+fn undeleg_redeleg_drep(
     stake_cred: Hash32,
+    current: Option<&DRep>,
+    new: Option<&DRep>,
     governance: &mut GovernanceState,
-) -> Option<Hash32> {
-    let current = governance.vote_delegations.get(&stake_cred)?;
-    let key = current.credential_hash32()?;
-    let drep = governance.dreps.get_mut(&key)?;
-    // Report the key ONLY when an entry was actually removed.
-    //
-    // Upstream's `preserveIncorrectDelegation` branch restores the whole
-    // pre-undelegation `vsDReps` map, so it restores exactly what the removal
-    // took — and if the removal took nothing, it restores nothing. Returning
-    // the key unconditionally made the caller re-insert a credential that had
-    // never been in the set.
-    //
-    // Reachable at PV9, where delegating to an UNREGISTERED DRep is legal
-    // (`Deleg.hs` skips `DelegateeDRepNotRegisteredDELEG` during
-    // `hardforkConwayBootstrapPhase`): delegate s→X while X is unregistered
-    // (forward set, no reverse entry), register X (`drepDelegs = mempty`), then
-    // re-delegate s→Y. Upstream leaves `X.delegs` empty; without this check
-    // dugite would put s in it, and X's later deregistration would then destroy
-    // s's delegation to Y.
-    drep.delegs.remove(&stake_cred).map(|_| key)
+) {
+    let current_key = current.and_then(|drep| drep.credential_hash32());
+    if current_key.is_some() && current == new {
+        return;
+    }
+    if let Some(drep) = current_key.and_then(|key| governance.dreps.get_mut(&key)) {
+        drep.delegs.remove(&stake_cred);
+    }
+    add_drep_delegator(stake_cred, new, governance);
 }
 
-/// Haskell `processDelegationInternal`'s `delegVote` — record a vote
-/// delegation on BOTH sides of the index (`Deleg.hs`).
+/// `Map.adjust (drepDelegsL %~ Set.insert stakeCred) dRepCred`: list
+/// `stake_cred` with `drep` if that is a registered DRep credential.
+fn add_drep_delegator(stake_cred: Hash32, drep: Option<&DRep>, governance: &mut GovernanceState) {
+    let key = drep.and_then(|drep| drep.credential_hash32());
+    if let Some(drep) = key.and_then(|key| governance.dreps.get_mut(&key)) {
+        drep.delegs.insert(stake_cred);
+    }
+}
+
+/// The DRep side of an account's deregistration: `ConwayUnRegCert` runs
+/// `unDelegReDelegDRep stakeCred accountState Nothing` (`Rules/Deleg.hs`), so
+/// the DRep the account delegates to now stops listing it. A DRep that still
+/// lists it from an earlier delegation (see [`delegate_vote`]) keeps doing so.
+///
+/// The same at every protocol version. Call it before removing the account's
+/// entry in `vote_delegations`: the DRep is found through that entry.
+pub(crate) fn undelegate_vote(stake_cred: Hash32, governance: &mut GovernanceState) {
+    let current = governance.vote_delegations.get(&stake_cred).cloned();
+    undeleg_redeleg_drep(stake_cred, current.as_ref(), None, governance);
+}
+
+/// Haskell `processDelegationInternal`'s `delegVote` (`Rules/Deleg.hs`, the
+/// same text in cardano-ledger-conway 1.24 and 1.25, cardano-node 11.2.4 and
+/// 12.0.1): record a vote delegation in the account and in the DReps' sets of
+/// delegators.
 ///
 /// ```haskell
 /// delegVote dRep cState =
-///   let cState' = processDRepUnDelegation stakeCred mCurDelegatee cState
-///                   & certDStateL . accountsL
-///                     %~ adjustAccountState (dRepDelegationAccountStateL ?~ dRep) stakeCred
-///       dReps
-///         | preserveIncorrectDelegation = cState  ^. certVStateL . vsDRepsL
-///         | otherwise                   = cState' ^. certVStateL . vsDRepsL
-///    in case dRep of
-///         DRepCredential targetDRep
-///           | Just dRepState <- Map.lookup targetDRep dReps ->
-///               let dRepState' = dRepState {drepDelegs = Set.insert stakeCred (drepDelegs dRepState)}
-///                in cState' & certVStateL . vsDRepsL .~ Map.insert targetDRep dRepState' dReps
-///         _ -> cState'
+///   let handleReverseDelegation =
+///         case dRepToCred dRep of
+///           Just dRepCred
+///             | isNothing mAccountState || preserveIncorrectDelegation ->
+///                 certVStateL . vsDRepsL
+///                   %~ Map.adjust (drepDelegsL %~ Set.insert stakeCred) dRepCred
+///           _
+///             | Just accountState <- mAccountState ->
+///                 certVStateL %~ unDelegReDelegDRep stakeCred accountState (Just dRep)
+///             | otherwise -> id
+///    in cState
+///         & certDStateL . accountsL
+///           %~ adjustAccountState (dRepDelegationAccountStateL ?~ dRep) stakeCred
+///         & handleReverseDelegation
 /// ```
 ///
-/// # The #4772 branch, reproduced deliberately
+/// `preserve_incorrect_delegation` is `pvMajor pv < natVersion @10` for every
+/// certificate and `False` for the delegations of the Conway genesis.
 ///
-/// `preserve_incorrect_delegation` is `pv_major < 10`. Read the Haskell
-/// carefully: on the matching branch the ENTIRE `dReps` map is written back
-/// over `cState'`. Below PV10 that map is the one captured BEFORE the
-/// undelegation, so re-delegating from X to a REGISTERED Y silently restores
-/// the delegator into X's set. X's eventual deregistration then clears a
-/// delegation that has long since moved to Y.
+/// # Below protocol version 10
 ///
-/// It is a real upstream bug, `Deleg.hs` names it in a comment, and it is
-/// consensus-visible — so it is reproduced rather than corrected. Note the
-/// asymmetry the `_ -> cState'` fallthrough creates: when the new target is
-/// unregistered, `Abstain` or `NoConfidence`, no write-back happens and the
-/// undelegation SURVIVES even at PV9.
+/// A delegation to a DRep credential ONLY adds the account to that DRep's
+/// set. Nothing is removed from the set of the DRep the account delegated to
+/// before, whether the new DRep is registered or not (for an unregistered one
+/// the `Map.adjust` does nothing at all). The previous DRep's deregistration
+/// then clears the account's delegation although it has moved on. Upstream
+/// keeps this on purpose (cardano-ledger issue 4772), and it decides who
+/// delegates to whom, so it is kept here too.
+///
+/// A delegation to `Abstain` or `NoConfidence` takes the other branch at every
+/// version and does remove the account from its previous DRep's set.
+///
+/// # An account that is being registered
+///
+/// `mAccountState` is `Nothing` for `ConwayRegDelegCert`. The account has no
+/// entry in `vote_delegations` then, so "no previous delegation" below gives
+/// the same result as upstream's `isNothing mAccountState` branch: add to the
+/// new DRep's set and nothing else.
+///
+/// # Older cardano-ledger
+///
+/// cardano-ledger-conway 1.20 and earlier computed the PV9 case differently:
+/// they removed the account from the previous DRep's set and then, only if
+/// the new DRep was REGISTERED, wrote back the DReps as they were before the
+/// removal. For a registered new DRep the two versions agree. For an
+/// unregistered new DRep credential the old one removed the account from the
+/// previous DRep's set and the current one does not. This function followed
+/// the old text until a replay of preview showed the difference in one
+/// account; a ledger state written by such an old node can differ from a
+/// replay by a current node in the same way.
 pub(crate) fn delegate_vote(
     preserve_incorrect_delegation: bool,
     stake_cred: Hash32,
     new_drep: &DRep,
     governance: &mut GovernanceState,
 ) {
-    let previous = undelegate_vote(stake_cred, governance);
-    governance
+    let previous = governance
         .vote_delegations
         .insert(stake_cred, new_drep.clone());
-
-    let Some(target) = new_drep.credential_hash32() else {
-        // `Abstain` / `NoConfidence`: no set to join, and the `_` branch keeps
-        // the undelegation.
-        return;
-    };
-    let Some(drep) = governance.dreps.get_mut(&target) else {
-        // Unregistered target — also the `_` branch.
-        return;
-    };
-    drep.delegs.insert(stake_cred);
-
-    if preserve_incorrect_delegation {
-        if let Some(prev) = previous {
-            if prev != target {
-                if let Some(old) = governance.dreps.get_mut(&prev) {
-                    old.delegs.insert(stake_cred);
-                }
-            }
-        }
+    if preserve_incorrect_delegation && new_drep.credential_hash32().is_some() {
+        add_drep_delegator(stake_cred, Some(new_drep), governance);
+    } else {
+        undeleg_redeleg_drep(stake_cred, previous.as_ref(), Some(new_drep), governance);
     }
 }
 
@@ -1848,6 +1830,48 @@ pub(crate) fn update_drep_delegations(gov: &mut GovernanceState) {
     }
 }
 
+/// The Conway EPOCH rule's governance step, run once per boundary.
+///
+/// This is deliberately ONE function rather than a reset plus a capture at
+/// each call site. There are two boundary paths in this crate — the per-era
+/// `EraRulesImpl::process_epoch_transition` (production) and the
+/// `#[doc(hidden)]` `LedgerState::process_epoch_transition` (tests) — and
+/// #977's `futurePParams` reset was originally written into the test one
+/// ONLY. Every unit test passed, because the unit tests use that path; the
+/// devnet caught it by diffing against cardano-node across a live boundary.
+/// That is the N-copies trap #985 called out, recurring. Folding both steps
+/// into a single shared function is what makes the drift inexpressible.
+///
+/// Order is load-bearing and matches `Cardano.Ledger.Conway.Rules.Epoch`:
+///
+/// 1. `cgsFuturePParamsL .~ PotentialPParamsUpdate Nothing`, UNCONDITIONALLY
+///    — whatever enacted, the epoch just ended's prediction is discarded
+///    wholesale.
+/// 2. `setFreshDRepPulsingState` — the DRep distribution, the ratification
+///    snapshot, and the frozen pulser result, in that order, each computed
+///    from the state the previous step left. It ends with
+///    `predictFuturePParams` (`Conway/Governance.hs` L496-498), so the boundary
+///    itself leaves the update that its new plan enacts.
+///
+/// The reset must come FIRST: the prediction at the end of step 2 reads the
+/// pulser frozen there, which describes the NEXT boundary, and fills in what the
+/// reset cleared.
+///
+/// # `new_epoch` is Haskell's `eNo`, and it is NOT the epoch that just ended
+///
+/// `Conway.Rules.Epoch.epochTransition` ends with
+/// `setFreshDRepPulsingState eNo stakePoolDistr epochState2`, and NEWEPOCH
+/// reaches EPOCH only when `eNo == succ eL` — so `eNo` is the epoch STARTING
+/// at this boundary. `setFreshDRepPulsingState` stores it as
+/// `dpCurrentEpoch`, and the NEXT boundary's RATIFY runs with
+/// `reCurrentEpoch = dpCurrentEpoch`.
+///
+/// So the pulser must be computed with the epoch the next boundary will
+/// ratify under, not the one just ending. Passing the ending epoch here made
+/// `GetRatifyState` answer from a ratification run one epoch behind — caught
+/// on preview by the #988 detector (`boundary_epoch=743 predicted_at=741`),
+/// not by any test, because both the prediction and the application are
+/// self-consistent in isolation.
 pub(crate) fn epoch_boundary_governance_step(
     new_epoch: EpochNo,
     epochs: &EpochSubState,
@@ -8277,7 +8301,7 @@ mod tests {
             },
         );
 
-        // PV10 semantics: no #4772 preservation in play here.
+        // PV10 semantics.
         delegate_vote(false, staker, &DRep::KeyHash(drep_key), gov);
         assert_eq!(
             gov.dreps[&drep_key].delegs.len(),
@@ -8321,13 +8345,13 @@ mod tests {
         );
     }
 
-    /// Ledger #4772, reproduced bug-for-bug: below PV10 a re-delegation to a
-    /// REGISTERED DRep leaves the delegator in the OLD DRep's set.
+    /// Below PV10 a re-delegation to another registered DRep leaves the
+    /// delegator in the OLD DRep's set (cardano-ledger issue 4772).
     ///
-    /// Upstream writes the whole pre-undelegation `vsDReps` map back, undoing
-    /// the removal. It is a real upstream bug and consensus-visible, so
-    /// "correcting" it would itself be the divergence. From PV10 the removal
-    /// stands — the same input, two answers, which is why this drives both.
+    /// Upstream only adds to the new DRep's set there. It is a real upstream
+    /// bug and consensus-visible, so "correcting" it would itself be the
+    /// divergence. From PV10 the account is removed from the old set: the same
+    /// input, two answers, which is why this drives both.
     #[test]
     fn pv9_preserves_the_stale_delegation_and_pv10_does_not() {
         for (pv_below_10, old_should_retain) in [(true, true), (false, false)] {
@@ -8371,12 +8395,13 @@ mod tests {
         }
     }
 
-    /// The `_ -> cState'` fallthrough: when the new target is not a registered
-    /// credential DRep, no write-back happens, so the undelegation SURVIVES
-    /// even below PV10. Without this the PV9 branch would look like
-    /// "never remove", which is the wrong rule and would diverge the other way.
+    /// A delegation to `Abstain` or `NoConfidence` goes through
+    /// `unDelegReDelegDRep` at every version, so the account leaves its
+    /// previous DRep's set even below PV10. Without this the PV9 branch would
+    /// look like "never remove", which is the wrong rule and would diverge the
+    /// other way.
     #[test]
-    fn pv9_undelegation_survives_when_the_new_target_is_not_registered() {
+    fn pv9_delegation_to_a_predefined_drep_leaves_the_previous_set() {
         let mut state = gov_test_state(1, 1);
         let gov = Arc::make_mut(&mut state.gov.governance);
         let staker = Hash32::from_bytes([0x88; 32]);
@@ -8399,30 +8424,32 @@ mod tests {
         delegate_vote(true, staker, &DRep::KeyHash(old), gov);
         assert!(gov.dreps[&old].delegs.contains(&staker));
 
-        // Abstain is not a credential DRep, so upstream takes `_ -> cState'`.
         delegate_vote(true, staker, &DRep::Abstain, gov);
         assert!(
             !gov.dreps[&old].delegs.contains(&staker),
-            "PV9 keeps the removal when the new target has no set to join"
+            "at PV9 a delegation to Abstain removes the account from the old set"
+        );
+
+        delegate_vote(true, staker, &DRep::KeyHash(old), gov);
+        assert!(gov.dreps[&old].delegs.contains(&staker));
+        delegate_vote(true, staker, &DRep::NoConfidence, gov);
+        assert!(
+            !gov.dreps[&old].delegs.contains(&staker),
+            "and so does a delegation to NoConfidence"
         );
     }
 
-    /// The PV9 write-back restores what the removal TOOK — and if the removal
-    /// took nothing, it restores nothing.
-    ///
-    /// Upstream's preserve branch reinstates the whole pre-undelegation
-    /// `vsDReps` map, so a forward delegation with no matching reverse entry
-    /// leaves the old DRep's set untouched. Modelling that as "re-insert
-    /// whenever there was a previous delegation" invents an entry.
+    /// Below PV10 a delegation adds to the NEW DRep's set and touches no
+    /// other: a previous DRep that does not list the account still does not
+    /// list it afterwards.
     ///
     /// The state is reachable only at PV9, where delegating to an UNREGISTERED
     /// DRep is legal (`Deleg.hs` skips `DelegateeDRepNotRegisteredDELEG` in the
     /// bootstrap phase): delegate to X while X is unregistered, register X with
-    /// an empty set, then re-delegate away. Left wrong, X's later
-    /// deregistration destroys a delegation it never held — which is #1084's
-    /// own failure mode, re-created by its fix.
+    /// an empty set, then re-delegate away. Were X to gain the account here,
+    /// X's later deregistration would destroy a delegation it never held.
     #[test]
-    fn pv9_write_back_does_not_invent_a_delegation_the_removal_never_took() {
+    fn pv9_delegation_adds_nothing_to_a_previous_drep_that_did_not_list_the_account() {
         let mut state = gov_test_state(1, 1);
         let gov = Arc::make_mut(&mut state.gov.governance);
         let staker = Hash32::from_bytes([0x88; 32]);
@@ -8454,8 +8481,7 @@ mod tests {
         }
         assert!(gov.dreps[&x_key].delegs.is_empty());
 
-        // Re-delegate to Y. Upstream's removal is a no-op, so the write-back
-        // restores an EMPTY set.
+        // Re-delegate to Y. Only Y's set changes.
         delegate_vote(true, staker, &DRep::KeyHash(y_key), gov);
 
         assert!(
@@ -8464,9 +8490,116 @@ mod tests {
         );
         assert!(
             gov.dreps[&x_key].delegs.is_empty(),
-            "X must stay empty — it never held this delegator, so there is \
-             nothing for the PV9 write-back to restore"
+            "X must stay empty: it never listed this delegator"
         );
+    }
+
+    /// Below version 10 a delegation to a DRep credential never removes the
+    /// account from its previous DRep's set, registered target or not.
+    ///
+    /// `processDelegationInternal` only does
+    /// `Map.adjust (drepDelegsL %~ Set.insert stakeCred) dRepCred` on that
+    /// branch, which is nothing at all for an unregistered `dRepCred`. The
+    /// previous DRep goes on listing the account, and its deregistration then
+    /// clears a delegation that has moved on.
+    #[test]
+    fn pv9_delegation_to_an_unregistered_drep_leaves_the_previous_set_alone() {
+        let mut state = gov_test_state(1, 1);
+        let gov = Arc::make_mut(&mut state.gov.governance);
+        let staker = Hash32::from_bytes([0x88; 32]);
+
+        let cred = Credential::VerificationKey(Hash28::from_bytes([0x01; 28]));
+        let old = cred.to_typed_hash32();
+        gov.dreps.insert(
+            old,
+            DRepRegistration {
+                credential: cred,
+                deposit: Lovelace(500_000_000),
+                anchor: None,
+                registered_epoch: EpochNo(0),
+                drep_expiry: EpochNo(100),
+                active: true,
+                delegs: Default::default(),
+            },
+        );
+        let unregistered =
+            Credential::VerificationKey(Hash28::from_bytes([0x02; 28])).to_typed_hash32();
+
+        delegate_vote(true, staker, &DRep::KeyHash(old), gov);
+        delegate_vote(true, staker, &DRep::KeyHash(unregistered), gov);
+
+        assert_eq!(
+            gov.vote_delegations.get(&staker),
+            Some(&DRep::KeyHash(unregistered))
+        );
+        assert!(
+            gov.dreps[&old].delegs.contains(&staker),
+            "the previous DRep still lists the account"
+        );
+
+        // From version 10 the same step removes it. (An unregistered target is
+        // refused by the DELEG rule there; the state function does not care.)
+        let mut state = gov_test_state(1, 1);
+        let gov = Arc::make_mut(&mut state.gov.governance);
+        let cred = Credential::VerificationKey(Hash28::from_bytes([0x01; 28]));
+        gov.dreps.insert(
+            old,
+            DRepRegistration {
+                credential: cred,
+                deposit: Lovelace(500_000_000),
+                anchor: None,
+                registered_epoch: EpochNo(0),
+                drep_expiry: EpochNo(100),
+                active: true,
+                delegs: Default::default(),
+            },
+        );
+        delegate_vote(false, staker, &DRep::KeyHash(old), gov);
+        delegate_vote(false, staker, &DRep::KeyHash(unregistered), gov);
+        assert!(!gov.dreps[&old].delegs.contains(&staker));
+    }
+
+    /// From version 10, delegating to the DRep the account already delegates
+    /// to changes no set (`unDelegReDelegDRep`: `if Just dRep == mNewDRep then
+    /// id`). Below version 10 the same certificate adds the account.
+    ///
+    /// The two differ only when the DRep does not list the account. That
+    /// happens when the delegation was made before the DRep registered: at
+    /// version 9, or in a Conway genesis that delegates to a DRep it does not
+    /// register.
+    #[test]
+    fn delegating_to_the_same_drep_again_changes_no_set_from_pv10() {
+        for (pv_below_10, listed_afterwards) in [(false, false), (true, true)] {
+            let mut state = gov_test_state(1, 1);
+            let gov = Arc::make_mut(&mut state.gov.governance);
+            let staker = Hash32::from_bytes([0x88; 32]);
+            let cred = Credential::VerificationKey(Hash28::from_bytes([0x01; 28]));
+            let key = cred.to_typed_hash32();
+
+            // Delegated while the DRep was not registered; it registers after.
+            gov.vote_delegations.insert(staker, DRep::KeyHash(key));
+            gov.dreps.insert(
+                key,
+                DRepRegistration {
+                    credential: cred,
+                    deposit: Lovelace(500_000_000),
+                    anchor: None,
+                    registered_epoch: EpochNo(0),
+                    drep_expiry: EpochNo(100),
+                    active: true,
+                    delegs: Default::default(),
+                },
+            );
+
+            delegate_vote(pv_below_10, staker, &DRep::KeyHash(key), gov);
+
+            assert_eq!(
+                gov.dreps[&key].delegs.contains(&staker),
+                listed_afterwards,
+                "pv_below_10={pv_below_10}"
+            );
+            assert_eq!(gov.vote_delegations.get(&staker), Some(&DRep::KeyHash(key)));
+        }
     }
 
     /// `updateDRepDelegations` — the pvMajor-10 hard-fork reconciliation.

@@ -1785,10 +1785,10 @@ pub(crate) fn apply_conway_cert(
                 .saturating_sub(stored_deposit);
             certs.delegations.remove(&key);
             certs.reward_accounts.remove(&key);
-            // `ConwayUnRegCert` runs `processDRepUnDelegation` before dropping
-            // the account, so the DRep this credential delegated to loses it
-            // from `drepDelegs` too. Must precede the forward removal — the
-            // reverse index is found THROUGH the forward entry.
+            // `ConwayUnRegCert` runs `unDelegReDelegDRep stakeCred accountState
+            // Nothing`, so the DRep this credential delegates to loses it from
+            // `drepDelegs` too. Must precede the forward removal — the reverse
+            // index is found THROUGH the forward entry.
             crate::state::governance::undelegate_vote(key, governance);
             governance.vote_delegations.remove(&key);
             certs.script_stake_credentials.remove(&key);
@@ -1871,10 +1871,10 @@ pub(crate) fn apply_conway_cert(
         // Vote delegation: delegate stake credential's vote to a DRep.
         Certificate::VoteDelegation { credential, drep } => {
             let key = credential.to_typed_hash32();
-            // Both directions, and the #4772 quirk below PV10 — see
-            // `delegate_vote`. A bare forward insert leaves the PREVIOUS DRep
-            // still listing this credential, which its deregistration would
-            // then use to clear a delegation that has moved on.
+            // Both directions — see `delegate_vote`. From PV10 the previous
+            // DRep stops listing this credential. Below PV10 it goes on listing
+            // it when the new delegation is to a DRep credential, and its
+            // deregistration then clears a delegation that has moved on.
             crate::state::governance::delegate_vote(pv_major < 10, key, drep, governance);
             debug!("Vote delegated to DRep: {}", key.to_hex());
         }
@@ -1934,8 +1934,8 @@ pub(crate) fn apply_conway_cert(
             certs.total_stake_key_deposits += deposit.0;
             certs.stake_key_deposits.insert(key, deposit.0);
             // Delegate to pool + DRep. `ConwayRegDelegCert` goes through
-            // `processDelegationInternal` too, with no current delegatee to
-            // clean up — the credential is being registered by this very cert.
+            // `processDelegationInternal` too, with no account state
+            // (`Nothing`) — the credential is being registered by this very cert.
             certs.delegations.insert(key, *pool_hash);
             crate::state::governance::delegate_vote(pv_major < 10, key, drep, governance);
             debug!(
@@ -3823,6 +3823,140 @@ mod tests {
         );
     }
 
+    /// The preview testnet sequence that left one account with a different vote
+    /// delegation than cardano-node, with its real credentials and slots.
+    ///
+    /// All of it happened at protocol version 9:
+    ///
+    /// | slot       | certificates                                             |
+    /// |------------|----------------------------------------------------------|
+    /// | 59,974,785 | DRep `fd160e2b` registers                                |
+    /// | 60,996,498 | account `0a047809` registers, delegates to `9b239a50`    |
+    /// |            | (not a DRep yet), then `9b239a50` registers              |
+    /// | 60,996,708 | `9b239a50` deregisters                                   |
+    /// | 60,997,179 | the account delegates to `fd160e2b`                      |
+    /// | 60,998,120 | the account delegates to `9b239a50` (again not a DRep    |
+    /// |            | at that moment), then `9b239a50` registers               |
+    /// | 62,587,542 | `fd160e2b` deregisters                                   |
+    ///
+    /// Below version 10 a delegation to a DRep credential only adds to the new
+    /// DRep's set, and adding to an unregistered DRep does nothing. So after
+    /// slot 60,998,120 `fd160e2b` still lists the account, and when `fd160e2b`
+    /// leaves, the account's delegation, by now to `9b239a50`, is cleared.
+    /// cardano-node 12.0.1, replaying preview, holds no vote delegation for this
+    /// account (11.2.4 has the same rule text); the account sends no later
+    /// certificate.
+    #[test]
+    fn preview_account_0a047809_loses_its_delegation_when_drep_fd160e2b_leaves() {
+        let rules = ConwayRules::new();
+        let params = ProtocolParameters::mainnet_defaults();
+        let ctx = make_conway_ctx(&params);
+
+        let mut utxo = make_utxo_sub(vec![]);
+        let mut certs = make_cert_sub();
+        let mut gov = make_gov_sub();
+        let mut epochs = make_epoch_sub();
+        epochs.protocol_params.protocol_version_major = 9;
+
+        let key_cred = |hex: &str| Credential::VerificationKey(Hash28::from_hex(hex).unwrap());
+        let account = key_cred("0a0478096d694283fcb7ce9f7af1c4f37d3ce7741ec1722160bc7087");
+        let drep_9b = key_cred("9b239a50a537c0e366ffe6e0577ef462cd80be375e8f1c654771e3c2");
+        let drep_fd = key_cred("fd160e2bc2c49423f164c4d2d65693ac0607932685dd6384797f2a98");
+        let account_key = account.to_typed_hash32();
+        let key_9b = drep_9b.to_typed_hash32();
+        let key_fd = drep_fd.to_typed_hash32();
+
+        let reg_drep = |credential: &Credential| Certificate::RegDRep {
+            credential: credential.clone(),
+            deposit: Lovelace(500_000_000),
+            anchor: None,
+        };
+        let unreg_drep = |credential: &Credential| Certificate::UnregDRep {
+            credential: credential.clone(),
+            refund: Lovelace(500_000_000),
+        };
+        let delegate = |drep: Hash32| Certificate::VoteDelegation {
+            credential: account.clone(),
+            drep: DRep::KeyHash(drep),
+        };
+
+        let txs: Vec<Vec<Certificate>> = vec![
+            // Slot 59,974,785.
+            vec![reg_drep(&drep_fd)],
+            // Slot 60,996,498.
+            vec![
+                Certificate::ConwayStakeRegistration {
+                    credential: account.clone(),
+                    deposit: Lovelace(2_000_000),
+                },
+                delegate(key_9b),
+                reg_drep(&drep_9b),
+            ],
+            // Slot 60,996,708.
+            vec![unreg_drep(&drep_9b)],
+            // Slot 60,997,179.
+            vec![delegate(key_fd)],
+            // Slot 60,998,120.
+            vec![delegate(key_9b), reg_drep(&drep_9b)],
+        ];
+        let mut apply = |n: u8,
+                         certificates: Vec<Certificate>,
+                         certs: &mut CertSubState,
+                         gov: &mut GovSubState,
+                         epochs: &mut EpochSubState| {
+            let mut tx = make_tx(n, vec![], vec![], 0);
+            tx.body.certificates = certificates;
+            rules
+                .apply_valid_tx(
+                    &tx,
+                    BlockValidationMode::ApplyOnly,
+                    &ctx,
+                    &mut utxo,
+                    certs,
+                    gov,
+                    epochs,
+                )
+                .expect("the certificates apply");
+        };
+        for (n, certificates) in txs.into_iter().enumerate() {
+            apply(n as u8 + 1, certificates, &mut certs, &mut gov, &mut epochs);
+        }
+
+        assert_eq!(
+            gov.governance.vote_delegations.get(&account_key),
+            Some(&DRep::KeyHash(key_9b)),
+            "before fd160e2b leaves, the account delegates to 9b239a50"
+        );
+        assert!(
+            gov.governance.dreps[&key_9b].delegs.is_empty(),
+            "9b239a50 registered after the delegation, so it lists nobody"
+        );
+        assert!(
+            gov.governance.dreps[&key_fd].delegs.contains(&account_key),
+            "fd160e2b still lists the account: below version 10 a delegation \
+             to a DRep credential removes nothing from the previous DRep"
+        );
+
+        // Slot 62,587,542.
+        apply(
+            0x10,
+            vec![unreg_drep(&drep_fd)],
+            &mut certs,
+            &mut gov,
+            &mut epochs,
+        );
+        assert!(
+            !gov.governance.vote_delegations.contains_key(&account_key),
+            "fd160e2b listed the account, so its deregistration clears the \
+             account's delegation, as in cardano-node"
+        );
+
+        // The clean-up at the change to version 10 does not bring it back.
+        crate::state::governance::update_drep_delegations(Arc::make_mut(&mut gov.governance));
+        assert!(!gov.governance.vote_delegations.contains_key(&account_key));
+        assert!(gov.governance.dreps[&key_9b].delegs.is_empty());
+    }
+
     /// The LEGACY deregistration route must clear the reverse index too.
     ///
     /// Conway's decoder maps legacy wire indices 0-2 onto the Shelley shape and
@@ -3918,7 +4052,7 @@ mod tests {
         );
         assert!(
             !gov.governance.dreps[&x_key].delegs.contains(&staker_key),
-            "the legacy route must run processDRepUnDelegation — leaving the \
+            "the legacy route must run unDelegReDelegDRep — leaving the \
              stale entry is what lets the wipe destroy an unrelated delegation"
         );
 
