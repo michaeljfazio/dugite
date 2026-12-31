@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
 use dugite_crypto::kes::KesHotKey;
 use dugite_crypto::keys::TextEnvelope;
-use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
+use dugite_primitives::block::{
+    Block, BlockHeader, DijkstraBlockCerts, OperationalCert, ProtocolVersion, VrfOutput,
+};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
@@ -319,6 +321,9 @@ fn wrap_cbor(data: &[u8]) -> Vec<u8> {
 pub struct BlockProducerConfig {
     /// Protocol version to stamp on forged blocks
     pub protocol_version: ProtocolVersion,
+    /// The lowest protocol version that the header may name
+    /// (`LedgerState::oldest_header_major_after_tick`). A block that names less is not signed.
+    pub oldest_header_major: u64,
     /// `maxBlockBodySize` of the ledger ticked to the slot. A larger block is not signed.
     pub max_block_body_size: u64,
     /// Current era for the forged block
@@ -348,6 +353,7 @@ impl Default for BlockProducerConfig {
                 major: 11,
                 minor: 0,
             },
+            oldest_header_major: 0,
             max_block_body_size: 90112,
             era: Era::Conway,
             slots_per_kes_period: 129600,
@@ -374,10 +380,13 @@ pub fn forge_block(
     epoch_nonce: &Hash32,
     transactions: Vec<Transaction>,
 ) -> Result<(Block, Vec<u8>)> {
-    // A Dijkstra block has another header, body and hash than what is built below. Signing one
-    // in the Conway form would use up the slot on a block that every node refuses.
-    if config.era == Era::Dijkstra {
-        anyhow::bail!("forging a Dijkstra block is not supported yet: not signed");
+    if config.protocol_version.major < config.oldest_header_major {
+        anyhow::bail!(
+            "this release supports protocol version {} and the chain is at {}: every node would \
+             refuse the block, so it is not signed. Upgrade dugite",
+            config.protocol_version.major,
+            config.oldest_header_major
+        );
     }
 
     // Generate VRF proof for this slot
@@ -386,9 +395,21 @@ pub fn forge_block(
         dugite_crypto::vrf::generate_vrf_proof(&creds.vrf_skey, &vrf_seed)
             .map_err(|e| anyhow::anyhow!("VRF proof generation failed: {e}"))?;
 
-    // Encode transaction bodies to compute body hash and size
-    let body_hash = dugite_serialization::compute_block_body_hash(&transactions);
-    let body_size = compute_body_size(&transactions);
+    // A Dijkstra block that certifies no endorser block, as cardano-node forges it without a
+    // certificate of the one that the block before announced (`prepareTxRB`,
+    // ouroboros-consensus 12.0.1 `NodeKernel/Forge.hs`), and without a Peras certificate
+    // (`fbPerasCert = Nothing`). Its body is hashed and measured as one piece.
+    let dijkstra = (config.era == Era::Dijkstra).then(DijkstraBlockCerts::default);
+    let (body_hash, body_size) = match &dijkstra {
+        Some(certs) => {
+            let body = dugite_serialization::encode_dijkstra_block_body(&transactions, certs);
+            (blake2b_256(&body), body.len() as u64)
+        }
+        None => (
+            dugite_serialization::compute_block_body_hash(&transactions),
+            compute_body_size(&transactions),
+        ),
+    };
     // The selection leaves room for the framing of the block, so this never happens. If it did,
     // every node would refuse the block, and its signature would have used up the slot.
     if body_size > config.max_block_body_size {
@@ -455,6 +476,12 @@ pub fn forge_block(
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         leios: None,
     };
+    // Dijkstra's header also says that the body has no Leios certificate and that no endorser
+    // block is announced.
+    let header = match &dijkstra {
+        Some(_) => dugite_serialization::into_dijkstra_header(header, false, None),
+        None => header,
+    };
 
     // Encode the header body for KES signing: the same function the verifier re-encodes with
     // (`serialize' (pvMajor ..) headerBody`), so signer and verifier cannot drift apart.
@@ -504,8 +531,10 @@ pub fn forge_block(
     // which is a 2-element CBOR array: [header_body_cbor, kes_signature].
     // Using header_body_cbor alone produces a wrong hash that peers cannot
     // verify, causing block rejection and wrong prev_hash in subsequent blocks.
+    // Dijkstra's covers the same two without the CBOR around them, so the era decides.
     let full_header_cbor = dugite_serialization::encode_block_header(&header, &kes_signature);
-    let header_hash = blake2b_256(&full_header_cbor);
+    let header_hash = dugite_serialization::header_hash(config.era, &full_header_cbor)
+        .context("the forged header does not have the form of its era: not signed")?;
 
     // Build the final block with correct header hash
     let mut block = Block {
@@ -516,7 +545,7 @@ pub fn forge_block(
         // dugite never forges a Byron (OBFT) block — forging is Praos/Conway+
         // only.
         byron: None,
-        dijkstra: None,
+        dijkstra: dijkstra.map(Box::new),
     };
     block.header.header_hash = header_hash;
     block.header.kes_signature = kes_signature.clone();
@@ -991,23 +1020,114 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_dijkstra_block_is_not_signed() {
-        let config = BlockProducerConfig {
+    fn dijkstra_config() -> BlockProducerConfig {
+        BlockProducerConfig {
+            protocol_version: ProtocolVersion {
+                major: 12,
+                minor: 0,
+            },
+            oldest_header_major: 12,
             era: Era::Dijkstra,
             ..Default::default()
-        };
-        let refused = forge_block(
-            &make_test_credentials(),
-            &config,
+        }
+    }
+
+    fn forge(config: &BlockProducerConfig, txs: Vec<Transaction>) -> Result<(Block, Vec<u8>)> {
+        let nonce = Hash32::from_bytes([42u8; 32]);
+        let prev = Hash32::from_bytes([7u8; 32]);
+        let creds = make_test_credentials();
+        forge_block(
+            &creds,
+            config,
             SlotNo(1000),
             BlockNo(100),
-            Hash32::ZERO,
-            &Hash32::from_bytes([42u8; 32]),
-            vec![],
+            prev,
+            &nonce,
+            txs,
+        )
+    }
+
+    /// The transactions of blocks that cardano-node 12.0.1 forged on preview, forged again: the
+    /// body is the same to the byte, and so are its hash and its size in the header.
+    #[test]
+    fn a_dijkstra_block_has_the_body_that_cardano_node_makes_of_its_transactions() {
+        let dir = format!(
+            "{}/../dugite-serialization/tests/fixtures/dijkstra",
+            env!("CARGO_MANIFEST_DIR")
         );
-        let error = refused.unwrap_err().to_string();
-        assert!(error.contains("Dijkstra"), "{error}");
+        let mut transactions = 0;
+        for name in ["131760054", "131770082"] {
+            let real = std::fs::read(format!("{dir}/dijkstra_{name}.cbor")).unwrap();
+            let span = dugite_serialization::split_block(&real[2..])
+                .unwrap()
+                .body_span;
+            let body = &real[2..][span];
+            let decoded = dugite_serialization::decode_block(&real).unwrap();
+            let (header, txs) = (decoded.header, decoded.transactions);
+            transactions += txs.len();
+            let (block, cbor) = forge(&dijkstra_config(), txs).unwrap();
+
+            let parts = dugite_serialization::split_block(&cbor[2..]).unwrap();
+            assert_eq!(cbor[..2], [0x82, 8]);
+            assert!(cbor[2..][parts.body_span] == body[..], "{name}");
+            assert_eq!(parts.header.body_hash, header.body_hash, "{name}");
+            assert_eq!(parts.header.body_size, header.body_size, "{name}");
+            assert_eq!(parts.header.header_hash, block.header.header_hash);
+            assert_eq!(parts.certs, Default::default());
+            // The nonce is not in the block: the decoder leaves it out.
+            let mut decoded = dugite_serialization::decode_block(&cbor).unwrap().header;
+            decoded.epoch_nonce = block.header.epoch_nonce;
+            assert_eq!(decoded, block.header, "{name}");
+        }
+        assert!(transactions > 0, "control");
+    }
+
+    #[test]
+    fn a_dijkstra_header_certifies_and_announces_nothing_and_is_signed_whole() {
+        let (block, cbor) = forge(&dijkstra_config(), vec![]).unwrap();
+        let header = dugite_serialization::decode_block(&cbor).unwrap().header;
+        let leios = header.leios.as_ref().unwrap();
+        assert!(!leios.contains_leios_cert);
+        assert_eq!(leios.eb_announcement, None);
+        assert_eq!(header.protocol_version.major, 12);
+        dugite_crypto::kes::kes_verify_bytes(
+            header
+                .operational_cert
+                .hot_vkey
+                .as_slice()
+                .try_into()
+                .unwrap(),
+            0,
+            &header.kes_signature,
+            &leios.body_cbor,
+        )
+        .unwrap();
+        assert_eq!(
+            block.dijkstra.as_deref(),
+            Some(&DijkstraBlockCerts::default())
+        );
+    }
+
+    #[test]
+    fn a_dijkstra_body_over_the_limit_is_not_signed() {
+        let (block, _) = forge(&dijkstra_config(), vec![]).unwrap();
+        let limit = |max_block_body_size| BlockProducerConfig {
+            max_block_body_size,
+            ..dijkstra_config()
+        };
+        assert!(forge(&limit(block.header.body_size), vec![]).is_ok());
+        assert!(forge(&limit(block.header.body_size - 1), vec![]).is_err());
+    }
+
+    #[test]
+    fn a_block_that_names_less_than_the_version_of_the_chain_is_not_signed() {
+        let config = BlockProducerConfig {
+            oldest_header_major: 13,
+            ..dijkstra_config()
+        };
+        let error = forge(&config, vec![]).unwrap_err().to_string();
+        assert!(error.contains("supports protocol version 12"), "{error}");
+        assert!(error.contains("the chain is at 13"), "{error}");
     }
 
     #[test]

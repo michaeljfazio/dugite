@@ -14698,6 +14698,7 @@ impl Node {
         // The highest version this software supports, NOT the on-chain ledger version, as
         // cardano-node's `cardanoProtocolVersion`.
         let protocol_version = self.config.node_protocol_version();
+        let oldest_header_major = ls.oldest_header_major_after_tick(next_slot.0);
         // Every node would refuse the block, this one too: mainnet's Conway blocks may name
         // one version above the chain's and no more.
         if let Some(newest) = ls.newest_header_major_after_tick(next_slot.0) {
@@ -14757,6 +14758,7 @@ impl Node {
         );
         let config = crate::forge::BlockProducerConfig {
             protocol_version,
+            oldest_header_major,
             max_block_body_size,
             era: current_era,
             slots_per_kes_period: self.consensus.slots_per_kes_period,
