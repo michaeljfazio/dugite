@@ -108,7 +108,12 @@ impl LeiosNet {
                 _ = prune.tick() => {
                     self.log.prune(Utc::now());
                     self.votes.prune(Utc::now());
-                    let tip = self.chain_db.read().await.get_immutable_tip_point();
+                    let db = self.chain_db.read().await;
+                    let (tip, awaited) = (db.get_immutable_tip_point(), db.awaited_endorser_blocks());
+                    drop(db);
+                    for point in awaited {
+                        self.certified(point);
+                    }
                     let slot = tip.and_then(|tip| tip.slot()).unwrap_or(SlotNo(0));
                     if self.last_final.swap(slot.0, Ordering::Relaxed) == slot.0 {
                         continue;
@@ -163,7 +168,7 @@ impl LeiosNet {
         summary.slot_to_wallclock(slot, &times.system_start).ok()
     }
 
-    /// Chain selection has a block with a valid certificate for this endorser block, and waits.
+    /// A stored block certifies this endorser block, and is not selected before we have it.
     pub(crate) fn certified(&self, point: LeiosPoint) {
         let complete = self.store.is_complete(point);
         self.fetch.lock().certified(point, complete);

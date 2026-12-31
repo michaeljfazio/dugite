@@ -406,10 +406,14 @@ fn a_block_that_waits_is_stored_and_not_selected() {
     let certifying = CERTIFIED.map(|eb| hashes(eb.1));
     add(&mut db, &chain);
     assert_eq!(db.parked(), HashSet::from(certifying));
+    let awaited = CERTIFIED.map(point);
+    assert_eq!(db.awaited_endorser_blocks(), HashSet::from(awaited));
     assert_eq!(db.get_tip_info().unwrap().0 .0, 40);
     assert!(!db.has_unselected_certifying_block());
     put(&db, &CERTIFIED[..1]);
     assert_eq!(db.parked(), HashSet::from([certifying[1], certifying[2]]));
+    let awaited = [awaited[1], awaited[2]];
+    assert_eq!(db.awaited_endorser_blocks(), HashSet::from(awaited));
     assert!(db.has_unselected_certifying_block());
     drop(db);
     let db = open(dir.path(), &chain);

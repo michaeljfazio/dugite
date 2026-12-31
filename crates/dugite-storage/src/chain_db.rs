@@ -26,7 +26,7 @@ use crate::immutable_validation::{
 };
 use crate::leios_db::{EbStoreError, EndorserBlocks, Finals, InHeader, LeiosDb, Limits};
 use crate::stop::{StopCause, StopState};
-use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
+use crate::volatile_db::{Durability, UnreachablePrune, VolatileBlock, VolatileDB};
 use crate::write_failure::WriteFailure;
 
 // ---------------------------------------------------------------------------
@@ -793,6 +793,14 @@ impl ChainDB {
         let blocks = self.volatile.blocks();
         let parked = blocks.filter(|(_, b)| self.is_parked(&b.prev_hash, b.leios));
         parked.map(|(hash, _)| *hash).collect()
+    }
+
+    /// The endorser blocks that the [`Self::parked`] blocks certify.
+    pub fn awaited_endorser_blocks(&self) -> HashSet<LeiosPoint> {
+        let blocks = self.volatile.blocks();
+        let parked = blocks.filter(|(_, b)| self.is_parked(&b.prev_hash, b.leios));
+        let of_predecessor = |b: &VolatileBlock| self.announced_by(&b.prev_hash).ok().flatten();
+        parked.filter_map(|(_, b)| of_predecessor(b)).collect()
     }
 
     /// Whether a block after `prev` with this in its header waits. It does also if its

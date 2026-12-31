@@ -469,3 +469,33 @@ async fn a_certificate_in_a_header_is_an_offer() {
     let point = LeiosPoint { slot, hash };
     assert!(matches!(requests.try_recv(), Ok(Request::Body(at)) if at == point));
 }
+
+/// Also if no header told us of it, as after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_stored_block_waits_for_is_fetched() {
+    let (mut h, net) = net(100).await;
+    let tip = h.ledger_tip_point().await;
+    let tip = *tip.hash().unwrap();
+    let block = h.next(30, 2, tip, ANNOUNCES).await;
+    let block = h.deliver(&block).await;
+    let (slot, hash) = (block.slot(), Announced::Payments.announcement().hash);
+    let point = LeiosPoint { slot, hash };
+    let (peer, mut requests) = net.start_peer();
+    {
+        let mut fetch = net.fetch.lock();
+        fetch.offer_body(peer.run, point, 9, Some(LIMITS));
+        fetch.decide(|_| Some(LIMITS), None, 0);
+    }
+    assert!(requests.try_recv().is_err(), "control: nobody wants it");
+    let cert = h.next(slot.0 + GAP, 3, *block.hash(), CERTIFIES).await;
+    let cert = h.deliver(&cert).await;
+    assert!(h.is_waiting(&cert).await, "control");
+    let asked = async {
+        tokio::select! {
+            () = Arc::clone(&net).run() => None,
+            asked = requests.recv() => asked,
+        }
+    };
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), asked).await;
+    assert!(matches!(asked, Ok(Some(Request::Body(at))) if at == point));
+}

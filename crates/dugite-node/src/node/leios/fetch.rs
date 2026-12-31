@@ -218,7 +218,7 @@ impl Fetch {
         }
     }
 
-    /// A valid certificate names this endorser block.
+    /// A stored block certifies this endorser block.
     pub(crate) fn certified(&mut self, point: LeiosPoint, complete: bool) {
         if point.slot >= self.oldest {
             self.certified.insert(point);
