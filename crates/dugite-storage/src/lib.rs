@@ -5,6 +5,8 @@ pub mod chain_sel_queue;
 pub(crate) mod chunk_reader;
 pub mod config;
 pub mod db_lock;
+#[cfg(test)]
+mod follower_tests;
 pub mod immutable_db;
 pub mod immutable_validation;
 pub mod import_marker;
@@ -27,7 +29,9 @@ pub mod write_failure;
 #[cfg(test)]
 mod write_failure_tests;
 
-pub use chain_db::{BlocksBack, CertifyingBlock, ChainDB, ChangingChainDb, SharedChainDb};
+pub use chain_db::{
+    BlocksBack, CertifyingBlock, ChainDB, ChainUpdate, ChangingChainDb, SharedChainDb, StoredBlock,
+};
 pub use chain_sel_queue::{
     AddBlockResult, ChainSelHandle, ChainSelMessage, FailedSwitch, InvalidBlockCache, InvalidCause,
 };
@@ -40,5 +44,7 @@ pub use leios_db::{
     Closure, EbStoreError, EndorserBlocks, InMemoryEndorserBlocks, LeiosDb, Progress,
 };
 pub use stop::StopCause;
-pub use volatile_db::{Durability, Shown, SwitchPlan, UnreachablePrune, VolatileDB};
+pub use volatile_db::{
+    Durability, Follower, Followers, Shown, SwitchPlan, UnreachablePrune, VolatileDB,
+};
 pub use write_failure::WriteFailure;
