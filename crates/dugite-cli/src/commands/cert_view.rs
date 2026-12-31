@@ -187,7 +187,7 @@ fn bech32(hrp: &str, data: &[u8]) -> Result<String> {
 
 /// `serialiseAddress` of a reward account: `stake` on mainnet, else
 /// `stake_test`.
-fn reward_account_bech32(ra: &[u8]) -> Result<String> {
+pub(super) fn reward_account_bech32(ra: &[u8]) -> Result<String> {
     if ra.len() != 29 || (ra[0] & 0xe0) != 0xe0 {
         bail!("invalid reward account");
     }
@@ -402,7 +402,8 @@ pub fn pool_params_json(p: &PoolParams) -> Result<Value> {
     Ok(Value::Object(m))
 }
 
-fn render(cbor: &[u8], era: CertEra) -> Result<(String, Value)> {
+/// The certificate as cardano-cli shows it: its name, and what it has.
+pub(super) fn render(cbor: &[u8], era: CertEra) -> Result<(String, Value)> {
     let mut d = Decoder::new(cbor);
     let n = d
         .array()?

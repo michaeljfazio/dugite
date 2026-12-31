@@ -281,6 +281,10 @@ impl Credential {
         format!("{}-{}", self.kind(), self.hash)
     }
 
+    pub(super) fn hash_json(&self) -> Json {
+        string(self.hash.clone())
+    }
+
     pub(super) fn json(&self) -> Json {
         object([(self.kind(), string(self.hash.clone()))])
     }

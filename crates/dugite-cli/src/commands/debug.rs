@@ -4,34 +4,20 @@
 //! and `transaction view`. `log-epoch-state` remains deferred — see
 //! `scripts/validation/cli-surface-known-gaps.txt`.
 //!
-//! # `debug transaction view` replaces a hand-rolled partial decoder
+//! # `debug transaction view`
 //!
-//! dugite-cli's PRE-EXISTING `transaction view` (`transaction.rs`, kept
-//! as-is — it is a documented SUPERSET entry, not this command) is a
-//! ~200-line hand-rolled minicbor walker that counts-but-skips certificates
-//! and withdrawals and dumps Conway governance fields as `Field N: <present>`
-//! instead of decoding them — this project's own recurring N-copies defect
-//! pattern (see #1091's issue body). `debug transaction view` instead reuses
-//! `dugite_serialization::decode::decode_transaction` — the SAME production
-//! decoder the node's own sync/mempool paths use — so every field, including
-//! Conway governance (proposals, votes, treasury donations), decodes for
-//! real. `Transaction` and its nested types already derive `Serialize`, so
-//! the JSON dump is a direct `serde_json::to_value`, not a second hand-built
-//! schema.
-//!
-//! The file is read by the reader of all `transaction` commands (`tx_file.rs`), which also takes
-//! the body files of earlier versions. As cardano-cli 11.7 it also shows Dijkstra transactions,
-//! and none of an era before Conway.
-//!
-//! `--output-yaml` is NOT implemented (bails clearly) — no YAML serializer
-//! is a dependency anywhere in this workspace, and pulling one in for a
-//! single deferred-then-closed CLI flag was judged out of proportion to
-//! this session's scope. `--output-json` (the documented DEFAULT) is fully
-//! implemented.
+//! A Conway transaction is shown as cardano-cli 11.7 shows it (`tx_view.rs`), decoded by the decoder
+//! of the node. The file is read by the reader of all `transaction` commands (`tx_file.rs`), which
+//! also takes the body files of earlier versions. As cardano-cli 11.7 it also shows Dijkstra
+//! transactions, in a form of its own and only as JSON, and none of an era before Conway.
 
+use super::friendly::json_yaml;
+use super::ledger_json;
 use super::min_fee::elements;
 use super::terminal::{printable, printable_json};
 use super::tx_file::Envelope;
+use super::tx_metadata::with_nesting_stack;
+use super::tx_view;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
@@ -88,18 +74,23 @@ enum DebugCertificateSubcommand {
 enum DebugTransactionSubcommand {
     /// Print a transaction.
     View {
+        /// Format transaction view output to JSON (default).
         #[arg(long = "output-json", conflicts_with = "output_yaml")]
         output_json: bool,
+        /// Format transaction view output to YAML.
         #[arg(long = "output-yaml")]
         output_yaml: bool,
+        /// Optional output file. Default is to write to stdout.
         #[arg(long = "out-file", value_name = "FILEPATH")]
         out_file: Option<PathBuf>,
+        /// Input filepath of the transaction, which is shown without its signatures.
         #[arg(
             long = "tx-body-file",
             value_name = "FILEPATH",
             conflicts_with = "tx_file"
         )]
         tx_body_file: Option<PathBuf>,
+        /// Input filepath of the transaction.
         #[arg(long = "tx-file", value_name = "FILEPATH")]
         tx_file: Option<PathBuf>,
     },
@@ -248,8 +239,7 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// The ids of the eras as `decode_transaction` takes them
-const CONWAY: u16 = 6;
+/// The id of the era as `decode_transaction` takes it
 const DIJKSTRA: u16 = 7;
 
 fn cmd_view(
@@ -258,20 +248,23 @@ fn cmd_view(
     tx_body_file: Option<PathBuf>,
     tx_file: Option<PathBuf>,
 ) -> Result<()> {
-    if output_yaml {
-        bail!("--output-yaml is not yet supported by dugite-cli; use --output-json (the default)");
-    }
-
+    // cardano-cli leaves out the signatures of a `--tx-body-file`.
+    let unsigned = tx_body_file.is_some();
     let Some(path) = tx_body_file.or(tx_file) else {
         bail!("pass one of --tx-body-file or --tx-file");
     };
     let file = Envelope::read(&path)?;
-    let (era_id, cbor) = match file.kind.as_str() {
+    let shown = match file.kind.as_str() {
         "Tx DijkstraEra" => {
+            if output_yaml {
+                bail!("--output-yaml is not supported for a Dijkstra transaction");
+            }
             // Also that nothing follows it, which the decoder does not say.
             elements(&file.cbor)
                 .with_context(|| format!("no transaction in {}", path.display()))?;
-            (DIJKSTRA, file.cbor)
+            let tx = dugite_serialization::decode::decode_transaction(DIJKSTRA, &file.cbor)
+                .map_err(|e| anyhow::anyhow!("failed to decode {}: {e}", path.display()))?;
+            serde_json::to_string_pretty(&tx)? + "\n"
         }
         // cardano-cli reads these files and then refuses to show them.
         "TxSignedShelley" | "Tx AllegraEra" | "Tx MaryEra" | "Tx AlonzoEra" | "Tx BabbageEra" => {
@@ -284,17 +277,26 @@ fn cmd_view(
         _ => {
             let tx = file.transaction()?;
             let cbor = if file.is_body() { tx.cbor() } else { file.cbor };
-            (CONWAY, cbor)
+            // Data and scripts can be nested as deep as they like.
+            with_nesting_stack(|| {
+                let json = tx_view::conway(&cbor, unsigned)?;
+                Ok(match output_yaml {
+                    true => json_yaml(&json),
+                    false => ledger_json::pretty(&json),
+                })
+            })?
+            .map_err(|e: anyhow::Error| e.context(path.display().to_string()))?
         }
     };
-    let tx = dugite_serialization::decode::decode_transaction(era_id, &cbor)
-        .map_err(|e| anyhow::anyhow!("failed to decode {}: {e}", path.display()))?;
-    let json = serde_json::to_string_pretty(&tx)?;
-
     match out_file {
-        Some(p) => std::fs::write(p, &json)
+        Some(p) => std::fs::write(p, &shown)
             .map_err(|e| anyhow::anyhow!("failed to write '{}': {e}", p.display()))?,
-        None => println!("{}", printable_json(&json)),
+        None => {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(printable_json(&shown).as_bytes())?;
+            stdout.flush()?;
+        }
     }
     Ok(())
 }
@@ -440,12 +442,6 @@ mod tests {
         assert!(err.to_string().contains("pass one of"));
     }
 
-    #[test]
-    fn view_rejects_output_yaml() {
-        let err = cmd_view(true, None, None, Some(PathBuf::from("/nonexistent"))).unwrap_err();
-        assert!(err.to_string().contains("--output-yaml"));
-    }
-
     /// End-to-end: decode a real Conway tx-body envelope (the shape that
     /// `transaction build-raw --out-file` wrote in earlier versions) and confirm the real fields (inputs/outputs/fee) come
     /// back, not a hand-rolled placeholder.
@@ -465,7 +461,7 @@ mod tests {
             enc.u8(1).unwrap(); // outputs
             enc.array(1).unwrap();
             enc.array(2).unwrap();
-            enc.bytes(&[0x61; 29]).unwrap(); // a fake 29-byte address
+            enc.bytes(&[0x61; 29]).unwrap();
             enc.u64(5_000_000).unwrap();
             enc.u8(2).unwrap(); // fee
             enc.u64(200_000).unwrap();
@@ -483,7 +479,6 @@ mod tests {
         cmd_view(false, Some(&out_path), Some(path), None).unwrap();
         let out_content = std::fs::read_to_string(&out_path).unwrap();
         let decoded: serde_json::Value = serde_json::from_str(&out_content).unwrap();
-        // The real decoded fee must appear — not a "Field 2: <present>" stub.
-        assert_eq!(decoded["body"]["fee"], 200_000);
+        assert_eq!(decoded["fee"], "200000 Lovelace");
     }
 }

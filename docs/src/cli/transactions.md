@@ -317,6 +317,14 @@ Output includes:
 - Fee
 - TTL (if set)
 
+`debug transaction view` shows everything in a Conway transaction, as cardano-cli 11.7 does, in JSON or
+with `--output-yaml` in YAML. With `--tx-body-file` instead of `--tx-file` it leaves out the
+signatures:
+
+```bash
+dugite-cli debug transaction view --tx-file tx.signed
+```
+
 ## Transaction ID
 
 Compute the transaction hash:

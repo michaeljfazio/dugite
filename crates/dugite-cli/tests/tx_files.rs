@@ -175,8 +175,14 @@ fn a_built_transaction_can_be_viewed_with_either_option() {
         serde_json::from_slice::<Value>(&output.stdout).unwrap()
     };
     let transaction = view("--tx-file");
-    assert_eq!(transaction["body"]["fee"], 5);
-    assert_eq!(view("--tx-body-file"), transaction);
+    assert_eq!(transaction["fee"], "5 Lovelace");
+    let mut unsigned = transaction.clone();
+    unsigned
+        .as_object_mut()
+        .unwrap()
+        .remove("witnesses")
+        .unwrap();
+    assert_eq!(view("--tx-body-file"), unsigned);
 }
 
 /// `debug transaction view` makes a whole transaction of a body file of an earlier version.
@@ -412,17 +418,18 @@ fn debug_view_shows_conway_and_dijkstra_only() {
     };
     let three = format!("83{body}a0f6");
     let four = format!("84{body}a0f5f6");
-    for (kind, cbor, era) in [
-        ("Tx ConwayEra", &four, "Conway"),
-        ("Tx ConwayEra", &three, "Conway"),
-        ("Tx DijkstraEra", &three, "Dijkstra"),
+    let conway = json!("5 Lovelace");
+    for (kind, cbor, era, fee, expected) in [
+        ("Tx ConwayEra", &four, "Conway", "/fee", &conway),
+        ("Tx ConwayEra", &three, "Conway", "/fee", &conway),
+        ("Tx DijkstraEra", &three, "Dijkstra", "/body/fee", &json!(5)),
     ] {
         let output = view(kind, cbor);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{kind}: {error}");
         let tx: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(tx["era"], era);
-        assert_eq!(tx["body"]["fee"], 5, "{kind}");
+        assert_eq!(tx.pointer(fee), Some(expected), "{kind}");
         for cbor in [&format!("{cbor}00"), &body] {
             assert!(!view(kind, cbor).status.success(), "{kind}: {cbor}");
         }
