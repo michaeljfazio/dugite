@@ -224,7 +224,7 @@ others. The names and the form of the values are those of `query protocol-parame
 | Fractions, taken exactly as written | `poolPledgeInfluence`, `monetaryExpansion`, `treasuryCut`, `minFeeRefScriptCostPerByte` |
 | `{"memory": .., "steps": ..}` | `maxTxExecutionUnits`, `maxBlockExecutionUnits` |
 | `{"priceMemory": .., "priceSteps": ..}` | `executionUnitPrices` |
-| `{"PlutusV1": [..], "PlutusV2": [..], "PlutusV3": [..]}`, each language optional | `costModels` |
+| `{"PlutusV1": [..], "PlutusV2": [..], "PlutusV3": [..], "PlutusV4": [..]}`, each language optional | `costModels` |
 | An object with all thresholds of the group | `poolVotingThresholds`, `dRepVotingThresholds` |
 
 An unknown name, `null`, a value of the wrong type or range, and the same parameter twice are errors

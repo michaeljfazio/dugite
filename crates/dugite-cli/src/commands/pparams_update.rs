@@ -160,7 +160,7 @@ fn encode_value(encoder: &mut Encoder<'_>, value: &Json, kind: Kind) -> Result<(
             }
         }
         CostModels => {
-            let languages = ["PlutusV1", "PlutusV2", "PlutusV3"];
+            let languages = ["PlutusV1", "PlutusV2", "PlutusV3", "PlutusV4"];
             if let Json::Object(models) = value {
                 let mut names = models.keys();
                 if let Some(other) = names.find(|name| !languages.contains(&name.as_str())) {
@@ -169,7 +169,12 @@ fn encode_value(encoder: &mut Encoder<'_>, value: &Json, kind: Kind) -> Result<(
             }
             let file = format!("{{\"costModels\":{}}}", aeson_encode(value));
             let models = cost_models::from_parameters(&file)?;
-            let models = [models.plutus_v1, models.plutus_v2, models.plutus_v3];
+            let models = [
+                models.plutus_v1,
+                models.plutus_v2,
+                models.plutus_v3,
+                models.plutus_v4,
+            ];
             encoder.map(models.iter().flatten().count() as u64)?;
             for (language, model) in models.iter().enumerate() {
                 if let Some(model) = model {

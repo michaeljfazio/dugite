@@ -167,6 +167,11 @@
       "more": "--prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --constitution-script-hash efefefefefefefefefefefefefefefefefefefefefefefefefefefef",
       "changes": "{\"maxTxSize\": 1}",
       "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03a10301581cefefefefefefefefefefefefefefefefefefefefefefefefefefefef8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--cost-model-file cm4.json",
+      "changes": "{\"costModels\": {\"PlutusV4\": [0, 1, 2], \"PlutusV1\": [7]}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a112a20081070383000102f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
     }
   ]
 }
