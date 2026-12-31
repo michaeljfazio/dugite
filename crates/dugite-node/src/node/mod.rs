@@ -6971,10 +6971,8 @@ impl Node {
             })
             .unwrap_or((1, 20));
         // Build the tx validator for N2N TxSubmission2 admission.
-        // Uses the same Phase-1 + Phase-2 pipeline as the N2C path so that
-        // peers advertising invalid txs (is_valid tag mismatch, bad scripts,
-        // fee violations) are rejected before they ever reach the mempool.
-        // Fix for DoS class issue #522.
+        // It is the N2C path's validator, with one difference: a peer's tx whose scripts
+        // fail is not refused but pooled as invalid (`TxValidator::judge_from_peer`).
         let n2n_tx_validator: Arc<dyn dugite_network::TxValidator> =
             Arc::new(self.ledger_tx_validator());
 
@@ -15575,6 +15573,8 @@ mod mempool_backpressure_tests;
 mod mempool_capacity_tests;
 #[cfg(test)]
 mod mempool_chain_tests;
+#[cfg(test)]
+mod mempool_peer_flag_tests;
 #[cfg(test)]
 mod mempool_slot_tests;
 #[cfg(test)]
