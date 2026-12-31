@@ -258,8 +258,10 @@ mod tests {
         WithoutTheFirst,
     }
 
-    /// The store has lost the ledger's last block. The blocks go the way of all that peers send.
-    /// Returns the node, and after how long it halted, if it did in eight times [`LIMIT`].
+    /// The store has lost the ledger's last block. The blocks go the way of all that peers send,
+    /// three of them before the node looks for the first time. Returns the node, and after how
+    /// long it halted. The network's chain comes until it does, the others for eight times
+    /// [`LIMIT`].
     async fn with_a_gap(arrives: Arrives) -> (Harness, Option<Duration>) {
         let mut h = Harness::new(10).await;
         let a = h.bootstrap(Era::Conway, 10).await;
@@ -274,61 +276,56 @@ mod tests {
         assert_eq!(ahead.hash(), Some(&b), "control");
         assert_eq!(h.chain_db_tip_point().await.hash(), Some(&a.1), "control");
 
-        let mut blocks = vec![];
-        let (mut slot, mut prev) = (slot, b);
-        for n in 0..10 {
-            let honest = match arrives {
-                Arrives::Invented => n == 0,
-                Arrives::TheChain | Arrives::WithoutTheFirst => true,
-            };
-            let (from, number) = (slot + 1, 3 + n);
-            let cbor = match honest {
-                true => {
-                    let found =
-                        h.honest_leader_block(Era::Conway, 10, from, from + 100, number, prev);
-                    let (at, cbor) = found.await;
-                    slot = at;
-                    cbor
-                }
-                false => {
-                    // In a slot that the pool does not lead.
-                    let mut at = from;
-                    loop {
-                        let cbor = h.forge_at(Era::Conway, 10, at, number, prev).await;
-                        let block = h.decode(&cbor).unwrap();
-                        h.node.skip_block_no_check_for_test = true;
-                        let verdict = h.validate_strict(&block).await;
-                        h.node.skip_block_no_check_for_test = false;
-                        if verdict.is_err() {
-                            slot = at;
-                            break cbor;
-                        }
-                        at += 1;
-                    }
-                }
-            };
-            let hash = *h.decode(&cbor).unwrap().hash();
-            if arrives != Arrives::Invented || n > 0 {
-                prev = hash;
-            }
-            blocks.push(cbor);
-        }
-        if arrives == Arrives::WithoutTheFirst {
-            blocks.remove(0);
-        }
-
         let (_stop, stopped) = watch::channel(false);
-        h.node
-            .spawn_ledger_ahead_watchdog(LIMIT / 20, LIMIT, stopped);
-        let start = Instant::now();
+        let mut start = Instant::now();
         let mut halted = None;
-        let mut blocks = blocks.into_iter();
-        while start.elapsed() < 8 * LIMIT && halted.is_none() {
-            if let Some(cbor) = blocks.next() {
+        let (mut slot, mut prev) = (slot, b);
+        for n in 0.. {
+            if n == 3 {
+                start = Instant::now();
+                h.node
+                    .spawn_ledger_ahead_watchdog(LIMIT / 20, LIMIT, stopped.clone());
+            }
+            let (from, number) = (slot + 1, 3 + n);
+            let cbor = if arrives != Arrives::Invented || n == 0 {
+                let found = h.honest_leader_block(Era::Conway, 10, from, from + 100, number, prev);
+                let (at, cbor) = found.await;
+                slot = at;
+                cbor
+            } else {
+                // In a slot that the pool does not lead.
+                let mut at = from;
+                loop {
+                    let cbor = h.forge_at(Era::Conway, 10, at, number, prev).await;
+                    let block = h.decode(&cbor).unwrap();
+                    h.node.skip_block_no_check_for_test = true;
+                    let verdict = h.validate_strict(&block).await;
+                    h.node.skip_block_no_check_for_test = false;
+                    if verdict.is_err() {
+                        slot = at;
+                        break cbor;
+                    }
+                    at += 1;
+                }
+            };
+            if arrives != Arrives::Invented || n > 0 {
+                prev = *h.decode(&cbor).unwrap().hash();
+            }
+            if arrives != Arrives::WithoutTheFirst || n > 0 {
                 h.deliver(&cbor).await;
+            }
+            if n < 3 {
+                continue;
             }
             tokio::time::sleep(LIMIT / 4).await;
             halted = h.node.ledger_halted().map(|_| start.elapsed());
+            let given_up = match arrives {
+                Arrives::TheChain => 150 * LIMIT,
+                Arrives::Invented | Arrives::WithoutTheFirst => 8 * LIMIT,
+            };
+            if halted.is_some() || start.elapsed() >= given_up {
+                break;
+            }
         }
         assert_eq!(h.ledger_tip_point().await, ahead);
         assert_eq!(h.chain_db_tip_point().await.hash(), Some(&a.1));

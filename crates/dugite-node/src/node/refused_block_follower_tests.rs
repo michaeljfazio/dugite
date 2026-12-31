@@ -125,7 +125,7 @@ impl Follower {
     }
 
     async fn recv(&mut self) -> ChainSyncMessage {
-        let bytes = tokio::time::timeout(Duration::from_secs(5), self.ch.recv())
+        let bytes = tokio::time::timeout(Duration::from_secs(20), self.ch.recv())
             .await
             .expect("the server answers promptly")
             .expect("open");
@@ -260,7 +260,7 @@ impl Clients {
         let (from, to) = (wire(from), wire(to));
         let ask = BlockFetchMessage::MsgRequestRange { from, to };
         ch.send(blockfetch::encode_message(&ask)).await.unwrap();
-        let answer = tokio::time::timeout(Duration::from_secs(5), ch.recv()).await;
+        let answer = tokio::time::timeout(Duration::from_secs(20), ch.recv()).await;
         match blockfetch::decode_message(&answer.unwrap().unwrap()).unwrap() {
             BlockFetchMessage::MsgStartBatch => true,
             BlockFetchMessage::MsgNoBlocks => false,

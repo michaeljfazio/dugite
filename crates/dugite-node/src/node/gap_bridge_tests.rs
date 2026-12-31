@@ -839,3 +839,47 @@ async fn a_ledger_at_genesis_follows_a_switch_from_genesis() {
     assert_eq!(h.ledger_tip_point().await, point(parent));
     assert_eq!(h.node.ledger_halted(), None);
 }
+
+/// The ledger is at `a`, behind the selected chain `a`-`b`-`c`. A fork from `b` wins and is
+/// refused: on its way the ledger has applied `b`, and the rollback window begins there. The next
+/// best chain branches off at `a`, below the window. The ledger is loaded from its snapshot; a
+/// node that has none halts. (No node has been seen in this state: a start cuts the selected
+/// chain to the ledger, and each block is applied before the next one is stored.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_from_below_the_bridge_is_reached_from_a_snapshot() {
+    for storage in [
+        Default::default(),
+        super::startup_replay_tests::lsm_storage(),
+    ] {
+        for snapshot in [true, false] {
+            let mut h = Harness::new_with(PV, 40, storage.clone()).await;
+            let a = h.bootstrap(Era::Conway, PV).await;
+            if snapshot {
+                h.node.save_ledger_snapshot().await;
+            }
+            let b = store_unapplied(&mut h, a, 2, vec![]).await;
+            let c = store_unapplied(&mut h, b, 3, vec![]).await;
+            assert_eq!(h.chain_db_tip_point().await, point(c), "control");
+            let bad = (c.0, b.1);
+            let bad = store_unapplied(&mut h, bad, 3, vec![missing_input_spend()]).await;
+            let mut tip = bad;
+            for number in 4..=6 {
+                tip = store_unapplied(&mut h, tip, number, vec![]).await;
+            }
+            let mut other = (c.0, a.1);
+            for number in 2..=5 {
+                other = store_unapplied(&mut h, other, number, vec![]).await;
+            }
+            assert_eq!(h.ledger_tip_point().await, point(a), "control");
+
+            h.node.reprocess_stored_blocks().await;
+            assert!(h.is_marked_invalid(&bad.1).await, "control");
+            let halted = h.node.ledger_halted();
+            assert_eq!(halted.is_none(), snapshot, "{halted:?}");
+            if snapshot {
+                assert_eq!(h.ledger_tip_point().await, point(other));
+                assert_eq!(h.chain_db_tip_point().await, point(other));
+            }
+        }
+    }
+}

@@ -139,29 +139,40 @@ async fn a_ledger_on_its_way_is_not_published() {
         let published = move || (headers.own_tip().map(|tip| tip.slot.0), *slots.borrow());
         let done = std::sync::atomic::AtomicBool::new(false);
         let ends = [point(switch.x), point(switch.tip)];
-        // It is in the queue of the ledger's lock most of the time, and so gets it in between.
+        // The replay takes this lock after each block, and is stopped there: the test holds it,
+        // and is next in line when it lets the replay have it.
+        let fragment = h.node.chain_fragment.clone();
+        let mut held = fragment.clone().read_owned().await;
         let watch = async {
             let (mut on_the_way, mut woken) = (0, 0);
-            while !done.load(std::sync::atomic::Ordering::SeqCst) {
-                let ledger = ledger.read().await;
-                if !ends.contains(&ledger.tip.point) {
+            loop {
+                while fragment.try_read().is_ok() {
+                    if done.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (on_the_way, woken);
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let tip = ledger.read().await.tip.point.clone();
+                if !ends.contains(&tip) {
                     on_the_way += 1;
                     woken += usize::from(changes.has_changed().unwrap());
                     changes.borrow_and_update();
                     let old = switch.x.0;
                     assert_eq!(published(), (Some(old), Some(SlotNo(old))));
                 }
-                drop(ledger);
-                tokio::task::yield_now().await;
+                let mut next = std::pin::pin!(fragment.clone().read_owned());
+                assert!(futures::poll!(&mut next).is_pending(), "next in line");
+                drop(held);
+                held = next.await;
             }
-            (on_the_way, woken)
         };
         let switched = async {
             h.deliver(&switch.last).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
         };
         let ((on_the_way, woken), ()) = tokio::join!(watch, switched);
-        assert!(on_the_way > 0, "control: it was seen on its way");
+        // Once after each block that applies, but for the last one if the switch ends there.
+        assert_eq!(on_the_way, if valid == 1 { 1 } else { 6 }, "control");
         assert!(
             woken > 0,
             "a header that waits sees that the node is at work"
