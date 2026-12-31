@@ -96,9 +96,10 @@ fn no_parameter_has_a_default() {
     }
 }
 
-/// cardano-cli wants Dijkstra's parameters for a Dijkstra transaction and refuses the older eras.
+/// The bytes of a transaction are read as those of the era in its type, and cardano-cli refuses the
+/// older eras. `dijkstra_transaction.rs` has fees of Dijkstra transactions.
 #[test]
-fn only_a_conway_transaction_has_a_fee() {
+fn only_a_transaction_of_conway_or_dijkstra_has_a_fee() {
     let (dir, recorded) = files();
     let mut transaction = recorded["transactions"]["b1"].clone();
     let mut fee = |file_type: Value| {
@@ -110,14 +111,8 @@ fn only_a_conway_transaction_has_a_fee() {
         let printed = fee(format!("{right} ConwayEra").into());
         assert_eq!(printed.unwrap(), "{\n    \"fee\": 164005\n}\n");
     }
-    for wrong in [
-        "Tx DijkstraEra",
-        "Unwitnessed Tx DijkstraEra",
-        "Tx BabbageEra",
-    ] {
-        let error = fee(wrong.into()).unwrap_err();
-        assert!(error.contains(wrong), "{error}");
-    }
+    let error = fee("Tx BabbageEra".into()).unwrap_err();
+    assert!(error.contains("Tx BabbageEra"), "{error}");
     assert!(fee(Value::Null).unwrap_err().contains("type"));
 }
 

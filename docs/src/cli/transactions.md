@@ -271,6 +271,23 @@ Blake2b-256. Text and byte strings are limited to 64 bytes and integers to
 error messages. When several metadata files give the same label, the file
 given first on the command line wins.
 
+## Dijkstra Transactions
+
+`dijkstra transaction` has the same commands for a node in the Dijkstra era. `build` and `build-raw`
+write type `Tx DijkstraEra`, the file that cardano-cli 12 writes. The era has no `--script-valid` and
+`--script-invalid`, and four more options, each of which can be repeated:
+
+| Argument | Description |
+|----------|-------------|
+| `--signed-sub-tx-file` | A signed sub-transaction. Its inputs, outputs, deposits and scripts count in the balance and in the fee |
+| `--direct-deposit` | Payment into a stake address, `stake_address+lovelace` |
+| `--account-balance-interval` | The balance of an account that the transaction needs |
+| `--starting-account-balance-interval` | The same, for the balance before the transaction and its sub-transactions |
+
+Refused by name so far: PlutusV4 scripts, scripts as guards, and script witnesses in a
+sub-transaction. `sign`, `witness`, `assemble`, `txid`, `calculate-min-fee` and `submit` take the era
+from the file, with or without `dijkstra` in front.
+
 ## Signing a Transaction
 
 ```bash
@@ -358,7 +375,7 @@ Output:
 - the execution units of the Plutus scripts at `executionUnitPrices`
 - the reference scripts: give their total size with `--reference-script-size`. The price per byte rises by a fifth every 25600 bytes.
 
-Use `--byron-witness-count` for inputs at Byron addresses. Each counts as 145 bytes, as in cardano-cli. The witness for an old Daedalus address with a derivation path is larger, so there the fee can be too low: add 44 lovelace (`txFeePerByte`) for each byte more. A protocol parameters file that lacks one of the values is refused. So is a file with a transaction of another era than Conway.
+Use `--byron-witness-count` for inputs at Byron addresses. Each counts as 145 bytes, as in cardano-cli. The witness for an old Daedalus address with a derivation path is larger, so there the fee can be too low: add 44 lovelace (`txFeePerByte`) for each byte more. A protocol parameters file that lacks one of the values is refused. So is a file with a transaction of an era before Conway. For a Dijkstra transaction the file must have the parameters of Dijkstra.
 
 To get the current protocol parameters:
 

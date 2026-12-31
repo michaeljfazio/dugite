@@ -417,10 +417,14 @@ fn warning(text: &str) {
     eprint!("\x1b[93mWARNING: {text}\n\x1b[0m");
 }
 
+/// The BLS key of a pool registration and its proof of possession.
+pub(super) fn registration_key(signing_key_file: &Path) -> Result<([u8; 192], [u8; 96])> {
+    let sk = key_file::read_key(signing_key_file, key_file::BLS_SIGNING_TYPES)?.1;
+    dugite_crypto::leios::registration_key(&sk).ok_or_else(|| anyhow!("invalid BLS signing key"))
+}
+
 fn write((params, old): Kept, bls_signing_key_file: &Path, out_file: &Path) -> Result<()> {
-    let sk = key_file::read_key(bls_signing_key_file, key_file::BLS_SIGNING_TYPES)?.1;
-    let (pk, pop) = dugite_crypto::leios::registration_key(&sk)
-        .ok_or_else(|| anyhow!("invalid BLS signing key"))?;
+    let (pk, pop) = registration_key(bls_signing_key_file)?;
 
     eprintln!("Pool ID: {}", bech32_of("pool", &params.operator)?);
     match &old {

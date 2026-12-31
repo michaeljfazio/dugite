@@ -45,7 +45,7 @@ pub mod sub_transaction;
 pub(crate) mod terminal;
 pub mod text_view;
 pub mod transaction;
-mod tx_file;
+pub(crate) mod tx_file;
 pub mod tx_metadata;
 mod tx_outs;
 mod tx_view;
