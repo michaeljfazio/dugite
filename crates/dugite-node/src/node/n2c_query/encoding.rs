@@ -383,7 +383,6 @@ pub(crate) fn encode_query_result_value(
             enc.bytes(&inner_buf).ok();
         }
         QueryResult::DebugEpochState {
-            epoch,
             treasury,
             reserves,
             snap_mark,
@@ -400,7 +399,6 @@ pub(crate) fn encode_query_result_value(
         } => {
             encode_debug_epoch_state(
                 enc,
-                *epoch,
                 *treasury,
                 *reserves,
                 snap_mark,
@@ -3124,13 +3122,12 @@ pub(crate) fn encode_non_myopic(
 /// GoSnapShot   = array(1) [SnapShot]
 /// ```
 ///
-/// `msEpochNo` is the epoch at the beginning of which the mark was taken, which is the
-/// current epoch. Before Dijkstra the committee size and the age are 0 and the `LeiosCommittee`
-/// is empty. The mark pool distribution is not serialised upstream. cardano-node 11.2 has no
-/// `msLeiosMaxKeyAge`, so cardano-cli 11.2.4 reads neither node's reply.
+/// `msEpochNo` is the epoch at the beginning of which the mark was taken: the current epoch, or 0
+/// up to the first boundary of Shelley. Before Dijkstra the committee size and the age are 0 and
+/// the `LeiosCommittee` is empty. The mark pool distribution is not serialised upstream.
+/// cardano-node 11.2 has no `msLeiosMaxKeyAge`, so cardano-cli 11.2.4 reads neither node's reply.
 pub(crate) fn encode_snapshots(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    epoch: u64,
     mark: &SnapshotStakeData,
     set: &SnapshotStakeData,
     go: &SnapshotStakeData,
@@ -3140,7 +3137,7 @@ pub(crate) fn encode_snapshots(
     // MarkSnapShot
     enc.array(4).ok();
     encode_snap_shot(enc, mark);
-    enc.u64(epoch).ok();
+    enc.u64(mark.epoch).ok();
     enc.u16(mark.leios.committee_size).ok();
     enc.u32(mark.leios.max_key_age).ok();
     // SetSnapShot
@@ -3753,7 +3750,6 @@ fn encode_resignation_anchor(
 #[allow(clippy::too_many_arguments)]
 fn encode_debug_epoch_state(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    epoch: u64,
     treasury: u64,
     reserves: u64,
     snap_mark: &SnapshotStakeData,
@@ -3788,7 +3784,7 @@ fn encode_debug_epoch_state(
     );
 
     // [2] SnapShots
-    encode_snapshots(enc, epoch, snap_mark, snap_set, snap_go, snap_fee);
+    encode_snapshots(enc, snap_mark, snap_set, snap_go, snap_fee);
 
     // [3] NonMyopic — real per-pool likelihoods and reward pot (#1067).
     encode_non_myopic(enc, non_myopic);
@@ -4234,7 +4230,7 @@ fn encode_debug_new_epoch_state(
     );
 
     // [4][2] SnapShots
-    encode_snapshots(enc, epoch, snap_mark, snap_set, snap_go, snap_fee);
+    encode_snapshots(enc, snap_mark, snap_set, snap_go, snap_fee);
 
     // [4][3] NonMyopic — real per-pool likelihoods and reward pot (#1067).
     // cncli does not inspect this field, but `cardano-cli query ledger-state`
@@ -5999,6 +5995,7 @@ mod tests {
             });
         }
         SnapshotStakeData {
+            epoch: 0,
             stake_entries,
             pool_entries,
             leios: Default::default(),
@@ -6009,16 +6006,12 @@ mod tests {
     /// `SnapShots`, read through its wrappers.
     fn read_snapshots(
         snapshots: &[u8],
-    ) -> (
-        [crate::node::n2c_query::types::SnapshotStakeData; 3],
-        u64,
-        u64,
-    ) {
+    ) -> ([crate::node::n2c_query::types::SnapshotStakeData; 3], u64) {
         let mut d = Decoder::new(snapshots);
         assert_eq!(d.array().unwrap(), Some(4));
         assert_eq!(d.array().unwrap(), Some(3), "MarkSnapShot");
-        let mark = read_snap_shot(&mut d);
-        let mark_epoch = d.u64().unwrap();
+        let mut mark = read_snap_shot(&mut d);
+        mark.epoch = d.u64().unwrap();
         assert_eq!(d.u64().unwrap(), 0, "msLeiosCommitteeSize");
         assert_eq!(d.array().unwrap(), Some(2), "SetSnapShot");
         let set = read_snap_shot(&mut d);
@@ -6026,7 +6019,7 @@ mod tests {
         assert_eq!(d.array().unwrap(), Some(1), "GoSnapShot");
         let go = read_snap_shot(&mut d);
         let fee = d.u64().unwrap();
-        ([mark, set, go], fee, mark_epoch)
+        ([mark, set, go], fee)
     }
 
     /// A Haskell `Map` is written in key order: the entries dugite holds come from a
@@ -6038,25 +6031,19 @@ mod tests {
     #[test]
     fn snapshot_maps_are_written_in_haskell_key_order() {
         let real = snapshots_slice(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE, Some(3));
-        let ([mut mark, mut set, mut go], fee, epoch) = read_snapshots(real);
+        let ([mut mark, mut set, mut go], fee) = read_snapshots(real);
         for s in [&mut mark, &mut set, &mut go] {
             s.stake_entries.reverse();
             s.pool_entries.reverse();
         }
         let real = with_max_key_age(real);
         let mut buf = Vec::new();
-        encode_snapshots(
-            &mut minicbor::Encoder::new(&mut buf),
-            epoch,
-            &mark,
-            &set,
-            &go,
-            fee,
-        );
+        encode_snapshots(&mut minicbor::Encoder::new(&mut buf), &mark, &set, &go, fee);
         assert_eq!(hex::encode(&buf), hex::encode(real));
 
         // Script (tag 1) before key (tag 0), then by hash bytes.
         let snap = SnapshotStakeData {
+            epoch: 7,
             stake_entries: vec![
                 (0, [0x01; 28], 1, [0xAA; 28]),
                 (1, [0xFF; 28], 2, [0xAA; 28]),
@@ -6110,6 +6097,7 @@ mod tests {
     fn snapshot_maps_switch_to_the_indefinite_form_above_23_entries() {
         for (n, indefinite) in [(23usize, false), (24, true)] {
             let snap = SnapshotStakeData {
+                epoch: 7,
                 stake_entries: (0..n as u8)
                     .map(|i| (0u8, [i; 28], 1, [0xAA; 28]))
                     .collect(),
@@ -6158,13 +6146,13 @@ mod tests {
             let mut pool = synthetic_pool(0x10);
             pool.self_delegated_owners = (0..n as u8).rev().map(|i| vec![i; 28]).collect();
             let snap = SnapshotStakeData {
+                epoch: 7,
                 stake_entries: vec![],
                 pool_entries: vec![pool],
                 leios: Default::default(),
             };
             let result = QueryResult::DebugEpochState {
                 ledger_detail: Default::default(),
-                epoch: 7,
                 treasury: 0,
                 reserves: 0,
                 snap_mark: Box::new(snap.clone()),
@@ -6219,6 +6207,7 @@ mod tests {
     #[test]
     fn snapshot_pools_are_written_in_pool_id_order() {
         let snap = SnapshotStakeData {
+            epoch: 7,
             stake_entries: vec![],
             pool_entries: vec![
                 synthetic_pool(0x30),
@@ -6273,21 +6262,14 @@ mod tests {
     #[test]
     fn snapshots_bytes_match_a_real_cardano_node_capture() {
         let real = snapshots_slice(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE, Some(3));
-        let ([mark, set, go], fee, epoch) = read_snapshots(real);
-        assert_eq!(epoch, 4, "the capture is at epoch 4");
+        let ([mark, set, go], fee) = read_snapshots(real);
+        assert_eq!(mark.epoch, 4, "the capture is at epoch 4");
         assert_eq!(mark.pool_entries.len(), 1);
         assert_eq!(mark.stake_entries.len(), 20);
 
         let real = with_max_key_age(real);
         let mut buf = Vec::new();
-        encode_snapshots(
-            &mut minicbor::Encoder::new(&mut buf),
-            epoch,
-            &mark,
-            &set,
-            &go,
-            fee,
-        );
+        encode_snapshots(&mut minicbor::Encoder::new(&mut buf), &mark, &set, &go, fee);
         assert_eq!(
             hex::encode(&buf),
             hex::encode(&real),
@@ -6298,7 +6280,7 @@ mod tests {
         let gov = || Box::new(crate::node::n2c_query::types::GovStateSnapshot::default());
         let new_epoch_state = QueryResult::DebugNewEpochState {
             ledger_detail: Default::default(),
-            epoch,
+            epoch: 4,
             blocks_made_prev: vec![],
             blocks_made_cur: vec![],
             treasury: 0,
@@ -6327,7 +6309,6 @@ mod tests {
         );
         let epoch_state = QueryResult::DebugEpochState {
             ledger_detail: Default::default(),
-            epoch,
             treasury: 0,
             reserves: 0,
             snap_mark: Box::new(mark),
@@ -10091,7 +10072,6 @@ mod map_encoding_threshold_tests {
             expected.push(0x00);
             let reply = encode_query_result(&QueryResult::DebugEpochState {
                 ledger_detail: Default::default(),
-                epoch: 7,
                 treasury: 0,
                 reserves: 0,
                 snap_mark: Box::default(),
@@ -11344,8 +11324,12 @@ mod dijkstra_reply_tests {
 
     #[test]
     fn the_snapshots_have_the_committee_and_the_age_of_keys() {
-        let empty = SnapshotStakeData::default();
+        let empty = SnapshotStakeData {
+            epoch: 3,
+            ..Default::default()
+        };
         let with = SnapshotStakeData {
+            epoch: 3,
             leios: LeiosSnapshotPart {
                 committee_size: 600,
                 max_key_age: 95,
@@ -11354,7 +11338,7 @@ mod dijkstra_reply_tests {
             ..Default::default()
         };
         let snap = bytes(|enc| encode_snap_shot(enc, &empty));
-        let of = |s: &SnapshotStakeData| bytes(|enc| encode_snapshots(enc, 3, s, s, s, 4));
+        let of = |s: &SnapshotStakeData| bytes(|enc| encode_snapshots(enc, s, s, s, 4));
         assert_eq!(of(&empty), format!("8484{snap}03000082{snap}8081{snap}04"));
         // [snap, epoch, 600, 95], [snap, [[1/3, [key]], [1/3, []]]], [snap], fee
         let seats = format!("8282d81e8201038158c0{}82d81e82010380", "4b".repeat(192));

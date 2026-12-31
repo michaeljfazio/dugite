@@ -2193,20 +2193,21 @@ impl LedgerState {
         //
         // The owners of a pool are those its snapshot holds, not those
         // registered now; see `convert_stake_snapshot`.
+        let wire = &hs.new_epoch_state.snapshots;
+        // The mark keeps the epoch the file has: `DecShareCBOR MarkSnapShot` compares
+        // `msEpochNo` with nothing and seats the committee for the epoch after it
+        // (cardano-ledger-core 12.0.1 `State/SnapShots.hs` L428-435, L456-471). It is not always
+        // the epoch of the state: `emptySnapShots` has a mark of epoch 0 (L615-619), and the
+        // translation from Byron starts from it in whatever epoch Shelley begins
+        // (`Shelley/API/ByronTranslation.hs` L149), 208 on mainnet, up to the next boundary.
+        // cardano-node 11.0.1 writes no `msEpochNo`.
         let mut mark_snapshot = convert_stake_snapshot(
-            &hs.new_epoch_state.snapshots.mark,
-            hs.epoch,
+            &wire.mark,
+            wire.mark_epoch.unwrap_or(hs.epoch),
             &pool_params_map,
             network,
         )
         .map_err(|e| format!("mark snapshot: {e}"))?;
-        let wire = &hs.new_epoch_state.snapshots;
-        if let Some(epoch) = wire.mark_epoch.filter(|epoch| *epoch != hs.epoch) {
-            return Err(format!(
-                "mark snapshot: msEpochNo is {}, the state is of epoch {}",
-                epoch.0, hs.epoch.0
-            ));
-        }
         mark_snapshot.leios_committee_size = wire.mark_leios_committee_size;
         mark_snapshot.leios_max_key_age = wire.mark_leios_max_key_age;
         let mark_active_stake: u64 = mark_snapshot.pool_stake.values().map(|s| s.0).sum();

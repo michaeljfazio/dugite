@@ -18972,6 +18972,59 @@ fn rewards_after_an_import_use_the_owners_of_the_snapshot() {
     }
 }
 
+/// The mark of an import has the epoch the file says, also when that is not the epoch of the state,
+/// as in the first Shelley epoch after Byron, whose mark is the empty one of epoch 0
+/// (cardano-ledger 12.0.1 `Shelley/API/ByronTranslation.hs` L149, `State/SnapShots.hs` L615-619).
+/// Its committee is that of the epoch after `msEpochNo` (`mkMarkSnapShot`), in which a key counts
+/// that is too old for the epoch after the state's.
+#[test]
+fn an_imported_mark_keeps_its_own_epoch() {
+    use dugite_serialization::haskell_snapshot::types::{HaskellBlsKey, HaskellLedgerState};
+    let import = |mark_epoch: Option<u64>, mut hs: HaskellLedgerState| {
+        hs.new_epoch_state.snapshots.mark_epoch = mark_epoch.map(EpochNo);
+        LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet)
+            .map(|ls| (ls.epoch, ls.epochs.snapshots.mark.unwrap()))
+            .unwrap()
+    };
+    // `emptySnapShots`: no pools, no committee.
+    let empty = gov_import::base_hs;
+    let (epoch, mark) = import(Some(0), empty());
+    assert!(epoch.0 > 1);
+    assert_eq!(mark.epoch, EpochNo(0));
+    assert!(mark.pool_stake.is_empty() && mark.leios_committee().is_empty());
+    assert_eq!(import(Some(epoch.0), empty()).1.epoch, epoch);
+    // cardano-node 11.0.1 writes no epoch for the mark.
+    assert_eq!(import(None, empty()).1.epoch, epoch);
+
+    let id = Hash28::from_bytes([0xa1; 28]);
+    let with_a_key = || {
+        let mut hs = state_with_pools(&[ImportedPool {
+            id,
+            account: 0xb1,
+            pledge: ADA,
+            stake: vec![(0x11, 5 * ADA)],
+            owners_then: vec![Hash28::from_bytes([0x11; 28])],
+            owners_now: None,
+        }]);
+        let snapshots = &mut hs.new_epoch_state.snapshots;
+        snapshots.mark.pool_params.get_mut(&id).unwrap().bls_key = Some(HaskellBlsKey::State {
+            public_key: vec![0x4b; 192],
+            registered_in: EpochNo(0),
+        });
+        snapshots.mark_leios_committee_size = 1;
+        // It counts in epochs before 0 + 2.
+        snapshots.mark_leios_max_key_age = 2;
+        hs
+    };
+    let seated = |mark: &StakeSnapshot| {
+        let committee = mark.leios_committee();
+        assert_eq!(committee.len(), 1);
+        committee[0].public_key.is_some()
+    };
+    assert!(seated(&import(Some(0), with_a_key()).1));
+    assert!(!seated(&import(Some(epoch.0), with_a_key()).1));
+}
+
 /// `spssSelfDelegatedOwnersStake` is the sum of the owners' stake in the same snapshot. A file in
 /// which it is not is refused, in each of the three.
 #[test]

@@ -440,6 +440,7 @@ fn build_snapshot_stake_data(
         .collect();
 
     SnapshotStakeData {
+        epoch: snap.epoch.0,
         stake_entries,
         pool_entries,
         leios: LeiosSnapshotPart {
@@ -3574,7 +3575,6 @@ mod tests {
         );
         let result = QueryResult::DebugEpochState {
             ledger_detail: Default::default(),
-            epoch: 5,
             treasury: 0,
             reserves: 0,
             snap_mark: Box::default(),
@@ -4270,6 +4270,7 @@ mod tests {
         let mut ls = pulsing_ledger();
         let pool_id = vec![0x60u8; 28];
         let snap_go = crate::node::n2c_query::SnapshotStakeData {
+            epoch: 0,
             leios: Default::default(),
             stake_entries: vec![],
             pool_entries: vec![crate::node::n2c_query::PoolSnapshotEntry {
