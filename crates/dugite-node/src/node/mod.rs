@@ -9790,6 +9790,7 @@ impl Node {
         let mut failed = dugite_storage::FailedSwitch {
             trigger: trigger.map(|added| added.hash),
             tried: vec![apply.clone()],
+            given_up: false,
         };
         let mut replay = None;
         // Cleared below: nothing returns from this function in between.
@@ -9812,13 +9813,24 @@ impl Node {
                 break;
             };
             if rounds == MAX_RESELECT_ROUNDS {
+                // Haskell is on its chain while it validates the others. So we go back to
+                // it before the rest are tried: whoever signs many invalid bodies for one
+                // slot would otherwise keep us from our own.
                 settled = false;
+                failed.given_up = true;
                 let wait = self.ask_for_a_later_reselection();
                 warn!(
                     rounds,
                     retry_in_secs = wait.as_secs(),
                     "Chain selection after a failed fork replay did not settle: the node \
-                     stays at the current tip and looks at the stored blocks again later"
+                     goes back to its chain and looks at the stored blocks again later"
+                );
+            }
+            // Each refusal on the way back is of a block of our own chain, which is cut there.
+            if rounds == 2 * MAX_RESELECT_ROUNDS {
+                error!(
+                    rounds,
+                    "The way back to our chain after a failed fork replay did not settle"
                 );
                 break;
             }
