@@ -244,7 +244,7 @@ impl Volatile {
         Ok(())
     }
 
-    fn delete(&mut self, point: LeiosPoint) -> Result<(), EbStoreError> {
+    pub(super) fn delete(&mut self, point: LeiosPoint) -> Result<(), EbStoreError> {
         let path = self.path(point);
         let removed = step().and_then(|()| std::fs::remove_file(&path));
         match removed {

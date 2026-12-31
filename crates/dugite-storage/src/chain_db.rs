@@ -12,6 +12,7 @@ use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::{BlockNo, SlotNo};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
@@ -758,43 +759,61 @@ impl ChainDB {
         Ok(db)
     }
 
-    /// End the selected chain before the first block that certifies an endorser block which is
-    /// not complete, as Haskell's initial chain selection does (`ignoreParkedCertRBSuc`,
-    /// ouroboros-consensus 12.0.1 `ChainDB/Impl/ChainSel.hs`). The blocks from there on stay
-    /// stored. Counted in, they would make blocks final that a fork can still replace.
+    /// Select among the chains without a block that waits for its endorser block, as Haskell's
+    /// initial chain selection does (`ignoreParkedCertRBSuc`, ouroboros-consensus 12.0.1
+    /// `ChainDB/Impl/ChainSel.hs`). These blocks stay stored.
     fn wait_for_endorser_blocks(&mut self) -> Result<(), ChainDBError> {
-        let Some(leios) = self.leios.clone() else {
+        let Some(leios) = &self.leios else {
             return Ok(());
         };
-        for block in self.volatile.blocks() {
+        for (_, block) in self.volatile.blocks() {
             if block.leios.certifies {
                 if let Some(point) = self.announced_by(&block.prev_hash)? {
                     leios.certify(point);
                 }
             }
         }
-        let (mut before, mut waits) = (0, false);
-        for (hash, block) in self.volatile.selected_blocks() {
-            let Some(block) = block else { break };
-            if block.leios.certifies {
-                let point = self.announced_by(&block.prev_hash)?;
-                if !point.is_some_and(|point| leios.is_complete(point)) {
-                    warn!(
-                        block = %hash,
-                        slot = block.slot,
-                        "The stored chain is selected up to the block before this one, which \
-                         waits for the endorser block that it certifies"
-                    );
-                    waits = true;
-                    break;
-                }
-            }
-            before += 1;
-        }
-        if waits {
-            self.volatile.truncate_selection_to_depth(before);
+        let parked = self.parked();
+        if let Some(first) = self.volatile.first_selected_of(&parked) {
+            warn!(
+                block = %first,
+                "No chain with this stored block is selected before the endorser block that it \
+                 certifies has arrived"
+            );
+            self.volatile.reselect_without(&parked);
         }
         Ok(())
+    }
+
+    /// The stored blocks that certify an endorser block which is not complete. No chain with one
+    /// is selected (Haskell `isParkedCertRB`, ouroboros-consensus 12.0.1
+    /// `ChainDB/Impl/Leios.hs`).
+    pub fn parked(&self) -> HashSet<Hash32> {
+        let blocks = self.volatile.blocks();
+        let parked = blocks.filter(|(_, b)| self.is_parked(&b.prev_hash, b.leios));
+        parked.map(|(hash, _)| *hash).collect()
+    }
+
+    /// Whether a block after `prev` with this in its header waits. It does also if its
+    /// predecessor is not known, or announces nothing, or cannot be read.
+    fn is_parked(&self, prev: &Hash32, leios: InHeader) -> bool {
+        let Some(store) = self.leios.as_ref().filter(|_| leios.certifies) else {
+            return false;
+        };
+        let announced = self.announced_by(prev).unwrap_or_else(|e| {
+            warn!(block = %prev, "The announcement of a stored block cannot be read: {e}");
+            None
+        });
+        !announced.is_some_and(|point| store.is_complete(point))
+    }
+
+    /// Whether a stored block that is not selected certifies an endorser block which is complete.
+    pub fn has_unselected_certifying_block(&self) -> bool {
+        self.volatile.blocks().any(|(hash, b)| {
+            b.leios.certifies
+                && !self.volatile.is_on_selected_chain(hash)
+                && !self.is_parked(&b.prev_hash, b.leios)
+        })
     }
 
     /// Tell the store which endorser block is certified now that `hash` is stored: the one that it
@@ -899,7 +918,7 @@ impl ChainDB {
         }
 
         self.refresh_loe_view();
-        let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
+        let allow_extend = self.may_be_selected_after(&hash, &prev_hash, &cbor);
         let extends = self.volatile.store_block(
             hash,
             slot.0,
@@ -929,7 +948,7 @@ impl ChainDB {
             return Ok(false);
         }
         self.refresh_loe_view();
-        let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
+        let allow_extend = self.may_be_selected_after(&hash, &prev_hash, &cbor);
         let extends = self.volatile.store_block(
             hash,
             slot.0,
@@ -1040,8 +1059,15 @@ impl ChainDB {
     }
 
     /// Whether a new block may become the tip of the selected chain.
-    fn may_be_selected_after(&self, hash: &BlockHeaderHash, prev: &BlockHeaderHash) -> bool {
-        self.follows_the_selection(hash, prev) && self.loe_allows_extension(hash, prev)
+    fn may_be_selected_after(
+        &self,
+        hash: &BlockHeaderHash,
+        prev: &BlockHeaderHash,
+        cbor: &[u8],
+    ) -> bool {
+        self.follows_the_selection(hash, prev)
+            && self.loe_allows_extension(hash, prev)
+            && !self.is_parked(prev, InHeader::of(cbor).unwrap_or_default())
     }
 
     /// Whether the block follows the end of the current chain. With no volatile

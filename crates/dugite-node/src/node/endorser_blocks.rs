@@ -2,15 +2,17 @@
 
 use std::sync::Arc;
 
+use dugite_consensus::ConsensusError;
 use dugite_ledger::eras::endorser_block::EndorserBlockSource;
 use dugite_ledger::ledger_seq::LedgerDelta;
 use dugite_primitives::block::Block;
 use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::leios::{EndorserBlock, LeiosPoint};
 use dugite_storage::{EndorserBlocks, LeiosDb};
-use tracing::info;
+use tracing::{error, info, warn};
 
-use super::Node;
+use super::invalid_blocks::{cause_of_header, cause_of_ledger};
+use super::{BlockSource, Node};
 
 /// The store, as the ledger reads it.
 #[derive(Debug)]
@@ -44,20 +46,65 @@ pub(super) fn confirmed_by(block: &Block, delta: &LedgerDelta) -> Vec<Transactio
 }
 
 impl Node {
-    /// Give chain selection the blocks whose endorser block is complete now, and ask it to look
-    /// at the stored blocks again (Haskell `ChainSelReprocessLeiosEb`, ouroboros-consensus 12.0.1
-    /// `ChainDB/Impl/ChainSel.hs`).
-    ///
-    /// Blocks are applied and held in the run loop only, which calls this after every completion.
-    /// So one that comes while its block is applied is not missed.
+    /// Ask chain selection to look at the stored blocks again if the endorser block of one that is
+    /// not selected is complete (Haskell `ChainSelReprocessLeiosEb`, ouroboros-consensus 12.0.1
+    /// `ChainDB/Impl/ChainSel.hs`). The run loop calls this after every completion.
     pub(super) async fn release_waiting_blocks(&self) {
-        let (Some(chain_sel), Some(store)) = (&self.chain_sel_handle, &self.endorser_blocks) else {
-            return;
-        };
-        let mut cache = chain_sel.invalid_cache.write().await;
-        if cache.release_waiting(|point| store.is_complete(point)) {
-            info!("An endorser block has arrived that stored blocks wait for");
+        let chain_db = self.chain_db.read().await;
+        if chain_db.has_unselected_certifying_block() {
+            info!("Stored blocks can be selected now if their chain is better: the endorser block that they certify is complete");
             self.reselect.request();
         }
+    }
+
+    /// Judge `block`, which `source` sent and which waits for its endorser block, by what can be
+    /// judged without it. If it is invalid, returns why.
+    ///
+    /// cardano-node verifies the certificate of a block when it arrives (`checkLeiosCert`,
+    /// ouroboros-consensus 12.0.1 `ChainDB/Impl/ChainSel.hs`). Here that takes the ledger state at
+    /// the predecessor. A block after another one is judged when it is applied.
+    pub(super) async fn refuse_a_waiting_block(
+        &mut self,
+        block: &Block,
+        source: BlockSource,
+    ) -> Option<String> {
+        if !self.chain_db.read().await.parked().contains(block.hash()) {
+            return None;
+        }
+        let ledger = self.ledger_state.read().await;
+        if ledger.tip.point.hash() != Some(block.prev_hash()) {
+            return None;
+        }
+        let certificate = ledger.check_leios_certificate(block);
+        drop(ledger);
+        let (why, cause) = match self.validate_peer_header_full(block).await {
+            // Not of the block itself: its slot has not come, or the envelope is wrong.
+            Err(ConsensusError::FutureBlock { .. } | ConsensusError::WrongEra(_)) => return None,
+            Err(e) => {
+                self.report_peer_fault(source);
+                (e.to_string(), cause_of_header(&e))
+            }
+            Ok(()) => {
+                let Err(e) = certificate else {
+                    warn!(
+                        slot = block.slot().0,
+                        hash = %block.hash().to_hex(),
+                        "A valid block waits for the endorser block that it certifies"
+                    );
+                    return None;
+                };
+                self.punish_for_the_block(source, block, &e).await;
+                (e.to_string(), cause_of_ledger(&e))
+            }
+        };
+        error!(
+            peer = %source.peer,
+            slot = block.slot().0,
+            hash = %block.hash().to_hex(),
+            "A block that waits for its endorser block is invalid: {why}"
+        );
+        let at = (block.slot(), *block.hash());
+        self.mark_block_invalid(at, &why, cause).await;
+        Some(why)
     }
 }
