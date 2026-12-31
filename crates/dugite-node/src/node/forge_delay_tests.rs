@@ -337,3 +337,139 @@ fn cost_of_a_copy_of_a_utxo_set_in_memory() {
     println!("COST   a block, shared: {:?}", blocks(&mut set, false));
     println!("COST   a block and a copy: {:?}", blocks(&mut set, true));
 }
+
+/// What an epoch change costs on the real ledger in `DUGITE_LEDGER_DIR`, and what the two copies
+/// that a forger beside the run loop would keep add to it: in time, and in memory.
+///
+/// The blocks are empty, and nobody signed them. One comes every 20 slots, so that the rewards
+/// are computed piece by piece as on the chain.
+#[test]
+#[ignore = "a measurement on a real ledger, meaningful in release only"]
+fn cost_of_an_epoch_change_on_a_real_ledger() {
+    use dugite_ledger::BlockValidationMode::ApplyOnly;
+    let _support = dugite_serialization::supported::for_tests::support_dijkstra();
+    let dir = std::env::var_os("DUGITE_LEDGER_DIR").map(std::path::PathBuf::from);
+    let dir = dir.expect("DUGITE_LEDGER_DIR");
+    let kib = |from: Option<usize>, to: Option<usize>| {
+        from.zip(to).map(|(a, b)| (b as i64 - a as i64) >> 10)
+    };
+    for keep in [0, 2] {
+        let mut ls = dugite_ledger::LedgerState::load_snapshot(&dir.join("state.bin")).unwrap();
+        let Point::Specific(slot, mut prev) = ls.tip.point else {
+            panic!("a real ledger has a tip");
+        };
+        let store = dugite_ledger::utxo_store::UtxoStore::open_from_snapshot(
+            dir.join("utxo-store"),
+            &format!("slot-{}", slot.0),
+        );
+        ls.attach_utxo_store(store.unwrap()).unwrap();
+        let first = ls.first_slot_of_epoch(ls.epoch.0 + 1);
+        println!(
+            "COST keep {keep}: era {:?}, version {}, epoch {}, {} slots before its end, {} accounts",
+            ls.era,
+            ls.epochs.protocol_params.protocol_version_major,
+            ls.epoch.0,
+            first - slot.0,
+            ls.certs.reward_accounts.len()
+        );
+        let mut kept = std::collections::VecDeque::new();
+        let (mut blocks, mut copies, mut drops) = (vec![], vec![], vec![]);
+        let mut number = ls.tip.block_number.0;
+        let mut apply = |ls: &mut dugite_ledger::LedgerState, slot: u64| {
+            number += 1;
+            let mut block = super::mempool_state_tests::block(slot, number, prev, &[]);
+            block.era = ls.era_at_slot_after_tick(slot);
+            prev = block.header.header_hash;
+            let start = Instant::now();
+            ls.apply_block(&block, ApplyOnly).unwrap();
+            let applied = start.elapsed();
+            if keep > 0 {
+                let start = Instant::now();
+                kept.push_back(ls.clone_for_mempool());
+                copies.push(start.elapsed());
+                if kept.len() > keep {
+                    let start = Instant::now();
+                    drop(kept.pop_front());
+                    drops.push(start.elapsed());
+                }
+            }
+            applied
+        };
+        let mut at = slot.0 + 20;
+        while at < first {
+            blocks.push(apply(&mut ls, at));
+            at += 20;
+        }
+        let pool = *ls.certs.pool_params.keys().next().unwrap();
+        for slot in [first, first + 1] {
+            let start = Instant::now();
+            let facts = super::forge_check::ForgeFacts::of(&ls, &pool);
+            assert_eq!(facts.epoch_of_slot(slot), ls.epoch.0 + 1);
+            println!("COST   facts for slot {slot}: {:?}", start.elapsed());
+        }
+        let before = heap_in_use();
+        let boundary = apply(&mut ls, first);
+        let after = heap_in_use();
+        let next: Vec<_> = (1..=3).map(|i| apply(&mut ls, first + 20 * i)).collect();
+        let later = heap_in_use();
+        blocks.sort();
+        copies.sort();
+        drops.sort();
+        let of = |v: &[Duration]| v.first().map(|_| (v[v.len() / 2], v[v.len() - 1]));
+        println!(
+            "COST   {} blocks, median and most: {:?}",
+            blocks.len(),
+            of(&blocks)
+        );
+        println!("COST   first block of the epoch: {boundary:?}, then {next:?}");
+        println!(
+            "COST   a copy, median and most: {:?}, its end: {:?}",
+            of(&copies),
+            of(&drops)
+        );
+        println!(
+            "COST   memory: {:?} KiB more after the first block, {:?} after three more",
+            kib(before, after),
+            kib(before, later)
+        );
+    }
+}
+
+/// Our slot in the first seconds of an epoch, on the accounts of a real ledger: before the
+/// epoch has a block, and while a peer's first one is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a measurement on a real ledger, meaningful in release only"]
+async fn delay_of_a_forged_block_at_an_epoch_change() {
+    use super::era_tag_tests::EPOCH_LENGTH;
+    let dir = std::env::var_os("DUGITE_LEDGER_DIR").map(std::path::PathBuf::from);
+    let dir = dir.expect("DUGITE_LEDGER_DIR");
+    for first_is_ours in [true, false] {
+        let (mut h, tip, _) = node_with_a_full_pool(Kind::Payment(0), 100).await;
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, tip.0 + 1, EPOCH_LENGTH, 2, tip.1)
+            .await;
+        let last = *h.deliver(&cbor).await.hash();
+        assert_eq!(
+            h.ledger_tip_point().await,
+            Point::Specific(SlotNo(slot), last)
+        );
+        of_the_size_of(&h, &dir).await;
+        let mut tip = (EPOCH_LENGTH - 1, last);
+        if !first_is_ours {
+            let (slot, cbor) = h
+                .honest_leader_block(Era::Conway, PV, EPOCH_LENGTH, EPOCH_LENGTH + 200, 3, last)
+                .await;
+            let start = Instant::now();
+            tip = (slot, *h.deliver(&cbor).await.hash());
+            println!(
+                "COST a peer's first block of the epoch: {:?}",
+                start.elapsed()
+            );
+        }
+        let (took, txs, tip) = ours(&mut h, tip).await;
+        println!(
+            "COST ours, first of the epoch {first_is_ours}, {txs} txs, slot {}: {took:?}",
+            tip.0
+        );
+    }
+}
