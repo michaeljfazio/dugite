@@ -30,6 +30,7 @@ pub mod ping;
 pub(crate) mod pool_args;
 mod pool_relays;
 mod pool_state;
+mod pparams_update;
 pub mod query;
 mod script_data;
 mod script_file;

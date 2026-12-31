@@ -205,16 +205,32 @@ dugite-cli governance action create-protocol-parameters-update \
 enacted-action chain pointer) and `--constitution-script-hash` (the optional
 guardrail script hash) may be omitted.
 
-The `pp-changes.json` file contains the parameter fields to change:
+The `pp-changes.json` file is an object with the new values of the parameters that change, and no
+others. The names and the form of the values are those of `query protocol-parameters`:
 
 ```json
 {
-  "txFeePerByte": 44,
-  "txFeeFixed": 155381,
-  "maxBlockBodySize": 90112,
-  "maxTxSize": 16384
+  "maxTxSize": 16384,
+  "monetaryExpansion": 0.003,
+  "maxTxExecutionUnits": { "memory": 14000000, "steps": 10000000000 },
+  "govActionLifetime": 6,
+  "dRepActivity": 20
 }
 ```
+
+| Values | Parameters |
+|---|---|
+| Whole numbers | `txFeePerByte`, `txFeeFixed`, `maxBlockBodySize`, `maxTxSize`, `maxBlockHeaderSize`, `stakeAddressDeposit`, `stakePoolDeposit`, `poolRetireMaxEpoch`, `stakePoolTargetNum`, `minPoolCost`, `utxoCostPerByte`, `maxValueSize`, `collateralPercentage`, `maxCollateralInputs`, `committeeMinSize`, `committeeMaxTermLength`, `govActionLifetime`, `govActionDeposit`, `dRepDeposit`, `dRepActivity` |
+| Fractions, taken exactly as written | `poolPledgeInfluence`, `monetaryExpansion`, `treasuryCut`, `minFeeRefScriptCostPerByte` |
+| `{"memory": .., "steps": ..}` | `maxTxExecutionUnits`, `maxBlockExecutionUnits` |
+| `{"priceMemory": .., "priceSteps": ..}` | `executionUnitPrices` |
+| `{"PlutusV1": [..], "PlutusV2": [..], "PlutusV3": [..]}`, each language optional | `costModels` |
+| An object with all thresholds of the group | `poolVotingThresholds`, `dRepVotingThresholds` |
+
+An unknown name, `null`, a value of the wrong type or range, and the same parameter twice are errors
+that name the field. dugite-cli up to 2.8.0 ignored many of them, left out half of the parameters
+above, swapped memory and steps, and wrote `govActionLifetime`, `govActionDeposit` and `drepDeposit`
+(another name for `dRepDeposit`) as other parameters. Do not submit an action file that it made.
 
 ### Update Committee
 
