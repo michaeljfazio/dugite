@@ -18,7 +18,7 @@ use super::{decode_message, encode_message, BlockFetchMessage};
 /// `MsgBatchDone`, blocking the receive task and consuming unbounded memory
 /// through the `on_block` callback (which writes to storage and applies to
 /// ledger).  The Haskell typed protocol knows the exact expected block count;
-/// we approximate with a generous cap matching the server's `MAX_BLOCKS_PER_BATCH`.
+/// we approximate with a generous cap, more than we ever ask for.
 pub const MAX_BLOCKS_PER_FETCH: usize = 2_000;
 
 /// BlockFetch client for downloading block ranges.

@@ -172,37 +172,14 @@ pub const PROTOCOL_N2C_TXMONITOR: u16 = 9;
 #[cfg(test)]
 mod byte_limit_tests {
     use super::*;
-    use crate::error::{BlockLookupError, ProtocolError};
+    use crate::error::ProtocolError;
     use crate::mux::channel::MuxChannel;
-    use crate::{BlockProvider, Direction, ServedBlock, TipInfo};
+    use crate::protocol::chainsync::serve_core::test_support::TestChain;
+    use crate::Direction;
     use bytes::Bytes;
     use std::time::Duration;
-    use tokio::sync::{broadcast, mpsc};
+    use tokio::sync::mpsc;
     use tokio_util::sync::CancellationToken;
-
-    struct NoBlocks;
-
-    impl BlockProvider for NoBlocks {
-        fn get_block(&self, _hash: &[u8; 32]) -> Option<Vec<u8>> {
-            None
-        }
-        fn has_block(&self, _hash: &[u8; 32]) -> bool {
-            false
-        }
-        fn get_tip(&self) -> TipInfo {
-            TipInfo {
-                slot: 0,
-                hash: [0; 32],
-                block_number: 0,
-            }
-        }
-        fn get_next_block_after_slot(
-            &self,
-            _after_slot: u64,
-        ) -> Result<Option<ServedBlock>, BlockLookupError> {
-            Ok(None)
-        }
-    }
 
     struct NoLeios;
 
@@ -324,15 +301,15 @@ mod byte_limit_tests {
     #[tokio::test]
     async fn servers_refuse_a_message_too_long_for_its_state() {
         refuses_more_than(65_535, "StIdle", &[], async |channel| {
-            let (_blocks, blocks) = broadcast::channel(1);
-            let (_rollbacks, rollbacks) = broadcast::channel(1);
             let mut server = chainsync::server::ChainSyncServer::new();
-            let run = server.run(channel, &NoBlocks, blocks, rollbacks);
+            let chain = TestChain::new(vec![]);
+            let run = server.run(channel, &chain);
             run.await.unwrap_err()
         })
         .await;
         refuses_more_than(65_535, "BFIdle", &[], async |channel| {
-            let run = blockfetch::server::BlockFetchServer::run(channel, &NoBlocks);
+            let chain = TestChain::new(vec![]);
+            let run = blockfetch::server::BlockFetchServer::run(channel, &chain);
             run.await.unwrap_err()
         })
         .await;

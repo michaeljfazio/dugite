@@ -451,30 +451,22 @@ As pool registrations change over time (new pools register, existing pools updat
 
 Dugite implements full relay node behavior, propagating blocks received from upstream peers to all downstream N2N connections. This ensures that blocks flow through the network without requiring every node to sync directly from the block producer.
 
-### Broadcast Architecture
+### The Visible Chain
 
-Block propagation uses a `tokio::sync::broadcast` channel with a capacity of 512 announcements
-(raised from an original 64 to absorb burst fork events without triggering the receiver's lagged
-path, which would otherwise hand a downstream peer an incorrect rollback point). A parallel
-rollback-announcement channel has capacity 256 (raised from 16). The architecture has three
-components:
+Peers, local clients and gRPC clients see one chain, the *visible chain*. It is the ImmutableDB and
+the volatile blocks up to the last one that the ledger has fully validated, as cardano-node's current
+chain. Chain selection works on a chain of its own, whose last blocks the ledger may still refuse; a
+block that is refused is never served and never announced. When the node switches to a fork, the
+visible chain moves once, after the switch has settled.
 
-1. **Sender** — The node core holds a `broadcast::Sender<BlockAnnouncement>` obtained from the N2N server at startup. When the sync pipeline processes new blocks or the forge module produces a new block, it sends an announcement containing the slot, block hash, and block number.
-2. **Receivers** — Each N2N server connection spawns with its own `broadcast::Receiver` subscription. The connection handler uses `tokio::select!` to concurrently service mini-protocol messages and listen for block announcements.
-3. **Delivery** — When a downstream peer is waiting at the tip (having received `MsgAwaitReply` from ChainSync), an incoming block announcement triggers a `MsgRollForward` message to that peer, along with the block header. The peer can then fetch the full block body via BlockFetch.
+### Followers
 
-### Relay vs. Forger Announcements
+Each ChainSync server has a *follower* in the ChainDB (cardano-node's `Follower.hs`): the point up to
+which its client has the chain, or to which the client is to roll back.
 
-Both synced and forged blocks flow through the same broadcast channel:
-
-- **Synced blocks** — When the pipelined ChainSync client receives blocks from an upstream peer and the node is following the tip (strict mode), each batch's final block is announced to all downstream connections. This enables relay behavior where blocks received from one upstream peer propagate to all other connected peers.
-- **Forged blocks** — When the block producer creates a new block, it is announced through the same channel after being written to ChainDB and applied to the ledger.
-
-A parallel `broadcast::Sender<RollbackAnnouncement>` handles chain rollbacks, sending `MsgRollBackward` to downstream peers when the node's chain selection switches to a different fork.
-
-### Lagged Receivers
-
-If a downstream peer falls behind (e.g., slow network or processing), the broadcast channel's bounded capacity means the receiver may lag. Lagged receivers skip missed announcements and log the gap, ensuring a slow peer does not block propagation to others.
+1. **A block is added** — Once the ledger has applied a block, received or forged, the visible chain gets it and all followers are woken. A server whose client waits at the tip (after `MsgAwaitReply`) sends `MsgRollForward`. The client then gets the body with BlockFetch.
+2. **Blocks are dropped** — In the same step, each follower that stands on a dropped block is set back to the last block that is kept, and its client gets one `MsgRollBackward` to it. Other followers stay where they are.
+3. **A slow client** — It holds nothing up and misses nothing: its server asks for the next instruction when the client asks for the next header.
 
 ## Multiplexer
 

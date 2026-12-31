@@ -840,12 +840,10 @@ async fn a_client_that_leaves_without_a_release_lets_go_of_its_utxo_set() {
     });
     let validator = Arc::new(h.node.ledger_tx_validator());
     let (mempool, metrics) = (h.node.mempool.clone(), h.node.metrics.clone());
-    let (_blocks, blocks) = tokio::sync::broadcast::channel(1);
-    let (_rollbacks, rollbacks) = tokio::sync::broadcast::channel(1);
     let connection = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         super::Node::handle_n2c_connection(
-            stream, magic, states, provider, mempool, validator, blocks, rollbacks, metrics,
+            stream, magic, states, provider, mempool, validator, metrics,
         )
         .await
     });

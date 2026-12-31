@@ -84,6 +84,7 @@ fn database(dir: &std::path::Path, complete: bool) -> ChainDB {
         )
         .unwrap();
     }
+    db.shown();
     db
 }
 
@@ -125,10 +126,8 @@ async fn propose(h: &Harness, db: &Arc<SharedChainDb>, versions: &[u16]) -> Unix
     let validator = Arc::new(h.node.ledger_tx_validator());
     let (mempool, metrics) = (h.node.mempool.clone(), h.node.metrics.clone());
     tokio::spawn(async move {
-        let (_blocks, blocks) = tokio::sync::broadcast::channel(1);
-        let (_rollbacks, rollbacks) = tokio::sync::broadcast::channel(1);
         super::Node::handle_n2c_connection(
-            ours, magic, states, provider, mempool, validator, blocks, rollbacks, metrics,
+            ours, magic, states, provider, mempool, validator, metrics,
         )
         .await
     });

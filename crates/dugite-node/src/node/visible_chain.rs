@@ -1,8 +1,8 @@
 //! The node's side of the visible chain (`ChainDB::show_chain_to`), which ends at the last block
 //! that the ledger has validated.
 //!
-//! In shadow for now: it is kept and compared, and nobody is served from it. What would be a
-//! fault once peers and clients read it is logged as an error.
+//! Peers and local clients see this chain and no other. The step that moves it also moves and
+//! wakes their followers, so nothing else announces a block or a roll back.
 
 use std::collections::HashSet;
 
@@ -32,19 +32,19 @@ const NOT_STORED: &str = "the ledger's tip is not stored";
 
 /// What was logged last, so that a state that lasts is logged once.
 #[derive(Debug, Default)]
-pub(super) struct Shadow {
+pub(super) struct Watched {
     last: Mutex<Option<&'static str>>,
     /// Ledger and visible chain, as a tick found them apart and asked for a selection.
     apart: Mutex<Option<(Point, Point)>>,
     /// Every error, for the tests.
     #[cfg(test)]
     faults: Mutex<Vec<String>>,
-    /// From the adoption of a block to its announcement, and the step's part of that.
+    /// The adoption of a block, the time to its announcement, and the step's part of that.
     #[cfg(test)]
-    pub(super) times: Mutex<Vec<(std::time::Duration, std::time::Duration)>>,
+    pub(super) times: Mutex<Vec<(std::time::Instant, std::time::Duration, std::time::Duration)>>,
 }
 
-impl Shadow {
+impl Watched {
     /// Whether `state` is new. `None` is the state in which all is well.
     fn is_new(&self, state: Option<&'static str>) -> bool {
         std::mem::replace(&mut *self.last.lock(), state) != state
@@ -83,7 +83,7 @@ impl Shadow {
 }
 
 #[cfg(test)]
-impl Drop for Shadow {
+impl Drop for Watched {
     fn drop(&mut self) {
         let faults = self.take_faults();
         if !std::thread::panicking() {

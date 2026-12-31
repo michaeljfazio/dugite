@@ -1,5 +1,5 @@
-//! Where the server rolls a client back to: at its first `MsgRequestNext`, and
-//! when notices of chain switches are late, several, or lost.
+//! The exact messages a client gets: at its first `MsgRequestNext`, and when the chain switches,
+//! once or often, before it asks or while it waits.
 //!
 //! ouroboros-consensus 5.5.0.0 `ChainDB/Impl/Follower.hs`: a new follower
 //! starts at `RollBackTo GenesisPoint` (L245-246) and `followerForward` sets
@@ -15,14 +15,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
-use super::serve_core::test_support::ForkAwareMockProvider;
-use super::server::{BlockAnnouncement, ChainSyncServer, RollbackAnnouncement};
+use super::serve_core::test_support::TestChain;
+use super::server::ChainSyncServer;
 use super::{decode_message, decode_message_n2c, encode_message, ChainSyncMessage};
 use crate::codec::Point;
 use crate::mux::{channel::MuxChannel, Direction};
 use crate::protocol::local_chainsync::server::LocalChainSyncServer;
+use crate::ServedBlock;
 
 #[derive(Clone, Copy, Debug)]
 enum Wire {
@@ -49,34 +50,27 @@ fn cbor(slot: u64) -> Vec<u8> {
     ]
 }
 
-/// How many notices the server's channel holds.
-const NOTICES: usize = 16;
+/// More switches than any queue of them would hold.
+const MANY: usize = 300;
+
+fn blocks(slots: &[u64]) -> Vec<ServedBlock> {
+    slots.iter().map(|s| (*s, hash(*s), cbor(*s))).collect()
+}
 
 /// A client of a server whose chain is A@30, B@40, C@50, D@60.
 struct Client {
-    chain: ForkAwareMockProvider,
+    chain: TestChain,
     to_server: mpsc::Sender<Bytes>,
     from_server: mpsc::Receiver<(u16, Direction, Bytes)>,
-    rollbacks: broadcast::Sender<RollbackAnnouncement>,
-    blocks: broadcast::Sender<BlockAnnouncement>,
     wire: Wire,
 }
 
 impl Client {
     fn of(wire: Wire) -> Self {
-        let chain = ForkAwareMockProvider::new();
-        for (n, slot) in [30, 40, 50, 60].into_iter().enumerate() {
-            let prev = if n == 0 { [0; 32] } else { hash(slot - 10) };
-            chain.push_on_chain(slot, hash(slot), prev, n as u64 + 1, cbor(slot));
-        }
-        let served = ForkAwareMockProvider {
-            chain: chain.chain.clone(),
-            store: chain.store.clone(),
-        };
+        let chain = TestChain::new(blocks(&[30, 40, 50, 60]));
+        let served = chain.clone();
         let (egress_tx, from_server) = mpsc::channel(64);
         let (to_server, ingress_rx) = mpsc::channel(64);
-        let (blocks, blocks_rx) = broadcast::channel(16);
-        let (rollbacks, rollbacks_rx) = broadcast::channel(NOTICES);
         let mut channel = MuxChannel::new(
             2,
             Direction::ResponderDir,
@@ -88,22 +82,14 @@ impl Client {
         tokio::spawn(async move {
             let (ch, p) = (&mut channel, &served);
             match wire {
-                Wire::N2N => {
-                    let mut server = ChainSyncServer::new();
-                    server.run(ch, p, blocks_rx, rollbacks_rx).await
-                }
-                Wire::N2C => {
-                    let mut server = LocalChainSyncServer::new();
-                    server.run(ch, p, blocks_rx, rollbacks_rx).await
-                }
+                Wire::N2N => ChainSyncServer::new().run(ch, p).await,
+                Wire::N2C => LocalChainSyncServer::new().run(ch, p).await,
             }
         });
         Self {
             chain,
             to_server,
             from_server,
-            rollbacks,
-            blocks,
             wire,
         }
     }
@@ -123,27 +109,6 @@ impl Client {
             Wire::N2N => decode_message(&reply.2).unwrap(),
             Wire::N2C => decode_message_n2c(&reply.2).unwrap(),
         }
-    }
-
-    /// The next request is not answered: the server ends the session.
-    async fn is_dropped(&mut self) -> bool {
-        let request = Bytes::from(encode_message(&ChainSyncMessage::MsgRequestNext));
-        // The server may have ended before the request.
-        let _ = self.to_server.send(request).await;
-        let reply = tokio::time::timeout(Duration::from_secs(5), self.from_server.recv());
-        reply.await.expect("neither a reply nor an end").is_none()
-    }
-
-    /// The new chain's tip is announced, and the server sees it while its client
-    /// asks nothing.
-    async fn announce_the_new_tip(&self) {
-        let tip = BlockAnnouncement {
-            slot: 70,
-            hash: hash(70),
-            block_number: 5,
-        };
-        self.blocks.send(tip).unwrap();
-        self.let_the_server_run().await;
     }
 
     async fn let_the_server_run(&self) {
@@ -201,44 +166,16 @@ impl Client {
         }
     }
 
-    /// The chain becomes A@30, X@35, Y@45, Z@55, W@70.
+    /// The chain becomes A@30, X@35, Y@45, Z@55, W@70. The blocks it leaves are gone.
     fn switch_chain(&self) {
-        let fork = [35, 45, 55, 70];
-        let mut prev = 30;
-        for (n, slot) in fork.into_iter().enumerate() {
-            let no = n as u64 + 2;
-            self.chain
-                .put_fork(slot, hash(slot), hash(prev), no, cbor(slot));
-            prev = slot;
-        }
-        self.chain
-            .replace_chain([30, 35, 45, 55, 70].map(hash).to_vec());
+        self.chain.switch(at(30), blocks(&[35, 45, 55, 70]));
     }
 
-    fn announce_the_switch(&self) {
-        self.announce_a_cut(30, &[40, 50, 60]);
-    }
-
-    /// The new branch had a block at 65 for a while.
-    fn announce_a_cut_at_55(&self) {
-        self.announce_a_cut(55, &[65]);
-    }
-
-    fn announce_a_cut(&self, slot: u64, dropped: &[u64]) {
-        self.rollbacks
-            .send(RollbackAnnouncement {
-                slot,
-                hash: hash(slot),
-                dropped: dropped.iter().map(|slot| hash(*slot)).collect(),
-            })
-            .unwrap();
-    }
-
-    /// The blocks that the first switch left are deleted from the VolatileDB.
-    fn delete_the_old_branch(&self) {
-        let mut store = self.chain.store.lock().unwrap();
-        for slot in [40, 50, 60] {
-            store.remove(&hash(slot)).unwrap();
+    /// The new branch goes to 65 and back to 70, `times` times.
+    fn switch_at_55(&self, times: usize) {
+        for _ in 0..times {
+            self.chain.switch(at(55), blocks(&[65]));
+            self.chain.switch(at(55), blocks(&[70]));
         }
     }
 
@@ -317,160 +254,118 @@ async fn a_failed_intersection_changes_nothing() {
     }
 }
 
-/// The chain switches between the intersection and the first request. The
-/// announcement of the switch is sent only after the ledger has followed, so
-/// the server may have rolled the client back from the chain by then.
+/// The chain switches between the intersection and the first request: one rollback, to the fork.
 #[tokio::test]
 async fn a_switch_before_the_first_request_gives_one_rollback_to_the_fork() {
-    #[derive(Clone, Copy, Debug)]
-    enum Announced {
-        BeforeTheFirstRequest,
-        AfterTheRollback,
-        AfterABlock,
-    }
-    use Announced::*;
     for wire in BOTH {
-        for announced in [BeforeTheFirstRequest, AfterTheRollback, AfterABlock] {
+        for more in [0, 1, MANY] {
             for (slot, back_to) in [(60, 30), (40, 30), (30, 30), (0, 0)] {
-                let case = format!("{wire:?} {announced:?} from {slot}");
+                let case = format!("{wire:?} from {slot}, {more} more");
                 let mut client = Client::of(wire);
                 client.intersects_at(slot).await;
                 client.switch_chain();
-                if matches!(announced, BeforeTheFirstRequest) {
-                    client.announce_the_switch();
-                }
+                client.switch_at_55(more);
                 assert_eq!(client.next().await, ("back", back_to), "{case}");
-                if matches!(announced, AfterTheRollback) {
-                    client.announce_the_switch();
-                }
                 if back_to == 0 {
                     assert_eq!(client.next().await, ("forward", 30), "{case}");
                 }
-                assert_eq!(client.next().await, ("forward", 35), "{case}");
-                if matches!(announced, AfterABlock) {
-                    client.announce_the_switch();
-                }
-                for next in [45, 55, 70] {
-                    assert_eq!(client.next().await, ("forward", next), "{case}");
-                }
-            }
-        }
-    }
-}
-
-/// A switch that is announced after the client intersected on the new chain
-/// is not news to that client.
-#[tokio::test]
-async fn an_older_switch_does_not_move_a_client_that_is_on_the_new_chain() {
-    for wire in BOTH {
-        let mut client = Client::of(wire);
-        client.switch_chain();
-        client.intersects_at(45).await;
-        client.announce_the_switch();
-        assert_eq!(client.next().await, ("back", 45), "{wire:?}");
-        assert_eq!(client.next().await, ("forward", 55), "{wire:?}");
-    }
-}
-
-/// More notices than the channel holds are sent while the client waits at the
-/// old tip. It knows nothing of the new branch, so only the common ancestor
-/// will do: not our tip, and not a point from one of the notices left.
-#[tokio::test]
-async fn lost_notices_do_not_send_a_waiting_client_to_a_block_it_never_saw() {
-    for wire in BOTH {
-        let mut client = Client::of(wire);
-        client.intersects_at(60).await;
-        assert_eq!(client.next().await, ("back", 60), "{wire:?}");
-        assert_eq!(client.next().await, ("await", 0), "{wire:?}");
-        // No await point: the server runs only when all of it has happened.
-        client.switch_chain();
-        client.announce_the_switch();
-        for _ in 0..NOTICES + 4 {
-            client.announce_a_cut_at_55();
-        }
-        assert_eq!(client.awaited().await, ("back", 30), "{wire:?}");
-        client.gets_the_new_branch(&format!("{wire:?}")).await;
-    }
-}
-
-/// The same between two requests, with and without a loss: the chain left the
-/// client's branch at 30 and then switched again at 55.
-#[tokio::test]
-async fn a_second_switch_does_not_hide_the_first() {
-    for wire in BOTH {
-        for more in [1, NOTICES + 4] {
-            let case = format!("{wire:?}, {more} more");
-            let mut client = Client::of(wire);
-            client.intersects_at(50).await;
-            assert_eq!(client.next().await, ("back", 50), "{case}");
-            assert_eq!(client.next().await, ("forward", 60), "{case}");
-            client.switch_chain();
-            client.announce_the_switch();
-            for _ in 0..more {
-                client.announce_a_cut_at_55();
-            }
-            assert_eq!(client.next().await, ("back", 30), "{case}");
-            client.gets_the_new_branch(&case).await;
-        }
-    }
-}
-
-/// The client asks nothing for so long that its block is deleted from the
-/// VolatileDB: its ancestors cannot be walked any more and the notices are the
-/// only record of the fork. If the one for its block is lost too, the session
-/// ends: a rollback to genesis would make a local client throw away all it has.
-#[tokio::test]
-async fn a_deleted_block_is_rolled_back_by_the_notices() {
-    for wire in BOTH {
-        for served_first in [false, true] {
-            for (more, back_to) in [(0, Some(30)), (1, Some(30)), (NOTICES + 4, None)] {
-                let case = format!("{wire:?}, served {served_first}, {more} more");
-                let mut client = Client::of(wire);
-                client.intersects_at(60).await;
-                if served_first {
-                    assert_eq!(client.next().await, ("back", 60), "{case}");
-                }
-                client.switch_chain();
-                client.delete_the_old_branch();
-                client.announce_the_switch();
-                for _ in 0..more {
-                    client.announce_a_cut_at_55();
-                }
-                let Some(back_to) = back_to else {
-                    assert!(client.is_dropped().await, "{case}");
-                    continue;
-                };
-                assert_eq!(client.next().await, ("back", back_to), "{case}");
                 client.gets_the_new_branch(&case).await;
             }
         }
     }
 }
 
-/// The chain switches while the client asks nothing, and the old branch is deleted
-/// before it asks again. A switch in the store sends no notice, so the server has
-/// to look when the new tip is announced, as Haskell's `switchFork` moves a
-/// follower when the chain changes. Notices that come later, or too many, change
-/// nothing.
+/// A switch that is older than the client's intersection is not news to it.
+#[tokio::test]
+async fn an_older_switch_does_not_move_a_client_that_is_on_the_new_chain() {
+    for wire in BOTH {
+        let mut client = Client::of(wire);
+        client.switch_chain();
+        client.intersects_at(45).await;
+        assert_eq!(client.next().await, ("back", 45), "{wire:?}");
+        assert_eq!(client.next().await, ("forward", 55), "{wire:?}");
+    }
+}
+
+/// The chain switches while the client waits at the old tip, once or often. It knows nothing of
+/// the new branch, so only the common ancestor will do.
+#[tokio::test]
+async fn a_waiting_client_goes_back_to_a_block_it_has() {
+    for wire in BOTH {
+        for more in [0, 1, MANY] {
+            let case = format!("{wire:?}, {more} more");
+            let mut client = Client::of(wire);
+            client.intersects_at(60).await;
+            assert_eq!(client.next().await, ("back", 60), "{case}");
+            assert_eq!(client.next().await, ("await", 0), "{case}");
+            // No await point: the server runs only when all of it has happened.
+            client.switch_chain();
+            client.switch_at_55(more);
+            assert_eq!(client.awaited().await, ("back", 30), "{case}");
+            client.gets_the_new_branch(&case).await;
+        }
+    }
+}
+
+/// The chain is cut below the waiting client and goes on only later: it is told of the cut at
+/// once, waits again, and gets the new blocks.
+#[tokio::test]
+async fn a_cut_is_told_before_the_new_blocks_come() {
+    for wire in BOTH {
+        let mut client = Client::of(wire);
+        client.intersects_at(60).await;
+        assert_eq!(client.next().await, ("back", 60), "{wire:?}");
+        assert_eq!(client.next().await, ("await", 0), "{wire:?}");
+        client.chain.switch(at(40), Vec::new());
+        assert_eq!(client.awaited().await, ("back", 40), "{wire:?}");
+        assert_eq!(client.next().await, ("await", 0), "{wire:?}");
+        client.chain.switch(at(40), blocks(&[45, 55]));
+        assert_eq!(client.awaited().await, ("forward", 45), "{wire:?}");
+        assert_eq!(client.next().await, ("forward", 55), "{wire:?}");
+        assert_eq!(client.next().await, ("await", 0), "{wire:?}");
+    }
+}
+
+/// Two switches between two requests: the second leaves the new branch, which the client never
+/// saw, below or above the first fork.
+#[tokio::test]
+async fn a_second_switch_does_not_hide_the_first() {
+    for wire in BOTH {
+        for (second, then) in [(45, 30), (30, 30), (0, 0)] {
+            let case = format!("{wire:?}, second at {second}");
+            let mut client = Client::of(wire);
+            client.intersects_at(50).await;
+            assert_eq!(client.next().await, ("back", 50), "{case}");
+            assert_eq!(client.next().await, ("forward", 60), "{case}");
+            client.switch_chain();
+            client.chain.switch(at(second), blocks(&[80]));
+            assert_eq!(client.next().await, ("back", then), "{case}");
+            for slot in [35, 45, 80] {
+                if slot == 80 || slot <= second {
+                    assert_eq!(client.next().await, ("forward", slot), "{case}");
+                }
+            }
+            assert_eq!(client.next().await, ("await", 0), "{case}");
+        }
+    }
+}
+
+/// The chain switches while the client asks nothing, and the server has seen it or not.
 #[tokio::test]
 async fn an_idle_client_is_moved_when_the_chain_switches() {
     for wire in BOTH {
         for (slot, back_to) in [(60, 30), (40, 30), (30, 30)] {
             for served_first in [false, true] {
-                for notices in [0, 1, NOTICES + 4] {
-                    let case =
-                        format!("{wire:?} at {slot}, served {served_first}, {notices} notices");
+                for more in [0, 1, MANY] {
+                    let case = format!("{wire:?} at {slot}, served {served_first}, {more} more");
                     let mut client = Client::of(wire);
                     client.intersects_at(slot).await;
                     if served_first {
                         assert_eq!(client.next().await, ("back", slot), "{case}");
                     }
                     client.switch_chain();
-                    client.announce_the_new_tip().await;
-                    client.delete_the_old_branch();
-                    for _ in 0..notices {
-                        client.announce_a_cut_at_55();
-                    }
+                    client.let_the_server_run().await;
+                    client.switch_at_55(more);
                     client.let_the_server_run().await;
                     // Served up to 30 and still on the chain: no rollback is due.
                     if !(served_first && slot == back_to) {
@@ -483,43 +378,14 @@ async fn an_idle_client_is_moved_when_the_chain_switches() {
     }
 }
 
-/// A notice moves an idle client at once, before more of them push it out of the
-/// queue. The old branch is gone from the store by then.
-#[tokio::test]
-async fn an_idle_client_is_moved_by_a_notice() {
-    for wire in BOTH {
-        let mut client = Client::of(wire);
-        client.intersects_at(50).await;
-        assert_eq!(client.next().await, ("back", 50), "{wire:?}");
-        client.switch_chain();
-        client.delete_the_old_branch();
-        client.announce_the_switch();
-        client.let_the_server_run().await;
-        for _ in 0..NOTICES + 4 {
-            client.announce_a_cut_at_55();
-        }
-        assert_eq!(client.next().await, ("back", 30), "{wire:?}");
-        client.gets_the_new_branch(&format!("{wire:?}")).await;
-    }
-}
-
-/// A branch that leaves the chain at genesis is rolled back to genesis, while its
-/// blocks are stored and after they were deleted, with a notice that says so.
+/// A branch that leaves the chain at genesis is rolled back to genesis.
 #[tokio::test]
 async fn genesis_is_the_answer_when_it_is_the_intersection() {
     for wire in BOTH {
-        for noticed in [false, true] {
-            let case = format!("{wire:?}, noticed {noticed}");
-            let mut client = Client::of(wire);
-            client.intersects_at(60).await;
-            client.chain.put_fork(25, hash(25), [0; 32], 1, cbor(25));
-            client.chain.replace_chain(vec![hash(25)]);
-            if noticed {
-                client.delete_the_old_branch();
-                client.announce_a_cut(0, &[30, 40, 50, 60]);
-            }
-            assert_eq!(client.next().await, ("back", 0), "{case}");
-            assert_eq!(client.next().await, ("forward", 25), "{case}");
-        }
+        let mut client = Client::of(wire);
+        client.intersects_at(60).await;
+        client.chain.switch(Point::Origin, blocks(&[25]));
+        assert_eq!(client.next().await, ("back", 0), "{wire:?}");
+        assert_eq!(client.next().await, ("forward", 25), "{wire:?}");
     }
 }

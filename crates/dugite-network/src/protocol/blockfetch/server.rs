@@ -39,8 +39,10 @@
 //! `encodeDiskHfcBlock` produces, the stored bytes need NO structural
 //! transformation — they are placed verbatim inside tag(24).
 //!
-//! ## Range validation
-//! - Maximum blocks per batch: 100 (prevents memory exhaustion)
+//! ## Ranges
+//! A range that is accepted is served whole, as it was at that moment ([`BlockProvider::range`]).
+//! There is no limit on its blocks, as in cardano-node: a batch that ends early is a violation of
+//! the protocol, for which the peer leaves. [`BLOCKS_PER_READ`] of them are in memory at a time.
 
 use std::io::Write as _;
 
@@ -50,31 +52,13 @@ use crate::codec::Point;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
 use crate::protocol::{recv_in_state, CBOR_TAG_EMBEDDED, SMALL_BYTE_LIMIT};
-use crate::{BlockLookupError, BlockProvider};
+use crate::{BlockLookupError, BlockProvider, BlockRange};
 
 use super::{decode_message, encode_message, BlockFetchMessage, TAG_BLOCK};
 
-/// Safety limit on blocks pre-collected per batch response.
-///
-/// This is a **block count** limit, not a slot count limit.  The slot range
-/// `(from_slot, to_slot)` defines the range boundaries, but the `limit`
-/// parameter passed to `get_blocks_in_range()` caps the number of actual
-/// blocks returned from the iterator.
-///
-/// The Haskell BlockFetch client expects ALL blocks between from_point and
-/// to_point to be served in a single batch.  Sending fewer triggers
-/// `BlockFetchProtocolFailureTooFewBlocks`.  Typical ranges are 10–200
-/// blocks; in dense chain regions they can reach ~500.  We set a generous
-/// upper bound to prevent unbounded memory use from malicious requests.
-pub const MAX_BLOCKS_PER_BATCH: usize = 2000;
-
-/// Blocks fetched per look-ahead chunk while streaming a range (#878).
-///
-/// Caps per-connection memory at O(STREAM_CHUNK) full block CBORs instead of
-/// pre-collecting the whole batch. A multiple of the ChainDB's internal
-/// 50-block lock chunk so the chunked-lock optimisation (which keeps
-/// `get_blocks_in_range` off the per-block `blocking_read` path) is preserved.
-pub const STREAM_CHUNK: usize = 200;
+/// How many blocks of a range are read at a time, and so kept in memory for a peer (#878).
+/// The ChainDB is locked once for them.
+pub const BLOCKS_PER_READ: usize = 50;
 
 /// The end of a session over a range that we cannot read.
 fn unreadable(from_slot: u64, to_slot: u64, source: BlockLookupError) -> ProtocolError {
@@ -145,7 +129,6 @@ impl BlockFetchServer {
         from: &Point,
         to: &Point,
     ) -> Result<(), ProtocolError> {
-        // Validate range — extract from_slot for iteration.
         let from_slot = match from {
             Point::Origin => 0,
             Point::Specific(slot, _) => *slot,
@@ -155,12 +138,7 @@ impl BlockFetchServer {
             Point::Specific(slot, _) => *slot,
         };
 
-        // B18: Enforce a slot span limit in addition to the block count cap.
-        // MAX_BLOCKS_PER_BATCH caps the number of blocks returned, but the
-        // ImmutableDB secondary index must still be scanned over the full
-        // requested slot range to count blocks.  A request spanning millions of
-        // slots (e.g. slot 0 → slot 50,000,000) causes an I/O-intensive index
-        // scan even though only MAX_BLOCKS_PER_BATCH blocks are eventually sent.
+        // B18: a limit on the slots of a range, which cardano-node does not have.
         //
         // We choose MAX_SLOT_SPAN = 432,000 (5 days × 86,400 slots/day).  A
         // legitimate Haskell bulk-sync request spans at most a few thousand
@@ -178,154 +156,40 @@ impl BlockFetchServer {
             return Ok(());
         }
 
-        // Verify we have the starting block.
-        let have_from = match from {
-            Point::Origin => true,
-            Point::Specific(_, hash) => block_provider.has_block(hash),
-        };
-
-        if !have_from {
+        // cardano-node looks both ends up by hash and answers `MsgNoBlocks` ("The range is not in
+        // the ChainDB or it forks off more than @k@ blocks back", ouroboros-consensus 12.0.1
+        // `MiniProtocol/BlockFetch/Server.hs`). Unlike cardano-node we do not serve a range on a
+        // fork that we still have. An index that cannot be read says nothing about the chain,
+        // so it is not `MsgNoBlocks`: `ChainDB.stream` throws, which ends the connection.
+        let range = block_provider.range(from, to);
+        let Some(range) = range.map_err(|e| unreadable(from_slot, to_slot, e))? else {
             let no_blocks = encode_message(&BlockFetchMessage::MsgNoBlocks);
             channel.send(no_blocks).await.map_err(ProtocolError::from)?;
             return Ok(());
-        }
-
-        // #878: stream the range in bounded look-ahead chunks instead of
-        // pre-collecting the whole batch (up to MAX_BLOCKS_PER_BATCH full block
-        // CBORs ≈ 180 MB on mainnet) into one owned Vec. Per-connection memory
-        // is now O(STREAM_CHUNK) blocks regardless of range size, so N
-        // concurrent adversarial dense-range requests can no longer multiply a
-        // huge pinned allocation. The chunk size is a multiple of the ChainDB's
-        // internal 50-block lock chunk, so the chunked-lock optimisation that
-        // keeps get_blocks_in_range() off the per-block blocking_read path is
-        // preserved.
-        Self::stream_range(
-            channel,
-            block_provider,
-            from,
-            to,
-            from_slot,
-            to_slot,
-            STREAM_CHUNK,
-        )
-        .await
+        };
+        Self::stream_range(channel, range, (from_slot, to_slot), BLOCKS_PER_READ).await
     }
 
-    /// Stream the blocks of `[from, to]` (inclusive by POINT) to the client in
-    /// bounded look-ahead chunks, holding at most `chunk_size` block CBORs in
-    /// memory at once (#878).
+    /// Stream `range`, whose ends are in the slots `slots`: `MsgStartBatch`, its blocks, and
+    /// `MsgBatchDone`. `per_read` blocks are in memory at a time.
     ///
-    /// Emits `MsgStartBatch → MsgBlock* → MsgBatchDone`, or `MsgNoBlocks` if the
-    /// range yields nothing. The cursor advances by POINT (via the last emitted
-    /// block's hash) so a Byron EBB and the same-slot first main block of the
-    /// epoch are both served across a chunk boundary, matching the point-inclusive
-    /// semantics of the previous collect-then-trim implementation:
-    /// - leading same-slot siblings that precede the requested `from` hash are
-    ///   dropped, and
-    /// - streaming stops the instant the requested `to` hash is emitted, so
-    ///   trailing same-slot siblings after `to` are never sent.
-    #[allow(clippy::too_many_arguments)]
-    async fn stream_range<B: BlockProvider>(
+    /// A block that is gone ends the session and not the batch, as `BlockGCed` does.
+    async fn stream_range(
         channel: &mut MuxChannel,
-        block_provider: &B,
-        from: &Point,
-        to: &Point,
-        from_slot: u64,
-        to_slot: u64,
-        chunk_size: usize,
+        mut range: Box<dyn BlockRange>,
+        slots: (u64, u64),
+        per_read: usize,
     ) -> Result<(), ProtocolError> {
-        let from_hash: Option<[u8; 32]> = match from {
-            Point::Specific(_, h) => Some(*h),
-            Point::Origin => None,
-        };
-        let to_hash: Option<[u8; 32]> = match to {
-            Point::Specific(_, h) => Some(*h),
-            Point::Origin => None,
-        };
-
-        // We may have switched to another chain since we announced `to`. The
-        // blocks that we have between the two slots now are not the range the
-        // client asked for. cardano-node looks both ends up by hash and answers
-        // `MsgNoBlocks` ("The range is not in the ChainDB or it forks off more
-        // than @k@ blocks back", ouroboros-consensus 5.5.0.0
-        // `MiniProtocol/BlockFetch/Server.hs`). Unlike cardano-node we do not
-        // serve a range on a fork that we still have. Both ends are points: a hash
-        // of ours with another slot is not a block we have.
-        // Asked before anything is read, which spares the reads, and again after
-        // the first blocks are read: a switch in between shows.
-        // An index that cannot be read says nothing about the chain, so it is not
-        // `MsgNoBlocks`: `ChainDB.stream` throws, which ends the connection.
-        let end_is_on_chain = || match to_hash.map(|h| block_provider.canonical_point_slot(&h)) {
-            None => Ok(true),
-            Some(Ok(slot)) => Ok(slot == Some(to_slot)),
-            Some(Err(source)) => Err(unreadable(to_slot, to_slot, source)),
-        };
-        if !end_is_on_chain()? {
-            let no_blocks = encode_message(&BlockFetchMessage::MsgNoBlocks);
-            channel.send(no_blocks).await.map_err(ProtocolError::from)?;
-            return Ok(());
-        }
-
-        let mut cursor_slot = from_slot;
-        // Hash of the last block emitted in the previous chunk. Because a slot
-        // can hold two blocks (EBB + main) we advance the cursor by slot but
-        // re-fetch from `cursor_slot`, then skip forward through this hash so
-        // the boundary block is emitted exactly once.
-        let mut boundary_hash: Option<[u8; 32]> = None;
-        // Until the requested `from` hash is reached we are trimming leading
-        // same-slot siblings that precede it (Point::Origin has no such trim).
-        let mut reached_from = from_hash.is_none();
-        let mut started = false;
+        let start = encode_message(&BlockFetchMessage::MsgStartBatch);
+        channel.send(start).await.map_err(ProtocolError::from)?;
         let mut sent = 0usize;
-
-        'chunks: loop {
-            let chunk = block_provider
-                .get_blocks_in_range(cursor_slot, to_slot, chunk_size)
-                .map_err(|source| unreadable(cursor_slot, to_slot, source))?;
-            if chunk.is_empty() {
+        loop {
+            let blocks = range.next_blocks(per_read);
+            let blocks = blocks.map_err(|e| unreadable(slots.0, slots.1, e))?;
+            if blocks.is_empty() {
                 break;
             }
-            let full_chunk = chunk.len() >= chunk_size;
-            if !started && !end_is_on_chain()? {
-                break;
-            }
-            let last_slot = chunk.last().unwrap().0;
-            let last_hash = chunk.last().unwrap().1;
-
-            // Skip the overlap already emitted at the end of the previous chunk.
-            let mut i = 0usize;
-            if let Some(b) = boundary_hash {
-                while i < chunk.len() && chunk[i].1 != b {
-                    i += 1;
-                }
-                if i < chunk.len() {
-                    i += 1; // skip the boundary block itself
-                }
-            }
-
-            let mut emitted_this_chunk = false;
-            while i < chunk.len() {
-                let (slot, hash, block_cbor) = &chunk[i];
-                i += 1;
-
-                if !reached_from {
-                    // Leading trim: drop same-slot siblings before `from`.
-                    if *slot > from_slot {
-                        break 'chunks; // `from` is not on our chain
-                    }
-                    if Some(*hash) == from_hash {
-                        reached_from = true;
-                    } else {
-                        continue;
-                    }
-                }
-
-                if !started {
-                    let start = encode_message(&BlockFetchMessage::MsgStartBatch);
-                    channel.send(start).await.map_err(ProtocolError::from)?;
-                    started = true;
-                }
-
+            for (slot, hash, block_cbor) in blocks {
                 tracing::debug!(
                     slot,
                     hash = hex::encode(hash),
@@ -334,7 +198,7 @@ impl BlockFetchServer {
                 );
                 // MsgBlock: [4, tag(24) bstr(stored_block_cbor)]. Stored CBOR is
                 // already the [era_word, body] layout encodeDiskHfcBlock emits.
-                let block_msg = Self::encode_hfc_msg_block(block_cbor).map_err(|reason| {
+                let block_msg = Self::encode_hfc_msg_block(&block_cbor).map_err(|reason| {
                     ProtocolError::CborDecode {
                         protocol: "BlockFetch",
                         reason: format!("HFC wrapping failed: {reason}"),
@@ -342,48 +206,16 @@ impl BlockFetchServer {
                 })?;
                 channel.send(block_msg).await.map_err(ProtocolError::from)?;
                 sent += 1;
-                emitted_this_chunk = true;
-
-                // Trailing trim: stop the instant we emit the `to` block, and
-                // never exceed the batch cap.
-                if to_hash == Some(*hash) || sent >= MAX_BLOCKS_PER_BATCH {
-                    break 'chunks;
-                }
-            }
-
-            if !full_chunk {
-                // The provider returned fewer than a full chunk — end of range.
-                break;
-            }
-            if emitted_this_chunk {
-                // Re-fetch from the last emitted slot next round and skip past
-                // the boundary block (handles a same-slot sibling straddling
-                // the chunk edge).
-                boundary_hash = Some(last_hash);
-                cursor_slot = last_slot;
-            } else {
-                // A full chunk whose blocks were ALL already emitted (both
-                // same-slot siblings of `last_slot` sent in prior chunks). The
-                // slot-keyed re-fetch would loop forever; advance past the slot.
-                boundary_hash = None;
-                cursor_slot = last_slot + 1;
             }
         }
-
-        if started {
-            let done = encode_message(&BlockFetchMessage::MsgBatchDone);
-            channel.send(done).await.map_err(ProtocolError::from)?;
-            tracing::debug!(
-                block_count = sent,
-                from_slot,
-                to_slot,
-                "blockfetch server: streamed batch"
-            );
-        } else {
-            let no_blocks = encode_message(&BlockFetchMessage::MsgNoBlocks);
-            channel.send(no_blocks).await.map_err(ProtocolError::from)?;
-        }
-
+        let done = encode_message(&BlockFetchMessage::MsgBatchDone);
+        channel.send(done).await.map_err(ProtocolError::from)?;
+        tracing::debug!(
+            block_count = sent,
+            from_slot = slots.0,
+            to_slot = slots.1,
+            "blockfetch server: streamed batch"
+        );
         Ok(())
     }
 
@@ -469,6 +301,9 @@ mod tests {
     }
 
     impl BlockProvider for MockBlockProvider {
+        fn new_follower(&self) -> Box<dyn crate::ChainFollower> {
+            unreachable!("BlockFetch follows no chain")
+        }
         fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
             self.blocks
                 .iter()
@@ -520,6 +355,50 @@ mod tests {
                 return Ok(self.blocks.get(pos + 1).cloned());
             }
             self.get_next_block_after_slot(slot)
+        }
+
+        fn range(
+            &self,
+            from: &Point,
+            to: &Point,
+        ) -> Result<Option<Box<dyn BlockRange>>, BlockLookupError> {
+            Ok(self.path(from, to, Default::default()))
+        }
+    }
+
+    /// The blocks of a range, taken when it was asked for.
+    struct Path {
+        blocks: std::collections::VecDeque<ServedBlock>,
+        /// How many blocks the server has read.
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl BlockRange for Path {
+        fn next_blocks(&mut self, limit: usize) -> Result<Vec<ServedBlock>, BlockLookupError> {
+            let next = limit.min(self.blocks.len());
+            self.reads
+                .fetch_add(next, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.blocks.drain(..next).collect())
+        }
+    }
+
+    impl MockBlockProvider {
+        fn path(
+            &self,
+            from: &Point,
+            to: &Point,
+            reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Option<Box<dyn BlockRange>> {
+            let at = |point: &Point| match point {
+                Point::Origin => Some(0),
+                Point::Specific(slot, hash) => {
+                    let is_it = |b: &ServedBlock| (b.0, b.1) == (*slot, *hash);
+                    self.blocks.iter().position(is_it)
+                }
+            };
+            let blocks = self.blocks.get(at(from)?..=at(to)?)?;
+            let blocks = blocks.to_vec().into();
+            Some(Box::new(Path { blocks, reads }))
         }
     }
 
@@ -677,26 +556,11 @@ mod tests {
         chunk_size: usize,
     ) -> Vec<Vec<u8>> {
         let (mut channel, mut egress_rx, _ingress_tx) = make_test_channel();
-        let from_slot = match &from {
-            Point::Origin => 0,
-            Point::Specific(s, _) => *s,
-        };
-        let to_slot = match &to {
-            Point::Origin => 0,
-            Point::Specific(s, _) => *s,
-        };
+        let range = provider.range(&from, &to).unwrap().expect("a range");
         let handle = tokio::spawn(async move {
-            BlockFetchServer::stream_range(
-                &mut channel,
-                &provider,
-                &from,
-                &to,
-                from_slot,
-                to_slot,
-                chunk_size,
-            )
-            .await
-            .unwrap();
+            BlockFetchServer::stream_range(&mut channel, range, (0, 0), chunk_size)
+                .await
+                .unwrap();
         });
 
         let mut blocks = Vec::new();
@@ -903,44 +767,6 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn batch_range_uses_single_lock_acquisition() {
-        // Verify that get_blocks_in_range() returns all blocks in a contiguous
-        // slot range, exercising the default trait implementation which delegates
-        // to get_block_at_or_after_slot / get_next_block_after_slot.
-        let blocks: Vec<_> = (0..5u64)
-            .map(|i| {
-                let mut h = [0u8; 32];
-                h[0] = i as u8;
-                (i * 10 + 10, h, make_storage_block(7, &[i as u8]))
-            })
-            .collect();
-
-        let provider = MockBlockProvider {
-            blocks: blocks.clone(),
-        };
-
-        // Use the default trait implementation.
-        let result = provider.get_blocks_in_range(10, 50, 100).unwrap();
-        assert_eq!(result.len(), 5, "should return all 5 blocks in range");
-        for (i, (slot, hash, _cbor)) in result.iter().enumerate() {
-            assert_eq!(*slot, (i as u64) * 10 + 10);
-            assert_eq!(hash[0], i as u8);
-        }
-
-        // Partial range.
-        let partial = provider.get_blocks_in_range(20, 40, 100).unwrap();
-        assert_eq!(partial.len(), 3, "should return blocks at slots 20, 30, 40");
-
-        // Limit enforcement.
-        let limited = provider.get_blocks_in_range(10, 50, 2).unwrap();
-        assert_eq!(limited.len(), 2, "limit should cap at 2 blocks");
-
-        // Empty range.
-        let empty = provider.get_blocks_in_range(100, 200, 100).unwrap();
-        assert_eq!(empty.len(), 0, "no blocks in range should return empty vec");
-    }
-
     /// Verify that MsgClientDone terminates the server cleanly.
     #[tokio::test]
     async fn client_done_terminates_server() {
@@ -1031,13 +857,16 @@ mod tests {
     struct SwitchedProvider {
         chain: MockBlockProvider,
         left: MockBlockProvider,
-        /// Whether the switch has happened. It has once the server read a block.
-        switched: std::sync::atomic::AtomicBool,
+        /// Whether the switch has happened.
+        switched: bool,
         /// How many blocks the server has read.
         reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl BlockProvider for SwitchedProvider {
+        fn new_follower(&self) -> Box<dyn crate::ChainFollower> {
+            unreachable!("BlockFetch follows no chain")
+        }
         fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
             self.chain
                 .get_block(hash)
@@ -1046,13 +875,8 @@ mod tests {
         fn has_block(&self, hash: &[u8; 32]) -> bool {
             self.chain.has_block(hash) || self.left.has_block(hash)
         }
-        fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
-            let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
-            if switched { &self.chain } else { &self.left }.has_block(hash)
-        }
         fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
-            let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
-            if switched { &self.chain } else { &self.left }.canonical_point_slot(hash)
+            self.now().canonical_point_slot(hash)
         }
         fn get_tip(&self) -> TipInfo {
             self.chain.get_tip()
@@ -1061,17 +885,31 @@ mod tests {
             &self,
             after_slot: u64,
         ) -> Result<Option<ServedBlock>, BlockLookupError> {
-            self.switched
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.chain.get_next_block_after_slot(after_slot)
+            self.now().get_next_block_after_slot(after_slot)
+        }
+        fn range(
+            &self,
+            from: &Point,
+            to: &Point,
+        ) -> Result<Option<Box<dyn BlockRange>>, BlockLookupError> {
+            Ok(self.now().path(from, to, self.reads.clone()))
+        }
+    }
+
+    impl SwitchedProvider {
+        fn now(&self) -> &MockBlockProvider {
+            match self.switched {
+                true => &self.chain,
+                false => &self.left,
+            }
         }
     }
 
     /// We switched to another chain after announcing one end of the range. What
     /// we have between the two slots now is not what the client asked for:
     /// cardano-node never sends it (`ChainDB.stream` follows the parents back from
-    /// the end of the range), and its client ends the connection over it.
+    /// the end of the range), and its client ends the connection over it. A range that
+    /// was accepted before the switch is served.
     #[tokio::test]
     async fn a_range_with_an_end_off_our_chain_is_not_served() {
         let blocks = |range: std::ops::RangeInclusive<u8>, first: u8| MockBlockProvider {
@@ -1086,23 +924,24 @@ mod tests {
         let on = |n: u8| Point::Specific(u64::from(n) * 10, [n; 32]);
         let off = |n: u8| Point::Specific(u64::from(n) * 10, [100 + n; 32]);
         for switched in [true, false] {
-            for (from, to) in [
-                (on(1), off(2)),
-                (on(1), off(5)),
-                (off(1), on(5)),
-                (off(5), on(5)),
-                (off(1), off(5)),
-                (off(3), off(3)),
+            for (from, to, before) in [
+                (on(1), off(2), 0),
+                (on(1), off(5), 0),
+                (off(1), on(5), 0),
+                (off(5), on(5), 0),
+                (off(1), off(5), 5),
+                (off(3), off(3), 1),
             ] {
                 let provider = SwitchedProvider {
                     chain: blocks(1..=5, 0),
                     left: blocks(1..=5, 100),
-                    switched: switched.into(),
+                    switched,
                     reads: Default::default(),
                 };
                 let case = format!("{from:?} to {to:?}, switched {switched}");
                 let served = collect_range(provider, from, to).await;
-                assert_eq!(served, Vec::<Vec<u8>>::new(), "{case}");
+                let expected = if switched { 0 } else { before };
+                assert_eq!(served.len(), expected, "{case}");
             }
         }
     }
@@ -1126,20 +965,18 @@ mod tests {
         let left = |n: u64| Point::Specific(n * 10, hash(2, n));
         for (from, to, served, most_reads) in [
             (ours(2, 20), ours(900, 9000), 899, usize::MAX),
-            // Known at the first lookup of `to`.
             (ours(2, 20), left(900), 0, 0),
             (ours(2, 20), ours(900, 8990), 0, 0),
             (ours(2, 20), ours(900, 9010), 0, 0),
-            // Known at the first block past the slot of `from`.
-            (left(2), ours(900, 9000), 0, STREAM_CHUNK),
-            (ours(2, 10), ours(900, 9000), 0, STREAM_CHUNK),
-            (ours(2, 30), ours(900, 9000), 0, STREAM_CHUNK),
+            (left(2), ours(900, 9000), 0, 0),
+            (ours(2, 10), ours(900, 9000), 0, 0),
+            (ours(2, 30), ours(900, 9000), 0, 0),
         ] {
             let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let provider = SwitchedProvider {
                 chain: blocks(1),
                 left: blocks(2),
-                switched: true.into(),
+                switched: true,
                 reads: reads.clone(),
             };
             let case = format!("{from:?} to {to:?}");
@@ -1297,15 +1134,27 @@ mod tests {
         );
     }
 
-    /// Regression lock: MAX_BLOCKS_PER_BATCH must be large enough for dense chain regions.
-    ///
-    /// Haskell BlockFetch clients issue batch requests that can span up to ~500 blocks
-    /// during rapid syncing. Setting this too low causes BlockFetchProtocolFailureTooFewBlocks.
-    /// Verified at compile time.
-    const _: () = assert!(
-        MAX_BLOCKS_PER_BATCH >= 500,
-        "MAX_BLOCKS_PER_BATCH must be >= 500 to handle dense chain regions without TooFewBlocks"
-    );
+    /// `BlockFetchProtocolFailureTooFewBlocks` ends the session of a peer whose batch ends
+    /// early, so there is no limit that could end one.
+    #[tokio::test]
+    async fn a_long_range_is_served_whole() {
+        let hash = |n: u64| {
+            let mut h = [0; 32];
+            h[..8].copy_from_slice(&n.to_be_bytes());
+            h
+        };
+        let blocks: Vec<ServedBlock> = (1..=2_500)
+            .map(|n| (n, hash(n), make_storage_block(7, &n.to_be_bytes())))
+            .collect();
+        let bodies: Vec<_> = blocks.iter().map(|b| b.2.clone()).collect();
+        let (from, to) = (
+            Point::Specific(1, hash(1)),
+            Point::Specific(2_500, hash(2_500)),
+        );
+        let served = collect_range(MockBlockProvider { blocks }, from, to).await;
+        assert_eq!(served.len(), 2_500);
+        assert!(served == bodies);
+    }
 
     /// B18: A range spanning more than MAX_SLOT_SPAN slots returns MsgNoBlocks
     /// without scanning the index (prevents trillion-slot range bombs).
@@ -1385,25 +1234,18 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
-    /// Verify that range [from=Origin, to=slot_X] is handled: Origin maps to slot 0
-    /// and has_block() always returns true for Origin, so the server proceeds to
-    /// collect blocks starting from slot 0. Uses a positive-slot block because the
-    /// default `get_block_at_or_after_slot(0)` delegates to `get_next_block_after_slot(0)`
-    /// (strict `>` comparison), which finds the first block with slot > 0.
+    /// A range from the origin starts with the first block.
     #[tokio::test]
     async fn range_from_origin_to_specific_slot() {
         let block_a = make_storage_block(7, &[0x01]);
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let provider = MockBlockProvider {
-            // Block at slot 5 — reachable via get_next_block_after_slot(0) (slot > 0).
             blocks: vec![(5, [0x01; 32], block_a)],
         };
 
         let handle =
             tokio::spawn(async move { BlockFetchServer::run(&mut channel, &provider).await });
 
-        // Range from Origin (slot=0) to Specific(5).
-        // `from=Origin` → have_from=true; `get_blocks_in_range(0, 5, ...)` finds slot 5.
         let req = encode_message(&BlockFetchMessage::MsgRequestRange {
             from: Point::Origin,
             to: Point::Specific(5, [0x01; 32]),

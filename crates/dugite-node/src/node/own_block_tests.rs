@@ -9,6 +9,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 
+use super::announce_order_tests::Announced;
 use super::announce_order_tests::{fund, input};
 use super::era_tag_tests::{pool_credentials_with_counter, Harness, EPOCH_LENGTH};
 use super::startup_replay_tests::{signed_spend, spender};
@@ -171,8 +172,7 @@ async fn a_producer_with_a_wrong_certificate_stays_on_its_chain() {
         set_chain_counter(&h, chain).await;
         let parent = h.ledger_tip_point().await;
         let stored = h.node.chain_db.read().await.volatile_block_count();
-        let (announced, mut announcements) = tokio::sync::broadcast::channel(64);
-        h.node.block_announcement_tx = Some(announced);
+        let mut announced = Announced::by(&h).await;
         h.node.forging.replace(Some(wrong)).await;
 
         let m = h.node.metrics.clone();
@@ -193,7 +193,7 @@ async fn a_producer_with_a_wrong_certificate_stays_on_its_chain() {
         assert_eq!(chain_counter(&h).await, Some(chain), "{what}");
         let left = h.node.chain_db.read().await.volatile_block_count();
         assert_eq!(left, stored, "{what}: nothing stays stored");
-        assert!(announcements.try_recv().is_err(), "{what}: announced");
+        assert!(announced.next().await.is_none(), "{what}: announced");
         assert!(h.peer_rx.try_recv().is_err(), "{what}: a peer is blamed");
 
         let good = pool_credentials_with_counter(chain + 1).0;
@@ -203,7 +203,7 @@ async fn a_producer_with_a_wrong_certificate_stays_on_its_chain() {
         assert_at(&h, &Point::Specific(SlotNo(slot), hash)).await;
         assert_eq!(chain_counter(&h).await, Some(chain + 1), "{what}");
         assert_eq!(count(&m.blocks_forged), 1, "{what}");
-        assert!(announcements.try_recv().is_ok(), "{what}: not announced");
+        assert!(announced.next().await.is_some(), "{what}: not announced");
     }
 }
 

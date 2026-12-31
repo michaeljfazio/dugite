@@ -17,9 +17,12 @@ use dugite_network::protocol::chainsync::server::ChainSyncServer;
 use dugite_network::protocol::{
     PROTOCOL_N2N_KEEPALIVE as KEEPALIVE, PROTOCOL_N2N_PEERSHARING as PEERSHARING,
 };
-use dugite_network::{BlockLookupError, BlockProvider, MuxChannel, ServedBlock, TipInfo};
+use dugite_network::{
+    BlockLookupError, BlockProvider, ChainFollower, ChainUpdate, Intersection, MuxChannel,
+    ServedBlock, TipInfo,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 
 use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleManager};
 use super::handshake_reply_tests::{frame, n2n_data, proposal, propose_to, MAGIC};
@@ -1331,10 +1334,44 @@ async fn bytes_that_do_not_decode_after_the_end_of_a_protocol_end_the_connection
     }
 }
 
-/// A chain without a block.
-struct NoBlocks;
+/// A chain without a block, or with one in this slot, whose hash is zeros. The followers get no
+/// further than genesis.
+struct Chain {
+    slot: Option<u64>,
+}
 
-impl BlockProvider for NoBlocks {
+struct AtGenesis {
+    slot: Option<u64>,
+    told: bool,
+    changes: tokio::sync::watch::Sender<()>,
+}
+
+impl ChainFollower for AtGenesis {
+    fn instruction(&mut self) -> Result<Option<(ChainUpdate, TipInfo)>, BlockLookupError> {
+        let first = !std::mem::replace(&mut self.told, true);
+        let back = ChainUpdate::RollBack(dugite_network::codec::Point::Origin);
+        Ok(first.then(|| (back, Chain { slot: None }.get_tip())))
+    }
+    fn follow_from(
+        &mut self,
+        _: &dugite_network::codec::Point,
+    ) -> Result<Intersection, BlockLookupError> {
+        let other = self.slot.map(Intersection::InAnotherSlot);
+        Ok(other.unwrap_or(Intersection::NotOnChain))
+    }
+    fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+}
+
+impl BlockProvider for Chain {
+    fn new_follower(&self) -> Box<dyn ChainFollower> {
+        Box::new(AtGenesis {
+            slot: self.slot,
+            told: false,
+            changes: tokio::sync::watch::Sender::new(()),
+        })
+    }
     fn get_block(&self, _: &[u8; 32]) -> Option<Vec<u8>> {
         None
     }
@@ -1348,10 +1385,18 @@ impl BlockProvider for NoBlocks {
             block_number: 0,
         }
     }
+    fn canonical_point_slot(&self, _: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
+        Ok(self.slot)
+    }
     fn get_next_block_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
         Ok(None)
     }
-    fn get_block_at_or_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
+    /// Not asked for here.
+    fn range(
+        &self,
+        _: &dugite_network::codec::Point,
+        _: &dugite_network::codec::Point,
+    ) -> Result<Option<Box<dyn dugite_network::BlockRange>>, BlockLookupError> {
         Ok(None)
     }
 }
@@ -1362,13 +1407,10 @@ impl BlockProvider for NoBlocks {
 #[tokio::test]
 async fn a_peer_that_runs_only_chainsync_is_given_97_seconds() {
     let (mut remote, peer, mut conn) = connection(true).await;
-    let (blocks, _) = broadcast::channel(1);
-    let (rollbacks, _) = broadcast::channel(1);
     let chainsync: ServerProtocolTaskFn = std::sync::Arc::new(move |mut channel, _cancel| {
-        let (blocks, rollbacks) = (blocks.subscribe(), rollbacks.subscribe());
         Box::pin(async move {
             let mut server = ChainSyncServer::new();
-            match server.run(&mut channel, &NoBlocks, blocks, rollbacks).await {
+            match server.run(&mut channel, &Chain { slot: None }).await {
                 Ok(()) => ServerProtocolOutcome::ClientDone,
                 Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
             }
@@ -1401,30 +1443,6 @@ async fn a_peer_that_runs_only_chainsync_is_given_97_seconds() {
     );
 }
 
-/// A chain with one block, in slot 5 and with a hash of zeros.
-struct OneBlock;
-
-impl BlockProvider for OneBlock {
-    fn get_block(&self, _: &[u8; 32]) -> Option<Vec<u8>> {
-        None
-    }
-    fn has_block(&self, _: &[u8; 32]) -> bool {
-        true
-    }
-    fn get_tip(&self) -> TipInfo {
-        NoBlocks.get_tip()
-    }
-    fn canonical_point_slot(&self, _: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
-        Ok(Some(5))
-    }
-    fn get_next_block_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
-        Ok(None)
-    }
-    fn get_block_at_or_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
-        Ok(None)
-    }
-}
-
 /// A known hash with a wrong slot is worth a warning, but the peer can send it as often as
 /// it likes.
 #[tokio::test]
@@ -1432,13 +1450,10 @@ async fn a_peer_cannot_flood_the_log_with_wrong_intersections() {
     let _one = super::forge_clock_tests::one_log_test_at_a_time().await;
     let (log, _guard) = super::forge_clock_tests::capture_logs();
     let (mut remote, peer, mut conn) = connection(true).await;
-    let (blocks, _) = broadcast::channel(1);
-    let (rollbacks, _) = broadcast::channel(1);
     let chainsync: ServerProtocolTaskFn = std::sync::Arc::new(move |mut channel, _cancel| {
-        let (blocks, rollbacks) = (blocks.subscribe(), rollbacks.subscribe());
         Box::pin(async move {
             let mut server = ChainSyncServer::new();
-            match server.run(&mut channel, &OneBlock, blocks, rollbacks).await {
+            match server.run(&mut channel, &Chain { slot: Some(5) }).await {
                 Ok(()) => ServerProtocolOutcome::ClientDone,
                 Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
             }

@@ -248,15 +248,13 @@ async fn a_worse_chain_is_not_shown() {
 #[ignore = "a measurement"]
 async fn the_time_to_the_announcement() {
     let (mut h, mut tip) = node().await;
-    let (tx, _rx) = tokio::sync::broadcast::channel(1024);
-    h.node.block_announcement_tx = Some(tx);
     for number in 2..150 {
         tip = extend(&mut h, tip.0 + 1, number, tip.1).await;
     }
     let times = std::mem::take(&mut *h.node.visible_chain.times.lock());
     assert!(times.len() > 100);
     for (what, of) in [("adoption to announcement", 0), ("the step", 1)] {
-        let mut of: Vec<_> = times.iter().map(|t| [t.0, t.1][of]).collect();
+        let mut of: Vec<_> = times.iter().map(|t| [t.1, t.2][of]).collect();
         of.sort();
         let (median, worst) = (of[of.len() / 2], of[of.len() - 1]);
         println!("{what}: median {median:?}, worst {worst:?}");

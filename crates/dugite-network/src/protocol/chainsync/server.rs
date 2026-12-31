@@ -1,13 +1,7 @@
 //! ChainSync server — serves headers to downstream peers.
 //!
-//! Maintains a per-peer cursor tracking the last block served. When the peer
-//! sends `MsgRequestNext`, serves the next header from ChainDB. At the tip,
-//! waits for a block announcement via a broadcast channel before responding.
-//!
-//! ## Block Announcement
-//! When a new block is received (either from upstream sync or forged locally),
-//! a broadcast is sent. The server listens for this broadcast to unblock peers
-//! waiting at the tip (in `StMustReply` state).
+//! Each peer has a follower of the chain, which says what the peer gets next: see
+//! `serve_core` and [`crate::ChainFollower`].
 //!
 //! ## Header Extraction
 //! N2N ChainSync sends only the block *header*, not the full block.  Headers are
@@ -23,11 +17,9 @@
 //! `[0, [[0 | 1, size], #6.24(bstr(header_cbor))]]`.
 
 use std::io::Write as _;
-use std::sync::Arc;
 use std::time::Duration;
 
 use minicbor::{Decoder, Encoder};
-use tokio::sync::broadcast;
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
@@ -131,32 +123,6 @@ pub fn extract_header_for_chainsync(block_cbor: &[u8]) -> Result<Vec<u8>, String
     Ok(buf)
 }
 
-/// Block announcement sent via broadcast channel when a new block arrives.
-#[derive(Debug, Clone)]
-pub struct BlockAnnouncement {
-    /// Slot of the announced block.
-    pub slot: u64,
-    /// Hash of the announced block.
-    pub hash: [u8; 32],
-    /// Block number of the announced block.
-    pub block_number: u64,
-}
-
-/// The selected chain was cut back to a point, sent via broadcast channel.
-///
-/// Followers on the dropped suffix are sent `MsgRollBackward` to the point. It
-/// must be sent while the store is still locked for the cut: a server that finds
-/// its cursor's block gone then finds the reason in its queue.
-#[derive(Debug, Clone)]
-pub struct RollbackAnnouncement {
-    /// Slot of the point the chain was cut back to.
-    pub slot: u64,
-    /// Hash of the block at that point.
-    pub hash: [u8; 32],
-    /// The blocks that left the chain.
-    pub dropped: Arc<[[u8; 32]]>,
-}
-
 /// Lower bound of the ChainSync `StMustReply` (`MsgAwaitReply`) timeout.
 ///
 /// Matches Haskell's `minChainSyncTimeout = 601` seconds from
@@ -194,8 +160,7 @@ fn n2n_payload_encoder(block_cbor: &[u8]) -> Result<Vec<u8>, ProtocolError> {
 /// ChainSync server that serves headers to a single downstream peer.
 ///
 /// A thin wrapper around the shared `ServeCore` (issue #881) — all protocol
-/// logic (cursor tracking, `MsgFindIntersect`/`MsgRequestNext` handling,
-/// rollback propagation, `StMustReply` retry loop) lives in the shared core.
+/// logic lives in the shared core.
 /// This type only supplies the N2N-specific payload encoder
 /// ([`n2n_payload_encoder`]: HFC-wrapped header, not the full block) and the
 /// `"ChainSync"` protocol label.
@@ -204,7 +169,7 @@ pub struct ChainSyncServer {
 }
 
 impl ChainSyncServer {
-    /// Create a new server with no cursor (must find intersection first).
+    /// Create a new server.
     ///
     /// Draws a per-connection `StMustReply` timeout uniformly at random in
     /// `[601 s, 911 s]` to match Haskell's `ouroboros-network` ChainSync
@@ -238,19 +203,13 @@ impl ChainSyncServer {
     /// Run the ChainSync server loop.
     ///
     /// Handles `MsgFindIntersect`, `MsgRequestNext`, and `MsgDone` from the client.
-    /// Uses `block_provider` to look up blocks, `announcement_rx` to wait for
-    /// new blocks at the tip, and `rollback_rx` to propagate chain rollbacks
-    /// to downstream peers via `MsgRollBackward`.
+    /// What the client gets is what a new follower of `block_provider`'s chain says.
     pub async fn run<B: BlockProvider>(
         &mut self,
         channel: &mut MuxChannel,
         block_provider: &B,
-        announcement_rx: broadcast::Receiver<BlockAnnouncement>,
-        rollback_rx: broadcast::Receiver<RollbackAnnouncement>,
     ) -> Result<(), ProtocolError> {
-        self.core
-            .run(channel, block_provider, announcement_rx, rollback_rx)
-            .await
+        self.core.run(channel, block_provider).await
     }
 }
 
@@ -262,14 +221,10 @@ impl Default for ChainSyncServer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::serve_core::test_support::{
-        expect_rollback, ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
-    };
+    use super::super::serve_core::test_support::{expect_rollback, TestChain};
     use super::*;
-    use crate::{BlockLookupError, ServedBlock};
     use bytes::Bytes;
     use minicbor::Encoder;
-    use std::sync::atomic::Ordering::Relaxed;
     use tokio::sync::mpsc;
 
     // ─── helpers ──────────────────────────────────────────────────────────────
@@ -459,24 +414,11 @@ mod tests {
         // Use Conway storage era_tag=7 for realistic block CBOR.
         let block_cbor = make_hfc_block(7, &[0x01, 0x02]);
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![(100, [0xAA; 32], block_cbor)],
-        };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![(100, [0xAA; 32], block_cbor)]);
 
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Send MsgFindIntersect
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(
@@ -507,26 +449,13 @@ mod tests {
         let block_b = make_hfc_block(7, &inner_header_bytes_b); // Conway storage_era_tag=7
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![(10, [0x01; 32], block_a), (20, [0x02; 32], block_b)],
-        };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![(10, [0x01; 32], block_a), (20, [0x02; 32], block_b)]);
 
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
-        // Find intersection at origin (sets cursor_slot = 0).
+        // Find intersection at origin.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
@@ -576,16 +505,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_idle_client_is_given_3373_seconds() {
         let (mut channel, _egress_rx, _ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider { blocks: vec![] };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![]);
         let mut server = ChainSyncServer::new();
-        let run = server.run(
-            &mut channel,
-            &provider,
-            ann_tx.subscribe(),
-            rb_tx.subscribe(),
-        );
+        let run = server.run(&mut channel, &provider);
         let start = tokio::time::Instant::now();
         let end = tokio::time::timeout(Duration::from_secs(10_000), run)
             .await
@@ -607,28 +529,15 @@ mod tests {
         let hdr_next = vec![0x40, 0x41];
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (99, [0x01; 32], make_hfc_block(7, &hdr_pred)),
-                (100, [0x02; 32], make_hfc_block(7, &hdr_ebb)),
-                (100, [0x03; 32], make_hfc_block(7, &hdr_main)),
-                (101, [0x04; 32], make_hfc_block(7, &hdr_next)),
-            ],
-        };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![
+            (99, [0x01; 32], make_hfc_block(7, &hdr_pred)),
+            (100, [0x02; 32], make_hfc_block(7, &hdr_ebb)),
+            (100, [0x03; 32], make_hfc_block(7, &hdr_main)),
+            (101, [0x04; 32], make_hfc_block(7, &hdr_next)),
+        ]);
 
         let mut server = ChainSyncServer::new();
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Intersect at the predecessor of the boundary pair.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(
@@ -672,23 +581,18 @@ mod tests {
         let block_b = make_hfc_block(7, &[0x0B]);
         let block_c = make_hfc_block(7, &[0x0C]);
 
-        let provider = MutableMockBlockProvider::new(vec![
+        let provider = TestChain::new(vec![
             (10, [0x01; 32], block_a),
             (20, [0x02; 32], block_b),
             (30, [0x03; 32], block_c),
         ]);
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
-        let blocks_ref = provider.blocks.clone();
+        let chain = provider.clone();
         let mut server = ChainSyncServer::new();
 
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Find intersection at origin.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -711,20 +615,10 @@ mod tests {
 
         // Simulate rollback: remove blocks at slots 20 and 30, add new fork block.
         let new_fork_block = make_hfc_block(7, &[0xF1]);
-        {
-            let mut blocks = blocks_ref.lock().unwrap();
-            blocks.retain(|(s, _, _)| *s <= 10);
-            blocks.push((25, [0xF1; 32], new_fork_block));
-        }
-
-        // Broadcast rollback announcement to slot 10.
-        rb_tx
-            .send(RollbackAnnouncement {
-                slot: 10,
-                hash: [0x01; 32],
-                dropped: [[0x02; 32], [0x03; 32]].into(),
-            })
-            .unwrap();
+        chain.switch(
+            Point::Specific(10, [0x01; 32]),
+            vec![(25, [0xF1; 32], new_fork_block)],
+        );
 
         // The next MsgRequestNext should yield MsgRollBackward to slot 10.
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -770,19 +664,14 @@ mod tests {
         // stale MsgRollForward.
         let block_a = make_hfc_block(7, &[0x0A]);
 
-        let provider = MutableMockBlockProvider::new(vec![(10, [0x01; 32], block_a)]);
+        let provider = TestChain::new(vec![(10, [0x01; 32], block_a)]);
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
-        let blocks_ref = provider.blocks.clone();
+        let chain = provider.clone();
         let mut server = ChainSyncServer::new();
 
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Find intersection at origin.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -811,16 +700,9 @@ mod tests {
             ChainSyncMessage::MsgAwaitReply
         ));
 
-        // Now broadcast a rollback to origin (slot 0).
+        // Now the chain loses its only block.
         // The server is in StMustReply — it must respond with MsgRollBackward.
-        blocks_ref.lock().unwrap().clear();
-        rb_tx
-            .send(RollbackAnnouncement {
-                slot: 0,
-                hash: [0u8; 32],
-                dropped: [[0x01; 32]].into(),
-            })
-            .unwrap();
+        chain.switch(Point::Origin, vec![]);
 
         // The server should send MsgRollBackward to origin.
         let (_, _, resp) = egress_rx.recv().await.unwrap();
@@ -846,24 +728,18 @@ mod tests {
         let block_b = make_hfc_block(7, &[0x0B]);
         let block_c = make_hfc_block(7, &[0x0C]);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], block_a),
-                (20, [0x02; 32], block_b),
-                (30, [0x03; 32], block_c),
-            ],
-        };
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], block_a),
+            (20, [0x02; 32], block_b),
+            (30, [0x03; 32], block_c),
+        ]);
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
+        let chain = provider.clone();
         let mut server = ChainSyncServer::new();
 
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Find intersection at origin.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -881,15 +757,9 @@ mod tests {
             ChainSyncMessage::MsgRollForward { .. }
         ));
 
-        // Broadcast rollback to slot 20 — cursor is at slot 10, which is before
+        // The chain is cut to slot 20 — cursor is at slot 10, which is before
         // the rollback point.  No MsgRollBackward should be sent.
-        rb_tx
-            .send(RollbackAnnouncement {
-                slot: 20,
-                hash: [0x02; 32],
-                dropped: [[0x03; 32]].into(),
-            })
-            .unwrap();
+        chain.switch(Point::Specific(20, [0x02; 32]), vec![]);
 
         // Next request should serve the block at slot 20 (MsgRollForward, not RollBackward).
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -931,36 +801,24 @@ mod tests {
     async fn fork_switch_to_lower_slot_chain_sends_rollback_then_serves_new_blocks() {
         // Phase 1: build a 4-block chain A → B → C → D and serve it to the
         // client.  Hash bytes encode the block_no in the first byte.
-        let provider = ForkAwareMockProvider::new();
-        let genesis = [0u8; 32];
+        let provider = TestChain::new(vec![]);
         let a_hash = [0x0A; 32];
         let b_hash = [0x0B; 32];
         let c_hash = [0x0C; 32];
         let d_hash = [0x0D; 32];
 
         // Original chain: A@slot10 → B@slot20 → C@slot30 → D@slot40
-        provider.push_on_chain(10, a_hash, genesis, 1, make_hfc_block(7, &[0xA1]));
-        provider.push_on_chain(20, b_hash, a_hash, 2, make_hfc_block(7, &[0xB1]));
-        provider.push_on_chain(30, c_hash, b_hash, 3, make_hfc_block(7, &[0xC1]));
-        provider.push_on_chain(40, d_hash, c_hash, 4, make_hfc_block(7, &[0xD1]));
+        provider.push((10, a_hash, make_hfc_block(7, &[0xA1])));
+        provider.push((20, b_hash, make_hfc_block(7, &[0xB1])));
+        provider.push((30, c_hash, make_hfc_block(7, &[0xC1])));
+        provider.push((40, d_hash, make_hfc_block(7, &[0xD1])));
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel::<BlockAnnouncement>(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
         let mut server = ChainSyncServer::new();
         let handle = {
-            let provider_handle = ForkAwareMockProvider {
-                chain: provider.chain.clone(),
-                store: provider.store.clone(),
-            };
-            tokio::spawn(async move {
-                server
-                    .run(&mut channel, &provider_handle, ann_rx, rb_rx)
-                    .await
-            })
+            let served = provider.clone();
+            tokio::spawn(async move { server.run(&mut channel, &served).await })
         };
 
         // Intersect at origin and serve A, B, C, D.
@@ -989,23 +847,19 @@ mod tests {
         let y_hash = [0x2A; 32];
         let z_hash = [0x3A; 32];
         let w_hash = [0x4A; 32];
-        provider.put_fork(15, x_hash, a_hash, 2, make_hfc_block(7, &[0xAA]));
-        provider.put_fork(25, y_hash, x_hash, 3, make_hfc_block(7, &[0xBB]));
-        provider.put_fork(35, z_hash, y_hash, 4, make_hfc_block(7, &[0xCC]));
-        provider.put_fork(50, w_hash, z_hash, 5, make_hfc_block(7, &[0xDD]));
-        provider.replace_chain(vec![a_hash, x_hash, y_hash, z_hash, w_hash]);
+        provider.switch(
+            Point::Specific(10, a_hash),
+            vec![
+                (15, x_hash, make_hfc_block(7, &[0xAA])),
+                (25, y_hash, make_hfc_block(7, &[0xBB])),
+                (35, z_hash, make_hfc_block(7, &[0xCC])),
+                (50, w_hash, make_hfc_block(7, &[0xDD])),
+            ],
+        );
 
         // The cursor's block (D@slot40) is now a fork, no longer on chain.
-        // Announce the new tip — server wakes, sees cursor off-chain via
-        // `is_on_chain`, walks `find_chain_ancestor` back to A, and sends
+        // Its follower was moved back to A, so the server sends
         // MsgRollBackward(A@slot10).
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 50,
-                hash: w_hash,
-                block_number: 5,
-            })
-            .unwrap();
 
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
         ingress_tx.send(Bytes::from(req)).await.unwrap();
@@ -1065,34 +919,25 @@ mod tests {
     ///
     /// Scenario:
     /// 1. Provider starts empty.
-    /// 2. Client sends `MsgFindIntersect(Origin)` → server sets
-    ///    `cursor_at_origin = true`.
+    /// 2. Client sends `MsgFindIntersect(Origin)`.
     /// 3. Client sends `MsgRequestNext` → no block yet, server replies
-    ///    `MsgAwaitReply` and waits on the announcement channel.
+    ///    `MsgAwaitReply` and waits.
     /// 4. Producer forges block 0 (slot 1), the block is added to the
-    ///    provider, and a `BlockAnnouncement` is broadcast.
-    /// 5. Server wakes, serves block 0 via `MsgRollForward`, **must** clear
-    ///    `cursor_at_origin`.
+    ///    provider, and the server is woken.
+    /// 5. Server wakes and serves block 0 via `MsgRollForward`.
     /// 6. Client sends another `MsgRequestNext`.
     ///    EXPECTED: `MsgAwaitReply` (no more blocks).
-    ///    BUG (pre-fix): `MsgRollForward` re-serving block 0, because
-    ///    `cursor_at_origin` was never cleared in the announcement-wakeup
-    ///    path, so `get_block_at_or_after_slot(0)` returned block 0 again.
+    ///    BUG (pre-fix): `MsgRollForward` re-serving block 0.
     #[tokio::test]
     async fn first_block_not_served_twice_when_forged_mid_await() {
-        let provider = MutableMockBlockProvider::new(vec![]);
+        let provider = TestChain::new(vec![]);
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel::<BlockAnnouncement>(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
-        let blocks_ref = provider.blocks.clone();
+        let chain = provider.clone();
         let mut server = ChainSyncServer::new();
 
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Step 1 — find intersect at Origin.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -1117,20 +962,9 @@ mod tests {
             "first MsgRequestNext with empty provider must produce MsgAwaitReply"
         );
 
-        // Step 3 — forger produces block 0 at slot 1; commit to provider,
-        // then broadcast the announcement (matches node/mod.rs ordering).
+        // Step 3 — forger produces block 0 at slot 1.
         let block0_cbor = make_hfc_block(7, &[0xB0]);
-        {
-            let mut blocks = blocks_ref.lock().unwrap();
-            blocks.push((1, [0xB0; 32], block0_cbor));
-        }
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 1,
-                hash: [0xB0; 32],
-                block_number: 0,
-            })
-            .unwrap();
+        chain.push((1, [0xB0; 32], block0_cbor));
 
         // Step 4 — the server should wake and send MsgRollForward for block 0.
         let (_, _, resp) = egress_rx.recv().await.unwrap();
@@ -1167,23 +1001,10 @@ mod tests {
         // Provider has a block at slot 50, but we ask for slot 999.
         let block_cbor = make_hfc_block(7, &[0x01]);
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![(50, [0x01; 32], block_cbor)],
-        };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![(50, [0x01; 32], block_cbor)]);
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Ask for a point we don't have.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(
@@ -1207,21 +1028,10 @@ mod tests {
     #[tokio::test]
     async fn find_intersect_origin_always_found() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider { blocks: vec![] }; // empty chain
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![]); // empty chain
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
@@ -1248,26 +1058,13 @@ mod tests {
     async fn find_intersect_sets_cursor_correctly() {
         let block_cbor = make_hfc_block(7, &[0x01]);
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], block_cbor.clone()),
-                (20, [0x02; 32], make_hfc_block(7, &[0x02])),
-            ],
-        };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![
+            (10, [0x01; 32], block_cbor.clone()),
+            (20, [0x02; 32], make_hfc_block(7, &[0x02])),
+        ]);
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Intersect at slot 10 (block_a).
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(
@@ -1301,21 +1098,10 @@ mod tests {
     #[tokio::test]
     async fn msg_done_terminates_server() {
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider { blocks: vec![] };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![]);
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         let done = encode_message(&ChainSyncMessage::MsgDone);
         ingress_tx.send(Bytes::from(done)).await.unwrap();
@@ -1335,23 +1121,10 @@ mod tests {
         let block_b = make_hfc_block(7, &[0x02]);
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![(100, [0xAA; 32], block_a), (200, [0xBB; 32], block_b)],
-        };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![(100, [0xAA; 32], block_a), (200, [0xBB; 32], block_b)]);
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Intersect at Origin.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -1389,295 +1162,58 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
-    /// The chain was cut back to `n`'s block; each of `dropped` left it.
-    fn cut_to(n: u8, dropped: &[u8]) -> RollbackAnnouncement {
-        RollbackAnnouncement {
-            slot: 10 * u64::from(n),
-            hash: [n; 32],
-            dropped: dropped.iter().map(|d| [*d; 32]).collect(),
-        }
-    }
-
-    /// Where a follower at (slot, hash) stands after `cuts`, in a queue of 4.
-    fn after_cuts(slot: u64, hash: u8, cuts: &[RollbackAnnouncement]) -> (u64, [u8; 32], bool) {
-        let (tx, mut rx) = broadcast::channel(4);
-        for cut in cuts {
-            tx.send(cut.clone()).unwrap();
-        }
-        let mut at = (slot, [hash; 32]);
-        let moved = ServeCore::follow_cuts(&mut at, &mut rx);
-        assert!(rx.is_empty(), "every queued cut is consumed");
-        (at.0, at.1, moved)
-    }
-
-    #[test]
-    fn no_cut_moves_nobody() {
-        assert_eq!(after_cuts(40, 4, &[]), (40, [4; 32], false));
-    }
-
-    /// Each cut applies to where the ones before it left the follower: 4 is
-    /// dropped back to 1; then 2 and 3 are added and 3 is dropped back to 2,
-    /// neither of which the follower was ever sent; then 1 itself is dropped.
-    #[test]
-    fn cuts_apply_in_turn() {
-        let cuts = [cut_to(1, &[4]), cut_to(2, &[3]), cut_to(0, &[2, 1])];
-        assert_eq!(after_cuts(40, 4, &cuts[..2]), (10, [1; 32], true));
-        assert_eq!(after_cuts(40, 4, &cuts), (0, [0; 32], true));
-    }
-
-    /// A follower that is not on the dropped suffix stays, whatever its slot.
-    #[test]
-    fn a_cut_moves_only_followers_on_the_dropped_suffix() {
-        let cuts = [cut_to(1, &[2, 3])];
-        for (slot, hash) in [(40, 4), (20, 4), (10, 4), (10, 1), (5, 5)] {
-            assert_eq!(after_cuts(slot, hash, &cuts), (slot, [hash; 32], false));
-        }
-        assert_eq!(after_cuts(20, 2, &cuts), (10, [1; 32], true));
-    }
-
-    type OnLookup = Box<dyn FnOnce(&MutableMockBlockProvider) + Send>;
-
-    /// Blocks 1, 2, .. at slots 10, 20, .., with something that happens to the
-    /// store right after the first lookup of a next block, and a number of first
-    /// lookups that fail.
-    struct Racing {
-        store: MutableMockBlockProvider,
-        failures: std::sync::atomic::AtomicUsize,
-        after_lookup: std::sync::Mutex<Option<OnLookup>>,
-    }
-
-    impl BlockProvider for Racing {
-        fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
-            self.store.get_block(hash)
-        }
-        fn has_block(&self, hash: &[u8; 32]) -> bool {
-            self.store.has_block(hash)
-        }
-        fn get_tip(&self) -> crate::TipInfo {
-            self.store.get_tip()
-        }
-        fn get_next_block_after_slot(
-            &self,
-            slot: u64,
-        ) -> Result<Option<ServedBlock>, BlockLookupError> {
-            if let Some(race) = self.after_lookup.lock().unwrap().take() {
-                race(&self.store);
-            }
-            let one_less = |left: usize| left.checked_sub(1);
-            if self
-                .failures
-                .fetch_update(Relaxed, Relaxed, one_less)
-                .is_ok()
-            {
-                return Err(BlockLookupError("not readable".into()));
-            }
-            self.store.get_next_block_after_slot(slot)
-        }
-        fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
-            self.store.is_on_chain(hash)
-        }
-        fn find_chain_ancestor(&self, hash: &[u8; 32]) -> Option<(u64, [u8; 32], u64)> {
-            self.store.find_chain_ancestor(hash)
-        }
-    }
-
-    fn numbered(n: u8) -> (u64, [u8; 32], Vec<u8>) {
-        (10 * u64::from(n), [n; 32], make_hfc_block(7, &[n]))
-    }
-
-    /// A server on blocks `1..=blocks`, its rollback queue (of 4), and a client
-    /// that can `ask` it.
-    struct Peer {
-        rollbacks: broadcast::Sender<RollbackAnnouncement>,
-        _announcements: broadcast::Sender<BlockAnnouncement>,
-        egress: tokio::sync::mpsc::Receiver<(u16, crate::mux::Direction, Bytes)>,
-        ingress: tokio::sync::mpsc::Sender<Bytes>,
-    }
-
-    impl Peer {
-        fn new(
-            blocks: u8,
-            race: impl FnOnce(broadcast::Sender<RollbackAnnouncement>) -> Option<OnLookup>,
-        ) -> Self {
-            Self::with_failures(0, blocks, race)
-        }
-
-        fn with_failures(
-            failures: usize,
-            blocks: u8,
-            race: impl FnOnce(broadcast::Sender<RollbackAnnouncement>) -> Option<OnLookup>,
-        ) -> Self {
-            let (mut channel, egress, ingress) = make_test_channel();
-            let (ann_tx, ann_rx) = broadcast::channel(4);
-            let (rb_tx, rb_rx) = broadcast::channel(4);
-            let provider = Racing {
-                store: MutableMockBlockProvider::new((1..=blocks).map(numbered).collect()),
-                failures: failures.into(),
-                after_lookup: std::sync::Mutex::new(race(rb_tx.clone())),
-            };
-            tokio::spawn(async move {
-                ChainSyncServer::new()
-                    .run(&mut channel, &provider, ann_rx, rb_rx)
-                    .await
-            });
-            Peer {
-                rollbacks: rb_tx,
-                _announcements: ann_tx,
-                egress,
-                ingress,
-            }
-        }
-
-        async fn ask(&mut self, msg: ChainSyncMessage) -> ChainSyncMessage {
-            let msg = Bytes::from(encode_message(&msg));
-            self.ingress.send(msg).await.unwrap();
-            self.answer().await
-        }
-
-        async fn answer(&mut self) -> ChainSyncMessage {
-            let sent = tokio::time::timeout(Duration::from_secs(5), self.egress.recv()).await;
-            let (_, _, bytes) = sent.expect("the server answers").unwrap();
-            decode_message(&bytes).unwrap()
-        }
-
-        async fn intersect(&mut self, n: u8) -> ChainSyncMessage {
-            let at = Point::Specific(10 * u64::from(n), [n; 32]);
-            self.ask(ChainSyncMessage::MsgFindIntersect(vec![at])).await
-        }
-
-        /// The first request after an intersection is answered with this.
-        async fn is_rolled_back_to(&mut self, n: u8) {
-            let to = Point::Specific(10 * u64::from(n), [n; 32]);
-            expect_rollback(&self.ingress, &mut self.egress, to).await;
-        }
-    }
-
-    /// Cuts queued while the peer was warm are older than its intersection. One
-    /// may even name the intersection itself, dropped and selected again since.
+    /// The chain switches off the follower's block, and then the client asks for a point that is
+    /// not on it: that changes nothing, the rollback still comes.
     #[tokio::test]
-    async fn a_cut_queued_before_the_intersection_does_not_move_the_follower() {
-        let mut peer = Peer::new(3, |_| None);
-        peer.rollbacks.send(cut_to(1, &[2])).unwrap();
-        let found = peer.intersect(2).await;
-        assert!(matches!(found, ChainSyncMessage::MsgIntersectFound { .. }));
-        peer.is_rolled_back_to(2).await;
-        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
-        assert!(
-            matches!(next, ChainSyncMessage::MsgRollForward { .. }),
-            "{next:?}"
-        );
-    }
-
-    /// An intersection that is not found leaves the cursor, and its cuts.
-    #[tokio::test]
-    async fn a_failed_intersection_keeps_the_queued_cuts() {
-        let mut peer = Peer::new(3, |_| None);
-        peer.intersect(3).await;
-        peer.is_rolled_back_to(3).await;
-        peer.rollbacks.send(cut_to(2, &[3])).unwrap();
-        let found = peer.intersect(9).await;
+    async fn a_failed_intersection_keeps_the_rollback_that_is_due() {
+        let numbered = |n: u8| {
+            let slot = 10 * u64::from(n);
+            (slot, [n; 32], make_hfc_block(7, &[n]))
+        };
+        let (mut channel, mut egress, ingress) = make_test_channel();
+        let chain = TestChain::new((1..=3).map(numbered).collect());
+        let served = chain.clone();
+        tokio::spawn(async move { ChainSyncServer::new().run(&mut channel, &served).await });
+        let (two, three) = (Point::Specific(20, [2; 32]), Point::Specific(30, [3; 32]));
+        let find = |point| encode_message(&ChainSyncMessage::MsgFindIntersect(vec![point]));
+        ingress.send(find(three.clone()).into()).await.unwrap();
+        egress.recv().await.unwrap();
+        expect_rollback(&ingress, &mut egress, three.clone()).await;
+        chain.switch(two.clone(), vec![numbered(4)]);
+        ingress.send(find(three).into()).await.unwrap();
+        let (_, _, reply) = egress.recv().await.unwrap();
+        let reply = decode_message(&reply).unwrap();
         assert!(matches!(
-            found,
+            reply,
             ChainSyncMessage::MsgIntersectNotFound { .. }
         ));
-        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
-        assert!(
-            matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
-                if *point == Point::Specific(20, [2; 32])),
-            "{next:?}"
-        );
+        expect_rollback(&ingress, &mut egress, two).await;
     }
 
-    /// More cuts than the queue holds reach a follower that waits at the tip. The
-    /// lost ones are no reason to send it to the server's tip, a point it may
-    /// never have had: the store and the cuts still queued decide.
+    /// The local chain cannot be read: the session ends without an answer, on a request for an
+    /// intersection as on one for a block, and the follower goes with it.
     #[tokio::test]
-    async fn a_lagging_queue_is_judged_by_the_store_and_what_is_left_of_it() {
-        let mut peer = Peer::new(3, |_| None);
-        peer.intersect(3).await;
-        peer.is_rolled_back_to(3).await;
-        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
-        assert!(matches!(next, ChainSyncMessage::MsgAwaitReply));
-        // One runtime thread: the server sees the queue only after all are in it.
-        for _ in 0..9 {
-            peer.rollbacks.send(cut_to(1, &[7])).unwrap();
-        }
-        peer.rollbacks.send(cut_to(2, &[3])).unwrap();
-        let next = peer.answer().await;
-        assert!(
-            matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
-                if *point == Point::Specific(20, [2; 32])),
-            "the last cut names its block: {next:?}"
-        );
-    }
-
-    /// The follower's block is dropped, and another added, between the check of
-    /// the cursor and the lookup of the next block: that block is not its child.
-    #[tokio::test]
-    async fn a_cut_during_the_lookup_is_followed_before_serving() {
-        let mut peer = Peer::new(3, |cuts| {
-            Some(Box::new(move |store| {
-                let mut blocks = store.blocks.lock().unwrap();
-                blocks.truncate(2);
-                cuts.send(cut_to(2, &[3])).unwrap();
-                blocks.push(numbered(4));
-            }))
-        });
-        peer.intersect(3).await;
-        peer.is_rolled_back_to(3).await;
-        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
-        assert!(
-            matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
-                if *point == Point::Specific(20, [2; 32])),
-            "{next:?}"
-        );
-        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
-        assert!(
-            matches!(next, ChainSyncMessage::MsgRollForward { tip_slot: 40, .. }),
-            "{next:?}"
-        );
-    }
-
-    /// A lookup fails because its cursor was cut off the chain meanwhile: the
-    /// follower is sent back, and served from there. The error of a cursor that is
-    /// still on the chain ends the session, before the cut or after it.
-    #[tokio::test]
-    async fn a_failed_lookup_is_judged_again_after_a_cut() {
-        for (failures, cut) in [(1, true), (2, true), (1, false)] {
-            let mut peer = Peer::with_failures(failures, 3, |cuts| {
-                Some(Box::new(move |store| {
-                    if cut {
-                        store.blocks.lock().unwrap().truncate(2);
-                        cuts.send(cut_to(2, &[3])).unwrap();
-                        store.blocks.lock().unwrap().push(numbered(4));
-                    }
-                }))
-            });
-            peer.intersect(3).await;
-            peer.is_rolled_back_to(3).await;
-            if cut {
-                let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
-                assert!(
-                    matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
-                        if *point == Point::Specific(20, [2; 32])),
-                    "{next:?}"
-                );
-            }
-            if failures == 1 && cut {
-                let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
-                assert!(
-                    matches!(next, ChainSyncMessage::MsgRollForward { tip_slot: 40, .. }),
-                    "{next:?}"
-                );
-                continue;
-            }
-            let request = encode_message(&ChainSyncMessage::MsgRequestNext);
-            peer.ingress.send(Bytes::from(request)).await.unwrap();
-            let sent = tokio::time::timeout(Duration::from_secs(5), peer.egress.recv()).await;
+    async fn a_chain_that_cannot_be_read_ends_the_session() {
+        for request in [
+            ChainSyncMessage::MsgRequestNext,
+            ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]),
+        ] {
+            let (mut channel, mut egress, ingress) = make_test_channel();
+            let chain = TestChain::new(vec![(10, [1; 32], make_hfc_block(7, &[1]))]);
+            let served = chain.clone();
+            let mut server = ChainSyncServer::new();
+            let run = tokio::spawn(async move { server.run(&mut channel, &served).await });
+            expect_rollback(&ingress, &mut egress, Point::Origin).await;
+            assert_eq!(chain.followers(), 1);
+            chain.damage();
+            ingress.send(encode_message(&request).into()).await.unwrap();
+            assert!(egress.recv().await.is_none(), "{request:?}");
+            let end = run.await.unwrap().unwrap_err();
             assert!(
-                sent.expect("the server ends").is_none(),
-                "failures {failures}, cut {cut}: the session ends without an answer"
+                matches!(end, ProtocolError::LocalBlockUnreadable { .. }),
+                "{end}"
             );
+            assert_eq!(chain.followers(), 0);
         }
     }
 
@@ -1688,23 +1224,10 @@ mod tests {
         let block_a = make_hfc_block(7, &[0x0A]);
         let block_b = make_hfc_block(7, &[0x0B]);
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![(10, [0x0A; 32], block_a), (20, [0x0B; 32], block_b)],
-        };
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
+        let provider = TestChain::new(vec![(10, [0x0A; 32], block_a), (20, [0x0B; 32], block_b)]);
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Send two points in order: [slot=20 (exists), slot=10 (also exists), Origin].
         // The server should match the first one it finds (slot 20).
@@ -1817,17 +1340,10 @@ mod tests {
     async fn await_reply_sent_when_at_tip() {
         let block = make_hfc_block(7, &[0xAA]);
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let provider = MockBlockProvider {
-            blocks: vec![(100, [0xAA; 32], block)],
-        };
-        let (ann_tx, _) = broadcast::channel::<BlockAnnouncement>(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
+        let provider = TestChain::new(vec![(100, [0xAA; 32], block)]);
         let mut server = ChainSyncServer::new();
 
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Intersect at origin, serve block, then reach tip.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -1863,44 +1379,21 @@ mod tests {
         handle.abort();
     }
 
-    /// Regression test for stale-announcement draining at the top of
-    /// `handle_request_next`.
-    ///
-    /// Scenario: the producer has already forged and stored block 0, but the
-    /// broadcast is queued in `announcement_rx` because the server was in the
-    /// middle of handling a previous message. On the next `MsgRequestNext`:
-    /// 1. The server must drain the buffered announcement.
-    /// 2. Serve block 0 via the direct path (using the authoritative
-    ///    `BlockProvider` lookup).
-    /// 3. On the subsequent `MsgRequestNext`, the server must serve block 1
-    ///    (NOT re-serve block 0 from a stale queued announcement).
+    /// The chain changed before the server started, and changes again without anything new: each
+    /// block is served once.
     #[tokio::test]
-    async fn pre_queued_announcement_does_not_cause_duplicate_first_block() {
+    async fn a_change_without_a_new_block_does_not_serve_one_twice() {
         let block0 = make_hfc_block(7, &[0xB0]);
         let block1 = make_hfc_block(7, &[0xB1]);
-        let provider =
-            MutableMockBlockProvider::new(vec![(1, [0xB0; 32], block0), (2, [0xB1; 32], block1)]);
+        let provider = TestChain::new(vec![(1, [0xB0; 32], block0), (2, [0xB1; 32], block1)]);
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel::<BlockAnnouncement>(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
-        // Queue a stale announcement for block 0 before the server starts —
-        // this simulates a forge event that happened while the server was
-        // still setting up.
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 1,
-                hash: [0xB0; 32],
-                block_number: 0,
-            })
-            .unwrap();
+        let chain = provider.clone();
+        chain.wake();
 
         let mut server = ChainSyncServer::new();
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Intersect at Origin.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -1909,10 +1402,6 @@ mod tests {
 
         expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
-        // First MsgRequestNext: server drains the stale announcement for
-        // block 0, then serves block 0 via the direct path.  The drain
-        // prevents the stale announcement from re-waking the server on the
-        // next MsgRequestNext.
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
         ingress_tx.send(Bytes::from(req)).await.unwrap();
         let (_, _, resp) = egress_rx.recv().await.unwrap();
@@ -1921,9 +1410,7 @@ mod tests {
             ChainSyncMessage::MsgRollForward { .. }
         ));
 
-        // Second MsgRequestNext: must serve block 1 (slot 2), not re-serve
-        // block 0.  Before the fix, the stale queued announcement for block
-        // 0 could wake the server in the await branch and cause a duplicate.
+        chain.wake();
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
         ingress_tx.send(Bytes::from(req)).await.unwrap();
         let (_, _, resp) = egress_rx.recv().await.unwrap();
@@ -1943,35 +1430,28 @@ mod tests {
 
     // ─── #869: StMustReply silent no-reply ───────────────────────────────────
 
-    /// Regression test for #869: a spurious announcement wake (nothing new
-    /// past the cursor) must NOT cause `handle_request_next` to return
-    /// without sending a message.
+    /// Regression test for #869: a spurious wake (nothing new for the
+    /// follower) must NOT make the server go on without sending a message.
     ///
     /// Per the Ouroboros ChainSync state machine, once `MsgAwaitReply` has
     /// been sent the client is in `StMustReply` and will not send another
     /// `MsgRequestNext` until it receives a reply.  Pre-fix, a spurious wake
-    /// (e.g. an announcement whose content doesn't correspond to anything
-    /// new past the cursor) caused the server to silently return `Ok(())`
+    /// caused the server to silently return `Ok(())`
     /// without sending anything — the outer loop would then block on
     /// `channel.recv()` waiting for a client message that, per protocol,
     /// will never arrive.  This test drives that exact sequence without ever
     /// sending a second `MsgRequestNext`, proving the server keeps waiting
-    /// on the SAME `handle_request_next` call until it has something to send.
+    /// until it has something to send.
     #[tokio::test]
-    async fn spurious_announcement_wake_does_not_return_agency_without_reply() {
+    async fn spurious_wake_does_not_return_agency_without_reply() {
         let block_a = make_hfc_block(7, &[0x0A]);
-        let provider = MutableMockBlockProvider::new(vec![(10, [0x01; 32], block_a)]);
-        let blocks_ref = provider.blocks.clone();
+        let provider = TestChain::new(vec![(10, [0x01; 32], block_a)]);
+        let chain = provider.clone();
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel::<BlockAnnouncement>(16);
-        let (rb_tx, _) = broadcast::channel::<RollbackAnnouncement>(16);
-        let ann_rx = ann_tx.subscribe();
-        let rb_rx = rb_tx.subscribe();
 
         let mut server = ChainSyncServer::new();
-        let handle =
-            tokio::spawn(async move { server.run(&mut channel, &provider, ann_rx, rb_rx).await });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // Intersect at origin, serve the only block — cursor now at slot 10.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
@@ -1997,15 +1477,8 @@ mod tests {
             ChainSyncMessage::MsgAwaitReply
         ));
 
-        // Fire a SPURIOUS announcement: nothing new is added to the block
-        // store, so `try_serve_next_block` finds nothing to serve.
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 10,
-                hash: [0x01; 32],
-                block_number: 1,
-            })
-            .unwrap();
+        // A SPURIOUS wake: nothing new is on the chain.
+        chain.wake();
 
         // Give the server a moment to process the spurious wake.  Pre-fix,
         // this would cause `handle_request_next` to return without sending
@@ -2017,18 +1490,11 @@ mod tests {
             "server must not send anything on a spurious wake with nothing new to serve"
         );
 
-        // Now push a genuine new block and announce it — the SAME
+        // Now push a genuine new block — the SAME
         // `handle_request_next` call (no second MsgRequestNext from the
         // client) must eventually deliver it.
         let block_b = make_hfc_block(7, &[0x0B]);
-        blocks_ref.lock().unwrap().push((20, [0x02; 32], block_b));
-        ann_tx
-            .send(BlockAnnouncement {
-                slot: 20,
-                hash: [0x02; 32],
-                block_number: 2,
-            })
-            .unwrap();
+        chain.push((20, [0x02; 32], block_b));
 
         let (_, _, resp) = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
             .await
@@ -2054,26 +1520,14 @@ mod tests {
     /// every subsequent `try_serve_next_block` lookup).
     #[tokio::test]
     async fn find_intersect_wrong_claimed_slot_rejected() {
-        let provider = ForkAwareMockProvider::new();
-        let genesis = [0u8; 32];
+        let provider = TestChain::new(vec![]);
         let a_hash = [0x0A; 32];
-        provider.push_on_chain(10, a_hash, genesis, 1, make_hfc_block(7, &[0xA1]));
+        provider.push((10, a_hash, make_hfc_block(7, &[0xA1])));
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         // a_hash is real and on-chain, but at slot 10 — not the claimed 999.
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(
@@ -2093,77 +1547,20 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
-    /// #876: a hash that exists in storage but is NOT on the canonical chain
-    /// (a fork block) must not be accepted as an intersection point — only
-    /// `is_on_chain` hashes may become the follower cursor.
-    #[tokio::test]
-    async fn find_intersect_fork_only_hash_rejected() {
-        let provider = ForkAwareMockProvider::new();
-        let genesis = [0u8; 32];
-        let a_hash = [0x0A; 32];
-        provider.push_on_chain(10, a_hash, genesis, 1, make_hfc_block(7, &[0xA1]));
-        let fork_hash = [0xF0; 32];
-        provider.put_fork(15, fork_hash, a_hash, 2, make_hfc_block(7, &[0xF1]));
-
-        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
-        let mut server = ChainSyncServer::new();
-
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
-
-        let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(
-            15, fork_hash,
-        )]));
-        ingress_tx.send(Bytes::from(find)).await.unwrap();
-
-        let (_, _, resp) = egress_rx.recv().await.unwrap();
-        let msg = decode_message(&resp).unwrap();
-        assert!(
-            matches!(msg, ChainSyncMessage::MsgIntersectNotFound { .. }),
-            "fork-only hash must not be accepted as an intersection point, got {msg:?}"
-        );
-
-        let done = encode_message(&ChainSyncMessage::MsgDone);
-        ingress_tx.send(Bytes::from(done)).await.unwrap();
-        handle.await.unwrap().unwrap();
-    }
-
     /// #876: a correct canonical point (real on-chain hash + matching slot)
     /// must still be accepted — the fix must not be overly strict.
     #[tokio::test]
     async fn find_intersect_correct_canonical_point_found() {
-        let provider = ForkAwareMockProvider::new();
-        let genesis = [0u8; 32];
+        let provider = TestChain::new(vec![]);
         let a_hash = [0x0A; 32];
         let b_hash = [0x0B; 32];
-        provider.push_on_chain(10, a_hash, genesis, 1, make_hfc_block(7, &[0xA1]));
-        provider.push_on_chain(20, b_hash, a_hash, 2, make_hfc_block(7, &[0xB1]));
+        provider.push((10, a_hash, make_hfc_block(7, &[0xA1])));
+        provider.push((20, b_hash, make_hfc_block(7, &[0xB1])));
 
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let (ann_tx, _) = broadcast::channel(16);
-        let (rb_tx, _) = broadcast::channel(16);
         let mut server = ChainSyncServer::new();
 
-        let handle = tokio::spawn(async move {
-            server
-                .run(
-                    &mut channel,
-                    &provider,
-                    ann_tx.subscribe(),
-                    rb_tx.subscribe(),
-                )
-                .await
-        });
+        let handle = tokio::spawn(async move { server.run(&mut channel, &provider).await });
 
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Specific(
             10, a_hash,

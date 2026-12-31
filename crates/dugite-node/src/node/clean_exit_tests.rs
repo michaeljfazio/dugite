@@ -113,6 +113,7 @@ impl Us {
             db.add_block(hash(n), SlotNo(slot(n)), BlockNo(n), prev, block(n))
                 .unwrap();
         }
+        db.shown();
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );

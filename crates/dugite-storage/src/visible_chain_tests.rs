@@ -102,10 +102,15 @@ impl World {
     /// Store a block, selected if it extends the selection. A block that is not readable has
     /// neither a view nor bytes to make one from.
     fn store(&mut self, parent: Hash32, block: Stored) -> Hash32 {
+        self.store_in(parent, block, &[])
+    }
+
+    /// The same for one whose bytes begin with `envelope`.
+    fn store_in(&mut self, parent: Hash32, block: Stored, envelope: &[u8]) -> Hash32 {
         let at = hash(self.next);
         self.next += 1;
         let (slot, number) = (SlotNo(block.slot), BlockNo(block.number));
-        let bytes = at.as_bytes().to_vec();
+        let bytes = [envelope, at.as_bytes()].concat();
         if block.readable {
             let view = view(self.era, block.slot, block.number, block.vrf);
             let add = self
@@ -137,6 +142,22 @@ impl World {
             readable,
         };
         self.store(parent, block)
+    }
+
+    /// An epoch boundary block after `parent` and the block after it, which is in the same slot,
+    /// the first of its chunk.
+    pub(crate) fn pair_in_a_slot(&mut self, parent: Hash32) -> [Hash32; 2] {
+        let before = self.blocks[&parent].clone();
+        let slot = (before.slot + 1).next_multiple_of(immutable_chunk_size(K));
+        let of_an_ebb = [0x82, 0x00];
+        let boundary = self.store_in(parent, Stored { slot, ..before }, &of_an_ebb);
+        let number = before.number + 1;
+        let block = Stored {
+            slot,
+            number,
+            ..before
+        };
+        [boundary, self.store(boundary, block)]
     }
 
     pub(crate) fn point(&self, at: Hash32) -> Point {

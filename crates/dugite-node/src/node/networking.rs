@@ -216,13 +216,6 @@ struct LocalRootFlag {
     addrs: Vec<SocketAddr>,
 }
 
-// ─── Announcement Types ──────────────────────────────────────────────────────
-
-// RollbackAnnouncement is defined in dugite-network alongside BlockAnnouncement
-// and re-exported as `dugite_network::RollbackAnnouncement`.  The node crate
-// uses that type directly for broadcast channels shared between sync and the
-// ChainSync/LocalChainSync servers.
-
 // ─── Sync Client Types ───────────────────────────────────────────────────────
 
 /// Information about a Byron Epoch Boundary Block (EBB).

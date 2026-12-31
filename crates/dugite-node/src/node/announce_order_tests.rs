@@ -8,8 +8,8 @@
 //! block diffusion never waits on the mempool, and a block the ledger refused is never diffused.
 //!
 //! These tests drive the node's real paths, `apply_fetched_block` (a peer's block) and
-//! `try_forge_block_at` (our own), with a subscriber on the announcement channel (what every
-//! ChainSync server task and the tip broadcaster hang off):
+//! `try_forge_block_at` (our own), with a follower of the visible chain (what every ChainSync
+//! server task has):
 //!
 //! * a block the ledger refuses is not announced, on either path (a re-tagged peer block the
 //!   ledger rejects after storage; a forged block whose script fails at apply);
@@ -21,15 +21,15 @@
 //! * the forged-invalid eviction runs inside a sync window AFTER the ledger's write guard is
 //!   released (state before ledger: the order a submitter takes them in).
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use dugite_network::BlockAnnouncement;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{CostModels, TransactionInput};
-use tokio::sync::broadcast::{self, error::TryRecvError};
+use dugite_storage::{ChainUpdate, Follower, SharedChainDb};
 
 use super::era_tag_tests::{retag, Harness, EPOCH_LENGTH};
 use super::forge_era_tests::signed_failing_mint;
@@ -39,10 +39,45 @@ use super::startup_replay_tests::{
 
 const PV: u64 = 10;
 
-fn subscribe(h: &mut Harness) -> broadcast::Receiver<BlockAnnouncement> {
-    let (tx, rx) = broadcast::channel(16);
-    h.node.block_announcement_tx = Some(tx);
-    rx
+/// What a peer is told that has our chain up to now.
+pub(super) struct Announced {
+    chain_db: Arc<SharedChainDb>,
+    follower: Follower,
+}
+
+impl Announced {
+    pub(super) async fn by(h: &Harness) -> Self {
+        let chain_db = h.node.chain_db.clone();
+        let follower = {
+            let db = chain_db.read().await;
+            let mut follower = db.followers().follow();
+            assert!(db.follow_from(&mut follower, &db.visible_tip()).unwrap());
+            db.instruction(&mut follower).unwrap();
+            follower
+        };
+        Self { chain_db, follower }
+    }
+
+    /// The next block, if there is one. None of these tests drops a visible block.
+    pub(super) async fn next(&mut self) -> Option<(u64, Hash32)> {
+        let db = self.chain_db.read().await;
+        match db.instruction(&mut self.follower).unwrap()? {
+            ChainUpdate::AddBlock((slot, hash, _)) => Some((slot.0, hash)),
+            ChainUpdate::RollBack(to) => panic!("sent back to {to}"),
+        }
+    }
+
+    /// The next block, once the node has woken its followers for it.
+    async fn recv(&mut self) -> (u64, Hash32) {
+        let mut changes = self.follower.changes();
+        loop {
+            changes.borrow_and_update();
+            if let Some(block) = self.next().await {
+                return block;
+            }
+            changes.changed().await.expect("the ChainDB is there");
+        }
+    }
 }
 
 pub(super) fn input(tag: u8) -> TransactionInput {
@@ -62,11 +97,9 @@ pub(super) async fn fund(h: &Harness, tags: &[u8]) {
     }
 }
 
-fn nothing_announced(rx: &mut broadcast::Receiver<BlockAnnouncement>, what: &str) {
-    assert!(
-        matches!(rx.try_recv(), Err(TryRecvError::Empty)),
-        "{what}: nothing is announced"
-    );
+async fn nothing_announced(announced: &mut Announced, what: &str) {
+    let next = announced.next().await;
+    assert_eq!(next, None, "{what}: nothing is announced");
 }
 
 /// `try_forge_block_at(slot)` as a future that outlives the loop that looks for a leader slot.
@@ -100,7 +133,7 @@ macro_rules! stalls {
 async fn a_peer_block_the_ledger_refuses_is_not_announced() {
     let mut h = Harness::new(PV).await;
     let parent = h.bootstrap(Era::Conway, PV).await;
-    let mut rx = subscribe(&mut h);
+    let mut rx = Announced::by(&h).await;
     let (slot, honest) = h
         .honest_leader_block(Era::Conway, PV, parent.0 + 1, parent.0 + 100, 2, parent.1)
         .await;
@@ -114,12 +147,12 @@ async fn a_peer_block_the_ledger_refuses_is_not_announced() {
         "the ledger refused the block {:?}",
         bad.hash()
     );
-    nothing_announced(&mut rx, "a block the ledger refused");
+    nothing_announced(&mut rx, "a block the ledger refused").await;
 
     let ok = h.deliver(&honest).await;
-    let ann = rx.try_recv().expect("the honest block is announced");
-    assert_eq!(ann.hash, *ok.hash().as_bytes());
-    assert_eq!(ann.slot, slot);
+    let ann = rx.next().await.expect("the honest block is announced");
+    assert_eq!(ann.1, *ok.hash());
+    assert_eq!(ann.0, slot);
 }
 
 /// A peer block that applies is announced once the ledger has applied it (held: the announcement
@@ -134,7 +167,7 @@ async fn a_peer_block_is_announced_after_it_applies_and_before_the_mempool_sync(
     let tx = signed_spend(&sk, input(0x51), 10_000_000);
     let pool = h.node.mempool.clone();
     pool.add_tx(tx.hash, tx.clone(), 600).expect("pooled");
-    let mut rx = subscribe(&mut h);
+    let mut rx = Announced::by(&h).await;
     let (ledger, chain_db) = (h.node.ledger_state.clone(), h.node.chain_db.clone());
 
     let (slot, cbor) =
@@ -145,24 +178,21 @@ async fn a_peer_block_is_announced_after_it_applies_and_before_the_mempool_sync(
     let read = ledger.read().await;
     let mut deliver = Box::pin(h.deliver(&cbor));
     assert!(stalls!(deliver, 300), "the apply waits for the ledger");
-    nothing_announced(&mut rx, "before the ledger has applied the block");
+    nothing_announced(&mut rx, "before the ledger has applied the block").await;
     drop(read);
 
     // The apply runs; the announcement comes while the sync is still waiting for the state.
     let ann = tokio::select! {
         _ = &mut deliver => panic!("the delivery finished while a submitter held the state"),
         a = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => {
-            a.expect("announced without waiting for the mempool's state").expect("open")
+            a.expect("announced without waiting for the mempool's state")
         }
     };
-    assert_eq!(ann.slot, slot);
+    assert_eq!(ann.0, slot);
     let applied = ledger.read().await.tip.point.clone();
     assert_eq!(
         applied,
-        Point::Specific(
-            SlotNo(slot),
-            dugite_primitives::hash::Hash32::from_bytes(ann.hash)
-        ),
+        Point::Specific(SlotNo(slot), ann.1),
         "the ledger tip is the announced block"
     );
     assert_eq!(
@@ -199,7 +229,7 @@ async fn a_tx_judged_before_a_block_that_spends_its_input_does_not_outlive_the_s
     let (_, cbor) =
         super::rollback_window_tests::block_on(&mut h, tip.0 + 1, 2, tip.1, vec![in_the_block])
             .await;
-    let mut rx = subscribe(&mut h);
+    let mut rx = Announced::by(&h).await;
     let pool = h.node.mempool.clone();
     let validator = h.node.ledger_tx_validator();
 
@@ -239,7 +269,7 @@ async fn a_tx_judged_before_a_block_that_spends_its_input_does_not_outlive_the_s
     let sync_waits = tokio::select! {
         _ = &mut deliver => false,
         a = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => {
-            a.expect("the block is announced").expect("open");
+            a.expect("the block is announced");
             stalls!(deliver, 1000)
         }
     };
@@ -315,7 +345,7 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
     let parent = h.bootstrap(Era::Conway, 9).await;
     let (failing_h, other_h) = pool_a_refused_block(&mut h).await;
     let pool = h.node.mempool.clone();
-    let mut rx = subscribe(&mut h);
+    let mut rx = Announced::by(&h).await;
     let ledger = h.node.ledger_state.clone();
     let h_chain_db = h.node.chain_db.clone();
     let stored_before = h_chain_db.read().await.volatile_block_count();
@@ -359,7 +389,7 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         !pool.contains(&failing_h) && !pool.contains(&other_h),
         "every tx of the refused block was evicted"
     );
-    nothing_announced(&mut rx, "a forged block the ledger refused");
+    nothing_announced(&mut rx, "a forged block the ledger refused").await;
     drop(forge);
     assert_eq!(
         ledger.read().await.tip.point,
@@ -388,8 +418,8 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         }
     }
     let next = next.expect("the node leads a later slot and its block is adopted");
-    let ann = rx.try_recv().expect("and announces it");
-    assert_eq!(next.hash().unwrap().as_bytes(), &ann.hash);
+    let ann = rx.next().await.expect("and announces it");
+    assert_eq!(next.hash(), Some(&ann.1));
     let db = h_chain_db.read().await;
     assert_eq!(db.get_tip().point, next);
     let (_, _, prev) = db.get_volatile_block_link(next.hash().unwrap()).unwrap();
@@ -408,7 +438,7 @@ async fn a_forged_block_is_announced_after_it_applies_and_before_the_mempool_syn
     let tx = signed_spend(&sk, input(0x71), 10_000_000);
     let pool = h.node.mempool.clone();
     pool.add_tx(tx.hash, tx.clone(), 600).expect("pooled");
-    let mut rx = subscribe(&mut h);
+    let mut rx = Announced::by(&h).await;
     let (ledger, chain_db) = (h.node.ledger_state.clone(), h.node.chain_db.clone());
 
     let state = pool.lock_state().await;
@@ -422,20 +452,20 @@ async fn a_forged_block_is_announced_after_it_applies_and_before_the_mempool_syn
         }
     }
     let (slot, mut forge) = stalled.expect("a slot the pool leads");
-    nothing_announced(&mut rx, "before the ledger has applied the forged block");
+    nothing_announced(&mut rx, "before the ledger has applied the forged block").await;
     drop(read);
 
     let ann = tokio::select! {
         _ = &mut forge => panic!("the forge finished while a submitter held the state"),
         a = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => {
-            a.expect("announced without waiting for the mempool's state").expect("open")
+            a.expect("announced without waiting for the mempool's state")
         }
     };
-    assert_eq!(ann.slot, slot);
+    assert_eq!(ann.0, slot);
     let applied = ledger.read().await.tip.point.clone();
     assert_eq!(
         applied,
-        Point::Specific(SlotNo(slot), Hash32::from_bytes(ann.hash)),
+        Point::Specific(SlotNo(slot), ann.1),
         "the ledger tip is the announced block"
     );
     assert_eq!(
