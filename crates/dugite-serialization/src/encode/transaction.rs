@@ -1446,6 +1446,36 @@ pub fn encode_dijkstra_transaction(tx: &Transaction) -> Vec<u8> {
     buf
 }
 
+/// `tx` with another `is_valid`, in its bytes too: `isPhase2ValidTxL .~`, which writes the outer
+/// array anew around the original bytes of the body, the witnesses and the auxiliary data
+/// (cardano-ledger 11.2.4 `Alonzo/Tx.hs` `toCBORForMempoolSubmission`). Its id does not change.
+///
+/// An era before Alonzo has no such flag. A Dijkstra transaction outside a block has none in its
+/// bytes.
+pub fn with_validity(mut tx: Transaction, is_valid: bool) -> Transaction {
+    tx.is_valid = is_valid;
+    let auxiliary_data = match &tx.auxiliary_data {
+        Some(auxiliary_data) => auxiliary_data.raw_cbor.clone(),
+        None => Some(encode_null()),
+    };
+    tx.raw_cbor = Some(
+        match (&tx.raw_body_cbor, &tx.raw_witness_cbor, auxiliary_data) {
+            (Some(body), Some(witnesses), Some(auxiliary_data)) => {
+                let flag = match tx.era {
+                    Era::Alonzo | Era::Babbage | Era::Conway => encode_bool(is_valid),
+                    _ => Vec::new(),
+                };
+                let head = encode_array_header(if flag.is_empty() { 3 } else { 4 });
+                [&head, body, witnesses, &flag, &auxiliary_data]
+                    .map(Vec::as_slice)
+                    .concat()
+            }
+            _ => encode_transaction(&tx),
+        },
+    );
+    tx
+}
+
 /// Compute the transaction hash from the body encoding (blake2b-256 of CBOR body).
 ///
 /// This overload re-encodes the body from its parsed fields using Conway-era
@@ -4098,6 +4128,33 @@ mod tests {
                 assert_eq!(*got, params, "pool params did not survive the round-trip");
             }
             other => panic!("expected a PoolRegistration certificate, got {other:?}"),
+        }
+    }
+
+    /// The flag's byte is the only one that changes. The outer array is written anew, in the
+    /// definite form, around the original bytes of the parts, which are not canonical here.
+    #[test]
+    fn another_validity_keeps_every_byte_but_the_flag() {
+        // {0: [], 1: [], 2: 5} with the fee in two bytes, an empty witness set in the indefinite
+        // form, and metadata {1: 2} with its key in two bytes.
+        let parts = |flag: u8| {
+            let body: &[u8] = &[0xa3, 0, 0x80, 1, 0x80, 2, 0x18, 5];
+            [body, &[0xbf, 0xff], &[flag], &[0xa1, 0x18, 1, 2]].concat()
+        };
+        for era in [Era::Alonzo, Era::Babbage, Era::Conway] {
+            let decode = |bytes: &[u8]| {
+                crate::decode_transaction(era.to_era_index() as u16, bytes).expect("decodes")
+            };
+            for (open, close) in [(0x84, vec![]), (0x9f, vec![0xff])] {
+                let valid = decode(&[vec![open], parts(0xf5), close].concat());
+                let invalid = with_validity(valid.clone(), false);
+                let expected = [vec![0x84], parts(0xf4)].concat();
+                assert_eq!(invalid.raw_cbor.as_deref(), Some(&expected[..]), "{era}");
+                assert!(!invalid.is_valid);
+                assert_eq!(decode(&expected).hash, valid.hash);
+                let back = with_validity(invalid, true);
+                assert_eq!(back.raw_cbor, Some([vec![0x84], parts(0xf5)].concat()));
+            }
         }
     }
 }

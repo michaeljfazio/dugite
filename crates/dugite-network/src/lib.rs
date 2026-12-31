@@ -676,7 +676,11 @@ where
             verdict,
             timing,
             judged_era: era,
-        } = validator.judge_for_admission(era_id, tx_bytes);
+        } = if remote {
+            validator.judge_from_peer(era_id, tx_bytes)
+        } else {
+            validator.judge_for_admission(era_id, tx_bytes)
+        };
         // Of the last judgement: the one whose verdict the submitter is told.
         *judged_era = era;
         // The mempool's timeouts (`doAddTx`, `Update.hs` L244, L267-297), decided before the
@@ -868,6 +872,14 @@ pub trait TxValidator: Send + Sync + 'static {
         None
     }
 
+    /// [`judge_for_admission`](Self::judge_for_admission) of a transaction that a peer sent. A
+    /// client's transaction whose script fails is refused, to protect its author; a peer's is
+    /// admitted, and its author pays the collateral (`WhetherToIntervene`, ouroboros-consensus
+    /// 11.2.4 `Ledger/SupportsMempool.hs` L73-97). [`MempoolCharge::is_valid`] says which it is.
+    fn judge_from_peer(&self, era_id: u16, tx_bytes: &[u8]) -> TimedJudgement {
+        self.judge_for_admission(era_id, tx_bytes)
+    }
+
     /// [`validate_tx_for_admission`](Self::validate_tx_for_admission) and how long it took
     /// (`doAddTx`, `Update.hs` L241-266). A validator that has timeouts times the part Haskell
     /// times: the validation itself, from after the ledger and the pool are read (not the wait
@@ -949,6 +961,9 @@ pub struct MempoolCharge {
     /// own: a hard fork between the judgement and the insert would otherwise put into the pool
     /// another object than the one that was judged. `None`: the validator named no era.
     pub judged_era: Option<u16>,
+    /// Whether the scripts of a peer's transaction pass. The insert gives the transaction this
+    /// flag, whatever it claimed. `None`: as claimed.
+    pub is_valid: Option<bool>,
 }
 
 /// A mempool capacity, as [`MempoolCharge::capacity`] carries it.

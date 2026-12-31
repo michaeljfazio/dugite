@@ -322,11 +322,10 @@ pub(crate) async fn admit_n2n_tx(
     // N2N relies on the same post-decode `MaxTxSizeUTxO` check as N2C: `measure_phase1`, run
     // by `validate_tx_for_mempool` below, ahead of `add_tx_measured`.
 
-    // Run full Phase-1 + Phase-2 validation (including IsValid
-    // tag check) before mempool admission.  This mirrors
-    // Haskell cardano-node's `applyTx` (mempool admission path)
-    // and prevents DoS via is_valid=false / script-passes txs
-    // (#522).  Decode with the era the peer tagged the tx with.
+    // Full Phase-1 and Phase-2 validation comes before the mempool, as in cardano-node's
+    // `applyTx`. The scripts decide the tx's `isValid`, whatever the peer claims
+    // (`TxValidator::judge_from_peer`), so a wrong flag never gets into a block that we forge.
+    // Decode with the era the peer tagged the tx with.
     let size_bytes = tx_bytes.len();
     let era_id = u16::from(era_id);
     // A Byron `GenTx` over N2N is decoded by `decodeByronGenTx` with no CBOR-in-CBOR
@@ -1855,10 +1854,8 @@ pub struct ConnectionLifecycleManager {
     /// Tx validator for N2N TxSubmission2 admission.
     ///
     /// Every tx received via TxSubmission2 is validated through this before
-    /// being added to the mempool.  This closes the N2N admission gap: without
-    /// validation, an attacker can propagate a tx with `is_valid=false` but a
-    /// script that evaluates to `True` — every BP that ingests it will forge a
-    /// block that immediately fails its own ledger validation (#522).
+    /// being added to the mempool, and gets the `is_valid` that its scripts give it. With a
+    /// wrong flag, a block that we forge with it would fail its own ledger validation.
     tx_validator: Arc<dyn TxValidator>,
 
     /// Our N2N listen address. When set, outbound connections bind their

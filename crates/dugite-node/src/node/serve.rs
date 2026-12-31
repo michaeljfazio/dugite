@@ -1494,6 +1494,16 @@ pub(crate) async fn validate_then_admit(
                     }
                 },
             };
+            // The flag that the scripts gave it, for the pool, for our peers and for the block.
+            let (tx, size_bytes) = match charge.is_valid {
+                Some(is_valid) if is_valid != tx.is_valid => {
+                    tracing::debug!(tx_hash = %tx.hash, is_valid, "A peer's transaction claims the opposite of what its scripts do; its flag is changed");
+                    let tx = dugite_serialization::with_validity(tx, is_valid);
+                    let size = tx.raw_cbor.as_ref().map_or(size_bytes, Vec::len);
+                    (tx, size)
+                }
+                _ => (tx, size_bytes),
+            };
             admit_validated(mempool, tx.hash, tx, size_bytes, charge, origin, stamp)
                 .map_err(|e| admit_error_of(&e))
         },
@@ -1637,6 +1647,19 @@ struct ValidationStart {
     judged_era: Option<u16>,
 }
 
+/// What a judgement is for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// The verdict alone, without the mempool's limits.
+    Verdict,
+    /// The mempool. A client submitted the transaction, and it is judged as it claims to be
+    /// (`Intervene`).
+    Client,
+    /// The mempool. A peer sent the transaction, and its scripts decide whether it is valid
+    /// (`DoNotIntervene`).
+    Peer,
+}
+
 impl TxValidator for LedgerTxValidator {
     fn admission_stamp(&self) -> Option<u64> {
         self.mempool.as_ref().map(|m| m.phase2_generation())
@@ -1649,7 +1672,7 @@ impl TxValidator for LedgerTxValidator {
     }
 
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError> {
-        self.validate(era_id, tx_bytes, false)
+        self.validate(era_id, tx_bytes, Purpose::Verdict)
             .map(|_| ())
             .map_err(Self::rejection_of)
     }
@@ -1659,7 +1682,7 @@ impl TxValidator for LedgerTxValidator {
         era_id: u16,
         tx_bytes: &[u8],
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
-        self.validate(era_id, tx_bytes, true)
+        self.validate(era_id, tx_bytes, Purpose::Client)
     }
 
     fn submission_refused(&self) {
@@ -1681,29 +1704,11 @@ impl TxValidator for LedgerTxValidator {
     /// `doAddTx` (the codec rejects it first), and one refused before the timed span (phase-1
     /// measure, the capacity for it) is not timed either.
     fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
-        let mut started = ValidationStart::default();
-        // One pass and no wait: the caller holds the pool's state, for which the run loop
-        // waits when it applies a block (`Mempool::begin_sync`). A pass that finds the
-        // large-decode permit taken says so (`AdmissionBlock::Busy`), and the caller gives the
-        // state back before it waits.
-        let verdict = self.validate_in_era(era_id, tx_bytes, true, &mut started, None);
-        #[cfg(test)]
-        trace::note("validation_returned");
-        let timing = match (started.start, started.tx_id, self.mempool.as_ref()) {
-            (Some(start), Some(tx_id), Some(mempool)) => Some(dugite_network::JudgementTiming {
-                elapsed: started
-                    .end
-                    .unwrap_or_else(|| mempool.now())
-                    .saturating_sub(start),
-                tx_id,
-            }),
-            _ => None,
-        };
-        dugite_network::TimedJudgement {
-            verdict,
-            timing,
-            judged_era: started.judged_era,
-        }
+        self.judge(era_id, tx_bytes, Purpose::Client)
+    }
+
+    fn judge_from_peer(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
+        self.judge(era_id, tx_bytes, Purpose::Peer)
     }
 
     fn admission_turn(
@@ -1758,6 +1763,38 @@ impl TxValidator for LedgerTxValidator {
 }
 
 impl LedgerTxValidator {
+    /// [`TxValidator::judge_for_admission`] for either kind of submitter.
+    fn judge(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+        purpose: Purpose,
+    ) -> dugite_network::TimedJudgement {
+        let mut started = ValidationStart::default();
+        // One pass and no wait: the caller holds the pool's state, for which the run loop
+        // waits when it applies a block (`Mempool::begin_sync`). A pass that finds the
+        // large-decode permit taken says so (`AdmissionBlock::Busy`), and the caller gives the
+        // state back before it waits.
+        let verdict = self.validate_in_era(era_id, tx_bytes, purpose, &mut started, None);
+        #[cfg(test)]
+        trace::note("validation_returned");
+        let timing = match (started.start, started.tx_id, self.mempool.as_ref()) {
+            (Some(start), Some(tx_id), Some(mempool)) => Some(dugite_network::JudgementTiming {
+                elapsed: started
+                    .end
+                    .unwrap_or_else(|| mempool.now())
+                    .saturating_sub(start),
+                tx_id,
+            }),
+            _ => None,
+        };
+        dugite_network::TimedJudgement {
+            verdict,
+            timing,
+            judged_era: started.judged_era,
+        }
+    }
+
     /// What `validate_tx` reports for a block. It never asks for the capacity judgement, so a
     /// block is always a rejection; `NoRoom` is not reachable here and is reported as an
     /// internal error, never as a full mempool.
@@ -1787,7 +1824,7 @@ impl LedgerTxValidator {
         era_id: u16,
         tx_bytes: &[u8],
     ) -> Result<MempoolCharge, TxValidationError> {
-        self.validate(era_id, tx_bytes, true)
+        self.validate(era_id, tx_bytes, Purpose::Client)
             .map_err(|block| match block {
                 dugite_network::AdmissionBlock::Rejected(e) => e,
                 dugite_network::AdmissionBlock::NoRoom => TxValidationError::ConwayMempoolFailure {
@@ -1799,8 +1836,8 @@ impl LedgerTxValidator {
             })
     }
 
-    /// `validate_tx`, and with `for_mempool` the mempool admission `validate_tx_for_mempool`:
-    /// the tx's measure and the mempool's capacity are judged first, in `pureTryAddTx`'s order.
+    /// `validate_tx`, and for the mempool its admission (`validate_tx_for_mempool`): the tx's
+    /// measure and the mempool's capacity are judged first, in `pureTryAddTx`'s order.
     /// A tx that does not fit is [`AdmissionBlock::NoRoom`](dugite_network::AdmissionBlock):
     /// the submitter waits (Haskell blocks it) and judges the tx again.
     // The body of the `TxValidator` methods, which return `TxValidationError` unboxed (the
@@ -1810,14 +1847,9 @@ impl LedgerTxValidator {
         &self,
         era_id: u16,
         tx_bytes: &[u8],
-        for_mempool: bool,
+        purpose: Purpose,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
-        self.validate_inner(
-            era_id,
-            tx_bytes,
-            for_mempool,
-            &mut ValidationStart::default(),
-        )
+        self.validate_inner(era_id, tx_bytes, purpose, &mut ValidationStart::default())
     }
 
     /// [`Self::validate`], recording in `started` where Haskell's timed span begins. It waits
@@ -1829,7 +1861,7 @@ impl LedgerTxValidator {
         &self,
         era_id: u16,
         tx_bytes: &[u8],
-        for_mempool: bool,
+        purpose: Purpose,
         started: &mut ValidationStart,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // A pass that finds the large-decode permit taken has given the ledger back and says
@@ -1837,7 +1869,7 @@ impl LedgerTxValidator {
         // again: the era and the ledger are read anew, the tx is decoded anew. A loop, so
         // nothing adds up over the rounds. (See where the rules are run.)
         loop {
-            match self.validate_in_era(era_id, tx_bytes, for_mempool, started, None) {
+            match self.validate_in_era(era_id, tx_bytes, purpose, started, None) {
                 Err(dugite_network::AdmissionBlock::Busy(wait)) => {
                     while !wait(std::time::Duration::MAX) {}
                 }
@@ -1875,10 +1907,11 @@ impl LedgerTxValidator {
         &self,
         era_id: u16,
         tx_bytes: &[u8],
-        for_mempool: bool,
+        purpose: Purpose,
         started: &mut ValidationStart,
         era_of_the_ledger: Option<dugite_primitives::era::Era>,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
+        let for_mempool = purpose != Purpose::Verdict;
         // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
         // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
         // its `[era, tag24(tx)]` envelope names (`dispatchDecoder`; a failure there, an unknown
@@ -1923,13 +1956,13 @@ impl LedgerTxValidator {
                 return self.validate_in_era(
                     era_id,
                     tx_bytes,
-                    for_mempool,
+                    purpose,
                     started,
                     Some(era_of_this_ledger),
                 );
             }
         }
-        let (_, tx) = match matched {
+        let (_, mut tx) = match matched {
             Ok(matched) => matched,
             Err(MatchTxError::Codec(reason)) => {
                 return Err(TxValidationError::DecodeFailed { reason }.into());
@@ -1994,7 +2027,7 @@ impl LedgerTxValidator {
             return self.validate_in_era(
                 era_id,
                 tx_bytes,
-                for_mempool,
+                purpose,
                 started,
                 Some(era_of_this_ledger),
             );
@@ -2201,15 +2234,17 @@ impl LedgerTxValidator {
         // witnesses' signatures, runs on the calling thread then (a pool whose workers all wait
         // for the permit would never serve it).
         let Ok(verdict) = dugite_uplc::big_decode::without_waiting(|| {
-            dugite_ledger::validation::validate_transaction_with_context(
-                &tx,
-                &utxo_view,
-                &ledger.epochs.protocol_params,
-                mempool_slot.0,
-                tx_size,
-                Some(&per_tx_slot_config),
-                context,
-            )
+            let (utxo, params) = (&utxo_view, &ledger.epochs.protocol_params);
+            let (slot, config) = (mempool_slot.0, Some(&per_tx_slot_config));
+            if purpose == Purpose::Peer {
+                dugite_ledger::validation::validate_transaction_of_a_peer(
+                    &mut tx, utxo, params, slot, tx_size, config, context,
+                )
+            } else {
+                dugite_ledger::validation::validate_transaction_with_context(
+                    &tx, utxo, params, slot, tx_size, config, context,
+                )
+            }
         }) else {
             #[cfg(test)]
             trace::note("large_decode_awaited");
@@ -2224,6 +2259,7 @@ impl LedgerTxValidator {
         if started.start.is_some() {
             started.end = self.mempool.as_ref().map(|mempool| mempool.now());
         }
+        charge.is_valid = (purpose == Purpose::Peer).then_some(tx.is_valid);
         let verdict = verdict.map_err(|errors| {
             for err in &errors {
                 self.metrics.record_validation_error(&format!("{:?}", err));

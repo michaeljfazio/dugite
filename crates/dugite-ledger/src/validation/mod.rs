@@ -3116,6 +3116,48 @@ pub(crate) fn phase2_admission_error(
     }
 }
 
+/// [`validate_transaction_with_context`] for a transaction that a peer sent. Its verdict is
+/// whether the scripts pass, whatever the transaction claims: the author of a script that fails
+/// pays its collateral, and a wrong claim is put right.
+///
+/// This is `applyAlonzoBasedTx` with `DoNotIntervene` (ouroboros-consensus 11.2.4
+/// `Shelley/Eras.hs` L250-283). The transaction is applied as valid. If a script fails, and that
+/// is the only failure (`isIncorrectClaimedFlag`), it is applied again as invalid, by the rules
+/// for such a transaction. Haskell runs the scripts a second time there. They get the same input
+/// (no script sees the flag), so here they do not run again.
+pub fn validate_transaction_of_a_peer(
+    tx: &mut Transaction,
+    utxo_set: &dyn UtxoLookup,
+    params: &ProtocolParameters,
+    current_slot: u64,
+    tx_size: u64,
+    slot_config: Option<&SlotConfig>,
+    context: ValidationContext,
+) -> Result<(), Vec<ValidationError>> {
+    let validate = |tx: &Transaction, context| {
+        validate_transaction_with_context(
+            tx,
+            utxo_set,
+            params,
+            current_slot,
+            tx_size,
+            slot_config,
+            context,
+        )
+    };
+    tx.is_valid = true;
+    let errors = match validate(tx, context.clone()) {
+        Err(errors) => errors,
+        Ok(()) => return Ok(()),
+    };
+    if !matches!(errors[..], [ValidationError::ScriptFailed(_)]) {
+        return Err(errors);
+    }
+    tx.is_valid = false;
+    let _the_scripts_ran = (Phase2SkipGuard::new(), WellFormedScripts::assume());
+    validate(tx, context)
+}
+
 /// The `NoCostModel` failure of Haskell's `collectPlutusScriptsWithContext` for
 /// `tx`: at most ONE entry, and only if the FIRST failing purpose, in
 /// `getConwayScriptsNeeded` order (spending, rewarding, certifying, minting,
