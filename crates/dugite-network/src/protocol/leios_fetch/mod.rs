@@ -52,7 +52,9 @@ pub const BLOCK_BYTE_LIMIT: usize = 600_010;
 pub const TRANSACTIONS_BYTE_LIMIT: usize = 550_000;
 
 /// `maxRequestedBytesSizePerPeer`: what may be requested of one peer and not have come. Haskell
-/// allows 60 MB for a big ledger peer; here every peer has this.
+/// allows 60 MB for a big ledger peer; here every peer has this. It is also what bounds the
+/// requests to all peers, by the number of peers that we use. A limit for all of them together
+/// could be used up by a few that do not answer, at the cost of the others (`peerBudget`).
 pub const PEER_BYTES: u64 = 5_000_000;
 
 /// Which transactions of an endorser block a request names, by their places in it.

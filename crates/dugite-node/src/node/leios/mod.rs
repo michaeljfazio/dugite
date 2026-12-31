@@ -8,7 +8,9 @@
 //! announced. [`fetch::Fetch`] decides what is fetched from whom, and what arrives is stored
 //! after it was checked. Chain selection hears of a complete one from the store.
 //!
-//! No lock is held over a wait or over file access.
+//! No lock of this module is held over a wait or over file access. The ChainDB is read under its
+//! own lock, which is shared by its readers, and a block that is needed is read from its file
+//! under it.
 
 mod certificates;
 pub(crate) mod fetch;
@@ -23,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use dugite_consensus::era_history::SlotAtTime;
 use dugite_consensus::praos::OuroborosPraos;
 use dugite_mempool::Mempool;
 use dugite_network::error::ProtocolError;
@@ -49,6 +52,9 @@ const DECIDE_EVERY: Duration = Duration::from_millis(20);
 /// How often what is older than our last final block is forgotten.
 const PRUNE_EVERY: Duration = Duration::from_secs(1);
 
+/// How often what could not be stored is asked for again.
+const RETRY_EVERY: Duration = Duration::from_secs(10);
+
 /// The requests of one peer that its client has not sent. The byte limits allow more only of tiny
 /// endorser blocks.
 const UNSENT_REQUESTS: usize = 1_000;
@@ -71,7 +77,7 @@ pub(crate) struct LeiosNet {
     /// Something changed that a decision of [`Fetch`] depends on.
     changed: Notify,
     votes: votes::Votes,
-    /// The parked blocks whose certificate was judged.
+    /// The stored blocks whose certificate was judged.
     judged: Mutex<HashSet<Hash32>>,
     /// The slot of our last final block, as [`Self::run`] last saw it. It can only be behind, so
     /// no peer is blamed too early.
@@ -104,19 +110,24 @@ impl LeiosNet {
         })
     }
 
-    /// Decides what to fetch whenever something has changed. Never ends.
+    /// Decides what to fetch, and verifies the certificates of stored blocks. Never ends.
     pub(crate) async fn run(self: Arc<Self>) {
-        let mut prune = tokio::time::interval(PRUNE_EVERY);
-        prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tokio::join!(self.decide_as_it_changes(), self.judge_as_they_come());
+    }
+
+    async fn decide_as_it_changes(&self) {
+        let every = |period| {
+            let mut ticks = tokio::time::interval(period);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks
+        };
+        let (mut prune, mut retry) = (every(PRUNE_EVERY), every(RETRY_EVERY));
         loop {
             tokio::select! {
                 _ = prune.tick() => {
                     self.log.prune(Utc::now());
                     self.votes.prune(Utc::now());
-                    let db = self.chain_db.read().await;
-                    let (tip, parked) = (db.get_immutable_tip_point(), db.parked_blocks());
-                    drop(db);
-                    self.judge_certificates(parked).await;
+                    let tip = self.chain_db.read().await.get_immutable_tip_point();
                     let slot = tip.and_then(|tip| tip.slot()).unwrap_or(SlotNo(0));
                     if self.last_final.swap(slot.0, Ordering::Relaxed) == slot.0 {
                         continue;
@@ -124,17 +135,26 @@ impl LeiosNet {
                     self.fetch.lock().prune(slot);
                     self.passed_on.lock().retain(|election, _| election.slot >= slot);
                 }
+                _ = retry.tick() => self.fetch.lock().ask_again(),
                 () = self.changed.notified() => {}
             }
-            let now = self.slot_of(Utc::now()).await;
-            let horizon = now.and_then(|now| self.limits_at(now)).map_or(0, |limits| {
-                // `3 * L_hdr + L_vote`, in slots of a second or longer.
-                (3 * limits.announcement_period_ms + limits.vote_period_ms).div_ceil(1_000)
-            });
+            let voting = self.voting(Utc::now()).await;
             let limits_at = |slot| self.limits_at(slot);
-            self.fetch.lock().decide(limits_at, now, horizon);
+            self.fetch.lock().decide(limits_at, voting);
             tokio::time::sleep(DECIDE_EVERY).await;
         }
+    }
+
+    /// The slot at `time`, and how many slots after an announcement a block can certify it at the
+    /// earliest (`minCertificationSlot`). `None` while our chain is too old to tell.
+    pub(super) async fn voting(&self, time: DateTime<Utc>) -> Option<(SlotNo, u64)> {
+        let now = self.slot_at(time).await?;
+        let limits = self.limits_at(now.slot)?;
+        // `3 * L_hdr + L_vote + L_diff`
+        let period =
+            3 * limits.announcement_period_ms + limits.vote_period_ms + limits.diffusion_period_ms;
+        let slot_length = (now.time_in_slot_pico + now.time_left_pico) / 1_000_000_000;
+        Some((now.slot, period.div_ceil((slot_length as u64).max(1))))
     }
 
     fn last_final(&self) -> SlotNo {
@@ -147,12 +167,11 @@ impl LeiosNet {
         self.shadow.endorser_block_limits(slot)
     }
 
-    async fn slot_of(&self, time: DateTime<Utc>) -> Option<SlotNo> {
+    async fn slot_at(&self, time: DateTime<Utc>) -> Option<SlotAtTime> {
         let times = self.shadow.slot_times()?;
         let summary = times.era_history.read().await;
         let summary = summary.summary_at_tip(self.shadow.oldest_slot());
-        let at = summary.wallclock_to_slot(time, &times.system_start).ok()?;
-        Some(at.slot)
+        summary.wallclock_to_slot(time, &times.system_start).ok()
     }
 
     /// `hasAnnouncement`: whether we passed on what the block with this header announces.
@@ -217,7 +236,7 @@ impl LeiosNet {
 pub(crate) struct LeiosPeer {
     net: Arc<LeiosNet>,
     pub(super) run: Run,
-    /// The endorser blocks that its ChainSync headers certified.
+    /// The endorser blocks that the headers of its ChainSync claim to be certified.
     certified: Mutex<HashMap<Election, Hash32>>,
 }
 
@@ -264,8 +283,8 @@ impl LeiosNet {
         let mut changes = self.shadow.changes();
         loop {
             changes.borrow_and_update();
-            let now = self.slot_of(Utc::now()).await;
-            if now.is_some_and(|now| self.limits_at(now).is_some()) {
+            let now = self.slot_at(Utc::now()).await;
+            if now.is_some_and(|now| self.limits_at(now.slot).is_some()) {
                 return;
             }
             debug!("LeiosNotify waits until our chain is near the present");

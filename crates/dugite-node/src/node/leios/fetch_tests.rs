@@ -59,7 +59,7 @@ impl Net {
     }
 
     fn decide(&mut self) {
-        self.fetch.decide(|_| Some(LIMITS), Some(SlotNo(100)), 20);
+        self.fetch.decide(|_| Some(LIMITS), Some((SlotNo(100), 20)));
     }
 
     /// The slots of the bodies, and how many transactions of which, asked of a peer.
@@ -147,23 +147,128 @@ fn a_peer_owes_at_most_five_million_bytes() {
     assert_eq!(net.asked(1), [(91, 0)]);
 }
 
-/// All peers together owe at most 64 million bytes, but for what a certificate names.
+/// (`peerBudget`: a limit for all peers would starve the honest ones.)
 #[test]
-fn the_limit_for_all_peers_does_not_hold_for_certified_ones() {
-    let mut net = Net::new(20);
+fn peers_that_do_not_answer_take_nothing_from_the_others() {
+    let mut net = Net::new(40);
     net.announce(90);
-    net.certify(40);
-    let bodies = |net: &mut Net| (1..=20).filter(|run| !net.asked(*run).is_empty()).count();
-    for run in 1..=20 {
-        net.fetch.offer_body(run, point(90), 4_000_000, None);
+    for run in 1..=40 {
+        net.fetch.offer_body(run, point(90), 5_000_000, None);
     }
     net.decide();
-    assert_eq!(bodies(&mut net), 16);
-    for run in 1..=20 {
-        net.fetch.offer_body(run, point(40), 1_000_000, None);
-    }
+    let asked = (1..=40).filter(|run| !net.asked(*run).is_empty());
+    assert_eq!(asked.count(), 40);
+}
+
+#[test]
+fn what_could_not_be_stored_is_asked_for_again() {
+    let mut net = Net::new(1);
+    net.announce(90);
+    net.fetch.offer_body(1, point(90), 9, None);
+    net.fetch.offer_transactions(1, point(90));
     net.decide();
-    assert_eq!(bodies(&mut net), 20);
+    assert_eq!(net.asked(1), [(90, 0)]);
+    let body = net.fetch.replied(1).unwrap();
+    net.fetch.not_stored(1, body, false);
+    net.decide();
+    assert_eq!(net.asked(1), [], "not at once");
+    net.fetch.ask_again();
+    net.decide();
+    assert_eq!(net.asked(1), [(90, 0)]);
+    net.fetch.replied(1).unwrap();
+    net.fetch.has_body(point(90), jobs(2, 10));
+    net.decide();
+    assert_eq!(net.asked(1), [(90, 2)]);
+    let both = net.fetch.replied(1).unwrap();
+    net.fetch.not_stored(1, both, false);
+    net.fetch.ask_again();
+    net.decide();
+    assert_eq!(net.asked(1), [(90, 2)]);
+    net.fetch.ask_again();
+    net.decide();
+    assert_eq!(net.asked(1), [], "once");
+}
+
+/// Else a full store would make us load the same bytes for ever.
+#[test]
+fn what_had_no_room_is_asked_for_again_when_it_is_certified() {
+    let mut net = Net::new(1);
+    net.announce(90);
+    net.fetch.offer_body(1, point(90), 9, None);
+    net.decide();
+    assert_eq!(net.asked(1), [(90, 0)]);
+    let body = net.fetch.replied(1).unwrap();
+    net.fetch.not_stored(1, body, true);
+    net.fetch.ask_again();
+    net.decide();
+    assert_eq!(net.asked(1), []);
+    net.fetch.certified(point(90), false);
+    net.decide();
+    assert_eq!(net.asked(1), [(90, 0)]);
+}
+
+/// The store deletes one without a certificate when it needs the room.
+#[test]
+fn a_certified_one_that_the_store_has_deleted_is_fetched_again() {
+    for complete in [false, true] {
+        let mut net = Net::new(1);
+        net.announce(90);
+        net.fetch.offer_body(1, point(90), 9, None);
+        net.decide();
+        assert_eq!(net.asked(1), [(90, 0)]);
+        net.fetch.replied(1).unwrap();
+        net.fetch.has_body(point(90), Vec::new());
+        net.decide();
+        assert_eq!(net.asked(1), [], "nothing is left to ask for");
+        net.fetch.certified(point(90), complete);
+        net.decide();
+        let again: &[_] = if complete { &[] } else { &[(90, 0)] };
+        assert_eq!(net.asked(1), again);
+    }
+}
+
+/// The store has found a damaged one, long after it was certified and complete.
+#[test]
+fn a_certified_one_that_is_damaged_is_fetched_again() {
+    let mut net = Net::new(1);
+    net.certify(90);
+    net.fetch.offer_body(1, point(90), 9, None);
+    net.fetch.offer_transactions(1, point(90));
+    for _ in 0..2 {
+        net.decide();
+        assert_eq!(net.asked(1), [(90, 0)]);
+        // Said again while it is on its way.
+        net.certify(90);
+        net.decide();
+        assert_eq!(net.asked(1), []);
+        net.fetch.replied(1).unwrap();
+        net.fetch.has_body(point(90), jobs(1, 5));
+        net.decide();
+        assert_eq!(net.asked(1), [(90, 1)]);
+        net.certify(90);
+        net.decide();
+        assert_eq!(net.asked(1), []);
+        let Some(Asked::Transactions { jobs, .. }) = net.fetch.replied(1) else {
+            panic!("control");
+        };
+        assert!(net.fetch.has_transactions(point(90), &jobs));
+        net.fetch.certified(point(90), true);
+        net.decide();
+        assert_eq!(net.asked(1), [], "it is complete");
+        net.certify(90);
+    }
+}
+
+/// Our chain is too old to tell whose votes can matter: `fetchPriorityTiers` has one tier then.
+#[test]
+fn while_we_sync_the_oldest_comes_first() {
+    let mut net = Net::new(1);
+    for slot in [3, 1, 2] {
+        net.announce(slot);
+        net.fetch.offer_body(1, point(slot), 9, None);
+    }
+    net.fetch.decide(|_| Some(LIMITS), None);
+    assert_eq!(net.asked(1), [(1, 0), (2, 0), (3, 0)]);
 }
 
 /// No limits are known for a slot past our forecast: only a header of ChainSync brings its own.
@@ -173,7 +278,7 @@ fn a_body_without_limits_is_not_asked_for() {
     net.certify(90);
     net.fetch.offer_body(1, point(90), 100, None);
     net.fetch.offer_body(2, point(90), 100, Some(LIMITS));
-    net.fetch.decide(|_| None, None, 20);
+    net.fetch.decide(|_| None, None);
     assert_eq!(net.asked(1), []);
     assert_eq!(net.asked(2), [(90, 0)]);
 }

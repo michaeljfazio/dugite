@@ -12,9 +12,11 @@ use dugite_network::protocol::leios_notify::client::NotificationHandler;
 use dugite_network::protocol::leios_notify::server::NotificationSource;
 use dugite_network::protocol::leios_notify::Notification;
 use dugite_primitives::leios::{EndorserBlockLimits, LeiosVote};
+use dugite_storage::CertifyingBlock;
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::node::header_shadow::Announcement;
 use crate::node::leios::fetching::Fetching;
 use crate::node::leios::notified::Notified;
 use crate::node::leios::serving::{Reader, Stored};
@@ -290,7 +292,7 @@ impl Asked {
     }
 
     fn decide(&self, limits: EndorserBlockLimits) {
-        self.net.fetch.lock().decide(|_| Some(limits), None, 0);
+        self.net.fetch.lock().decide(|_| Some(limits), None);
     }
 
     /// The places of the transactions that it is asked for now.
@@ -302,6 +304,32 @@ impl Asked {
             Err(_) => None,
         }
     }
+}
+
+/// The peer knows the sizes from the body.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_for_more_than_a_message_holds_is_refused() {
+    let (_h, net) = net(100).await;
+    let transactions: Vec<Vec<u8>> = (0..12).map(|n| vec![n; 50_000]).collect();
+    let references = transactions.iter().map(|tx| EbReference {
+        tx_hash: blake2b_256(tx),
+        size: 50_000,
+    });
+    let body = dugite_serialization::encode_endorser_block(&Vec::from_iter(references));
+    let point = LeiosPoint {
+        slot: SlotNo(60),
+        hash: blake2b_256(&body),
+    };
+    let all: Vec<_> = transactions.iter().map(|tx| &tx[..]).enumerate().collect();
+    let _ = net.store.put_body(point, &body).unwrap();
+    let _ = net.store.put_transactions(point, &all).unwrap();
+    let stored = Stored(net);
+    let ask = |many| stored.transactions(point, Bitmap::new(0..many).unwrap());
+    assert_eq!(ask(11).await, Ok(transactions[..11].to_vec()));
+    assert!(ask(12)
+        .await
+        .unwrap_err()
+        .contains("of more than 550000 bytes"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -459,15 +487,106 @@ async fn a_certificate_in_a_header_is_an_offer() {
     let mut before = Predecessor::default();
     let passed = net.header_passed(Some(&peer), &mut before, &first, &wrapped);
     passed.await.unwrap();
-    net.fetch.lock().decide(|_| None, None, 0);
+    net.fetch.lock().decide(|_| None, None);
     assert!(requests.try_recv().is_err(), "announced, and not offered");
     let passed = net.header_passed(Some(&peer), &mut before, &second, &cert);
     passed.await.unwrap();
-    net.fetch.lock().decide(|_| None, None, 0);
+    net.fetch.lock().decide(|_| None, None);
     let hash = Announced::Payments.announcement().hash;
     let slot = SlotNo(first.facts.slot);
     let point = LeiosPoint { slot, hash };
     assert!(matches!(requests.try_recv(), Ok(Request::Body(at)) if at == point));
+}
+
+/// `minCertificationSlot`: 3 announcement periods of 1 s, 4 s to vote and 7 s to spread.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_can_come_after_all_three_periods() {
+    let (_h, net) = net(100).await;
+    let (_, slots) = net.voting(Utc::now()).await.unwrap();
+    assert_eq!(slots, 14);
+}
+
+/// The vote is not judged either: its sender did nothing wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_for_what_we_could_not_judge_is_dropped() {
+    let (_h, net) = net(100).await;
+    let (peer, _requests) = net.start_peer();
+    let mut told_by = Notified::new(peer);
+    let (slot, hash) = (SlotNo(1_000_000_000), Hash32::ZERO);
+    let announcing_block = Hash32::from_bytes([7; 32]);
+    let by = (dugite_primitives::hash::Hash28::ZERO, announcing_block);
+    told_by.note(by, LeiosPoint { slot, hash }, &Announcement::NotJudged);
+    let vote = LeiosVote {
+        announcing_block,
+        seat: 0,
+        signature: [0; 48],
+    };
+    let vote = || Notification::Votes(vec![vote.clone()]);
+    told_by.notified(vote()).await.unwrap();
+    assert!(told(&net).await.is_empty());
+    refused(told_by.notified(vote()).await, "second vote");
+}
+
+/// After a restart nobody knows that it is certified, and the store could delete it to make room.
+/// The block is not read at first, which says nothing of its certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_certificate_of_what_we_have_is_verified_too() {
+    let (mut h, net) = net(100).await;
+    let tip = *h.ledger_tip_point().await.hash().unwrap();
+    let block = h.next(30, 2, tip, ANNOUNCES).await;
+    let block = h.deliver(&block).await;
+    let have = fetched();
+    let point = LeiosPoint {
+        slot: block.slot(),
+        ..have.point
+    };
+    let all = have.transactions.iter().map(|tx| &tx[..]).enumerate();
+    let all: Vec<_> = all.collect();
+    let _ = net.store.put_body(point, &have.body).unwrap();
+    let _ = net.store.put_transactions(point, &all).unwrap();
+    assert!(net.store.is_complete(point));
+    let next = h
+        .next(point.slot.0 + GAP, 3, *block.hash(), CERTIFIES)
+        .await;
+    let certifying = CertifyingBlock {
+        hash: *h.decode(&next).unwrap().hash(),
+        announced_by: *block.hash(),
+        certifies: point,
+    };
+    net.judge_certificates(vec![certifying]).await;
+    assert!(!net.store.is_certified(point), "it cannot be read");
+    h.store(&next).await;
+    let blocks = h.node.chain_db.read().await.uncertain_certificates();
+    assert_eq!(blocks, [certifying]);
+    net.judge_certificates(blocks).await;
+    assert!(net.store.is_certified(point));
+    let blocks = h.node.chain_db.read().await.uncertain_certificates();
+    assert_eq!(blocks, []);
+    net.judge_certificates(blocks).await;
+
+    // One of its transactions is damaged on the disk, which its first reader finds.
+    let file = format!("db/leios/volatile/{}-{}.eb", point.slot.0, point.hash.to_hex());
+    let file = h.dir.path().join(file);
+    let mut bytes = std::fs::read(&file).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    let mut asked = Asked::with_an_offer(&net, point, have.body.len() as u32);
+    asked.decide(LIMITS);
+    assert!(asked.requests.try_recv().is_err(), "control: complete");
+    assert_eq!(net.store.closure(point), Ok(None));
+    let blocks = h.node.chain_db.read().await.uncertain_certificates();
+    assert_eq!(blocks, [certifying]);
+    net.judge_certificates(blocks).await;
+    asked.decide(LIMITS);
+    assert!(matches!(asked.requests.try_recv(), Ok(Request::Body(_))));
+    asked.replies.body(point, have.body).await.unwrap();
+    let places = asked.transactions().expect("the damaged one");
+    let last = have.transactions.len() - 1;
+    assert_eq!(places.indices().collect::<Vec<_>>(), [last]);
+    let sent = vec![have.transactions[last].clone()];
+    let taken = asked.replies.transactions(point, places, sent);
+    taken.await.unwrap();
+    assert!(net.store.closure(point).unwrap().is_some());
 }
 
 /// The chain has a block that announces, and one on it that certifies with `cert`. A peer offers
@@ -484,7 +603,7 @@ async fn asked_for_with(cert: Cert) -> (Arc<LeiosNet>, LeiosPoint, Option<Reques
     {
         let mut fetch = net.fetch.lock();
         fetch.offer_body(peer.run, point, 9, Some(LIMITS));
-        fetch.decide(|_| Some(LIMITS), None, 0);
+        fetch.decide(|_| Some(LIMITS), None);
     }
     assert!(requests.try_recv().is_err(), "control: nobody wants it");
     let content = Content {
