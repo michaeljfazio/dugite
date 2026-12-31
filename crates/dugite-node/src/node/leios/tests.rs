@@ -557,6 +557,41 @@ async fn a_jump_offers_what_its_headers_certify() {
     assert!(requests.try_recv().is_err(), "once");
 }
 
+/// The pool of the announcement has signed three headers for its slot, and the chain has the third.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_third_header_of_a_slot_is_known_as_well() {
+    let (h, net) = net(100).await;
+    let peers = [(); 4].map(|()| net.start_peer());
+    let [(first, _r1), (second, _r2), (dynamo, mut asked), (jumper, mut jumped)] = peers;
+    let read = |header: &[u8]| WireHeader::read(header, 0).unwrap();
+    let mut slots = Vec::new();
+    for (peer, size) in [(&first, 900), (&second, 901)] {
+        let [header, _] = a_claim(&h, Announced::OfSize(size)).await;
+        pass(&net, peer, &header).await.unwrap();
+        slots.push(read(&header).facts.slot);
+    }
+    let headers = a_claim(&h, Announced::Payments).await;
+    let slot = read(&headers[0]).facts.slot;
+    assert_eq!(slots, [slot; 2], "control: one election");
+    let mut chain = Predecessor::default();
+    // The second time it comes after a rollback to the first one.
+    for header in [&headers[0], &headers[1], &headers[1]] {
+        let read = read(header);
+        let passed = net.header_passed(Some(&dynamo), &mut chain, &read, header);
+        passed.await.unwrap();
+    }
+    // The first one that the election announced is in focus, and one with a valid certificate.
+    let slot = SlotNo(slot);
+    let hash = Announced::Payments.announcement().hash;
+    net.certified(LeiosPoint { slot, hash });
+    net.fetch.lock().decide(|_| None, None);
+    assert!(matches!(asked.try_recv(), Ok(Request::Body(_))));
+    let jump = headers.iter().map(|header| hash_of(header));
+    net.jumped(&jumper, jump).unwrap();
+    net.fetch.lock().decide(|_| None, None);
+    assert!(matches!(jumped.try_recv(), Ok(Request::Body(_))));
+}
+
 /// (`ExnLeiosTwoCertificationClaims`)
 #[tokio::test(flavor = "multi_thread")]
 async fn two_claims_for_one_election_are_an_offence() {

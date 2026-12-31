@@ -80,7 +80,7 @@ pub(crate) struct LeiosNet {
     changed: Notify,
     votes: votes::Votes,
     /// The headers that came by ChainSync since our last final block.
-    headers: Mutex<Headers>,
+    headers: Arc<Mutex<Headers>>,
     /// The stored blocks whose certificate was judged.
     judged: Mutex<HashSet<Hash32>>,
     /// The slot of our last final block, as [`Self::run`] last saw it. It can only be behind, so
@@ -108,7 +108,7 @@ impl LeiosNet {
             passed_on: Mutex::default(),
             changed: Notify::new(),
             votes: votes::Votes::default(),
-            headers: Mutex::default(),
+            headers: Arc::default(),
             judged: Mutex::default(),
             last_final: AtomicU64::new(0),
             runs: AtomicU64::new(1),
@@ -308,6 +308,8 @@ impl LeiosNet {
 pub(crate) struct Predecessor {
     at: Option<Hash32>,
     announced: Option<Arc<Announced>>,
+    /// From the first header on that came after the hard fork.
+    chain: Option<headers::Chain>,
 }
 
 #[derive(Debug)]
@@ -360,7 +362,7 @@ impl LeiosNet {
         let mut claims = None;
         if leios.is_some_and(|leios| leios.contains_leios_cert) {
             if before.at != Some(header.prev_hash) {
-                *before = self.predecessor(header.prev_hash).await;
+                before.announced = self.announced_by(header.prev_hash).await;
             }
             claims = before.announced.as_deref().map(|announced| Claim {
                 election: announced.election,
@@ -376,14 +378,16 @@ impl LeiosNet {
         }
         before.at = Some(header.header_hash);
         before.announced = Announced::by(header).map(Arc::new);
-        if leios.is_some() && header.slot >= self.last_final() {
+        if leios.is_some() {
             let by = Election {
                 slot: header.slot,
                 pool: blake2b_224(&header.issuer_vkey),
             };
             let announces = before.announced.clone();
-            let mut headers = self.headers.lock();
-            headers.add(by, header.header_hash, announces, claims);
+            let new = || headers::Chain::new(Arc::clone(&self.headers));
+            let chain = before.chain.get_or_insert_with(new);
+            let after = (header.prev_hash, self.last_final());
+            chain.push(after, by, header.header_hash, announces, claims);
         }
         if let Some(announced) = &before.announced {
             if let Some(onset) = self.onset_of(header.slot).await {
@@ -445,24 +449,12 @@ impl LeiosNet {
 impl LeiosNet {
     /// Of a header that is not the last one that came from the peer: after a rollback, or where
     /// the peer's chain begins for us. That is a header that we have seen, or a block of ours.
-    async fn predecessor(&self, hash: Hash32) -> Predecessor {
+    async fn announced_by(&self, hash: Hash32) -> Option<Arc<Announced>> {
         if let Some(announced) = self.headers.lock().announced_by(&hash) {
-            return Predecessor {
-                at: Some(hash),
-                announced,
-            };
+            return announced;
         }
-        let block = self.chain_db.read().await.get_block(&hash);
-        let announced = block.ok().flatten().and_then(|cbor| {
-            Announced::by(
-                &dugite_serialization::decode_block_minimal(&cbor)
-                    .ok()?
-                    .header,
-            )
-        });
-        Predecessor {
-            at: Some(hash),
-            announced: announced.map(Arc::new),
-        }
+        let block = self.chain_db.read().await.get_block(&hash).ok()??;
+        let block = dugite_serialization::decode_block_minimal(&block).ok()?;
+        Announced::by(&block.header).map(Arc::new)
     }
 }
