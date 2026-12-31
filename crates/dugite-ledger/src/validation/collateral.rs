@@ -1055,9 +1055,13 @@ pub(crate) fn check_extra_redeemers(
         }
     }
 
-    // Propose: proposals with policy_hash
+    // Propose: proposals whose guardrail script is a Plutus script that the transaction provides
+    // (`getRedeemers`: `Just script <- [Map.lookup sh scriptsProvided]`,
+    // `not (isNativeScript script)`), as the voters above.
     for (idx, proposal) in body.proposal_procedures.iter().enumerate() {
-        if govaction_has_policy_hash(&proposal.gov_action) {
+        let version = govaction_policy_hash(&proposal.gov_action)
+            .and_then(|policy| script_versions.get(policy).copied());
+        if version.unwrap_or(0) > 0 {
             valid_purposes.insert((5, idx as u32));
         }
     }
@@ -1094,19 +1098,10 @@ pub(crate) fn check_extra_redeemers(
     }
 }
 
-/// Return `true` if a governance action requires a constitutionality script
-/// witness (i.e. carries a non-None `policy_hash`).
-///
-/// Only `ParameterChange` and `TreasuryWithdrawals` can carry a `policy_hash`.
-/// All other action types never require a Propose redeemer.
-fn govaction_has_policy_hash(action: &GovAction) -> bool {
-    govaction_policy_hash(action).is_some()
-}
-
 /// The guardrail policy hash a governance action must satisfy, if any.
 ///
-/// Returned rather than merely tested (`govaction_has_policy_hash`) because
-/// `MissingRedeemer` must pair the purpose with the SCRIPT HASH Haskell's
+/// Only `ParameterChange` and `TreasuryWithdrawals` can carry one. It is returned rather than
+/// merely tested because `MissingRedeemer` must pair the purpose with the SCRIPT HASH Haskell's
 /// `MissingRedeemers` payload carries (#1025).
 pub(super) fn govaction_policy_hash(action: &GovAction) -> Option<&Hash28> {
     match action {
@@ -2910,6 +2905,52 @@ mod tests {
             )),
             "Vote redeemer for native-script voter must be ExtraRedeemer; got: {errors:?}"
         );
+    }
+
+    /// A Propose redeemer is extra unless the guardrail script of the proposal is a Plutus script
+    /// that the transaction provides (`hasExactSetOfRedeemers`, `Alonzo/Rules/Utxow.hs:251-274`).
+    /// cardano-node 12.0.1 answers one for a native guardrail script with `ExtraRedeemers`.
+    #[test]
+    fn a_propose_redeemer_needs_a_plutus_guardrail_script() {
+        use dugite_primitives::transaction::{Anchor, GovAction, ProposalProcedure};
+
+        use super::check_extra_redeemers;
+
+        let policy = Hash28::from_bytes([0x81; 28]);
+        let action = |policy_hash| GovAction::TreasuryWithdrawals {
+            withdrawals: Default::default(),
+            policy_hash,
+        };
+        let extra = |action: GovAction, versions: &[(Hash28, u8)]| {
+            let mut tx = make_bare_tx(vec![Redeemer {
+                tag: RedeemerTag::Propose,
+                index: 0,
+                data: PlutusData::Integer(num_bigint::BigInt::from(0i128)),
+                ex_units: ExUnits { mem: 1, steps: 1 },
+            }]);
+            tx.body.proposal_procedures = vec![ProposalProcedure {
+                deposit: Lovelace(0),
+                return_addr: vec![0xe0; 29],
+                gov_action: action,
+                anchor: Anchor {
+                    url: String::new(),
+                    data_hash: Hash32::ZERO,
+                },
+            }];
+            let versions = versions.iter().copied().collect();
+            let mut errors = Vec::new();
+            check_extra_redeemers(&tx, &UtxoSet::new(), &versions, 9, &mut errors);
+            errors.iter().any(|e| {
+                matches!(e, ValidationError::ExtraRedeemer { tag, index: 0 } if tag == "Propose")
+            })
+        };
+        for version in 1..=4 {
+            let versions = [(policy, version)];
+            assert!(!extra(action(Some(policy)), &versions), "V{version}");
+        }
+        assert!(extra(action(Some(policy)), &[]), "native, or not there");
+        assert!(extra(action(None), &[(policy, 3)]), "no guardrail script");
+        assert!(extra(GovAction::InfoAction, &[(policy, 3)]));
     }
 
     /// A Spend redeemer pointing at a NATIVE-script-locked input must be flagged
