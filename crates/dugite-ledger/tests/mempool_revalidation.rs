@@ -244,3 +244,43 @@ fn mempool_context_admits_incoming_committee_members() {
     // member is the floor, and the union with live UpdateCommittee proposals
     // is covered by the ledger-side unit tests for that helper.
 }
+
+/// `validateVerifiedWits` is `lblStatic`: a pooled tx's signatures are verified again only when
+/// it is validated in full, after a change of the protocol version.
+#[test]
+fn a_pooled_tx_has_its_signatures_verified_only_in_a_full_validation() {
+    use dugite_ledger::validation::reapply_tx_for_mempool_with_phase2;
+    use dugite_primitives::transaction::{BootstrapWitness, VKeyWitness};
+    let (ledger, utxo_set) = ledger_with_seated_committee_member();
+    let mut tx = hot_key_auth_tx();
+    // More than one, for the check in parallel.
+    tx.witness_set.vkey_witnesses = (1..=3)
+        .map(|key| VKeyWitness {
+            vkey: vec![key; 32],
+            signature: vec![0; 64],
+        })
+        .collect();
+    tx.witness_set.bootstrap_witnesses = vec![BootstrapWitness {
+        vkey: vec![4; 32],
+        signature: vec![0; 64],
+        chain_code: vec![0; 32],
+        attributes: vec![0xa0],
+    }];
+    let refused_signatures = |in_full| {
+        let result = reapply_tx_for_mempool_with_phase2(
+            &tx,
+            &utxo_set,
+            &ledger.epochs.protocol_params,
+            100,
+            300,
+            None,
+            ledger.mempool_validation_context(),
+            in_full,
+        );
+        let errors = result.err().unwrap_or_default();
+        let bad = |e: &&ValidationError| matches!(e, ValidationError::InvalidWitnessKey { .. });
+        errors.iter().filter(bad).count()
+    };
+    assert_eq!(refused_signatures(true), 4);
+    assert_eq!(refused_signatures(false), 0);
+}

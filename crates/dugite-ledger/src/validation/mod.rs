@@ -133,36 +133,39 @@ impl Drop for Phase2SkipGuard {
 }
 
 thread_local! {
-    /// See [`WellFormedScripts`].
-    static SCRIPTS_ARE_WELL_FORMED: Cell<bool> = const { Cell::new(false) };
+    /// See [`CheckedOnAdmission`].
+    static CHECKED_ON_ADMISSION: Cell<bool> = const { Cell::new(false) };
 }
 
-/// While it lives, this thread takes every Plutus script for well-formed without decoding it:
-/// that of a pooled tx was decoded when the tx was admitted, for the same protocol version.
+/// While it lives, this thread takes two checks of a pooled tx for passed, as they were when it
+/// was admitted for the same protocol version: that every Plutus script is well-formed, and
+/// that every signature verifies. Neither depends on the ledger.
 ///
-/// Haskell's `reapplyTx` skips these checks as well. All are `lblStatic` (cardano-ledger 11.2.4
-/// `Babbage/Rules/Utxow.hs` L389 `validateMetadata` and L394 `validateScriptsWellFormed`, both
-/// `runTestOnSignal`). dugite depends on it for more than time: a script that decodes to very
-/// much waits for a permit (`dugite_uplc::big_decode`), and the state of the pool is made anew
-/// under a lock that the holder of the permit may want.
-struct WellFormedScripts {
+/// Haskell's `reapplyTx` skips them as well: they are `lblStatic` (cardano-ledger 12.0.1
+/// `Dijkstra/Rules/Utxow.hs` L306 `validateVerifiedWits`, and in the other eras; 11.2.4
+/// `Babbage/Rules/Utxow.hs` L389 `validateMetadata` and L394 `validateScriptsWellFormed`; all
+/// `runTestOnSignal`). dugite depends on it. The signatures are most of the time of a pass, and
+/// a Dijkstra pool can hold 100 000 of them. A script that decodes to very much waits for a
+/// permit (`dugite_uplc::big_decode`), and the state of the pool is made anew under a lock that
+/// the holder of the permit may want.
+struct CheckedOnAdmission {
     prev: bool,
 }
 
-impl WellFormedScripts {
+impl CheckedOnAdmission {
     fn assume() -> Self {
-        let prev = SCRIPTS_ARE_WELL_FORMED.with(|c| c.replace(true));
+        let prev = CHECKED_ON_ADMISSION.with(|c| c.replace(true));
         Self { prev }
     }
 
     fn assumed() -> bool {
-        SCRIPTS_ARE_WELL_FORMED.with(Cell::get)
+        CHECKED_ON_ADMISSION.with(Cell::get)
     }
 }
 
-impl Drop for WellFormedScripts {
+impl Drop for CheckedOnAdmission {
     fn drop(&mut self) {
-        SCRIPTS_ARE_WELL_FORMED.with(|c| c.set(self.prev));
+        CHECKED_ON_ADMISSION.with(|c| c.set(self.prev));
     }
 }
 
@@ -196,9 +199,9 @@ impl Drop for WellFormedScripts {
 ///
 /// # What dugite skips
 ///
-/// Phase-2 Plutus evaluation and whether each Plutus script is well-formed: the
-/// static checks that decode a script. No script is decoded here. Everything else, including the witness checks Haskell also
-/// labels static, is re-run: for a transaction whose inputs are unchanged
+/// Phase-2 Plutus evaluation, whether each Plutus script is well-formed, and the
+/// signatures: the static checks that cost time. No script is decoded here. Everything
+/// else, including other checks Haskell labels static, is re-run: for a transaction whose inputs are unchanged
 /// those are deterministic re-passes, so re-running them is a superset of
 /// upstream's skip-set that cannot change any verdict.
 ///
@@ -291,8 +294,8 @@ pub fn reapply_tx_for_mempool_with_phase2(
     context: ValidationContext,
     rerun_phase2: bool,
 ) -> Result<(), Vec<ValidationError>> {
-    let _no_script_is_decoded =
-        (!rerun_phase2).then(|| (Phase2SkipGuard::new(), WellFormedScripts::assume()));
+    let _checked_on_admission =
+        (!rerun_phase2).then(|| (Phase2SkipGuard::new(), CheckedOnAdmission::assume()));
     validate_transaction_with_context(
         tx,
         utxo_set,
@@ -3195,7 +3198,7 @@ pub(crate) fn phase2_admission_error(
 /// `Shelley/Eras.hs` L250-283). The transaction is applied as valid. If a script fails, and that
 /// is the only failure (`isIncorrectClaimedFlag`), it is applied again as invalid, by the rules
 /// for such a transaction. Haskell runs the scripts a second time there. They get the same input
-/// (no script sees the flag), so here they do not run again.
+/// (no script sees the flag), so here they do not run again, nor are the signatures verified again.
 pub fn validate_transaction_of_a_peer(
     tx: &mut Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -3225,7 +3228,7 @@ pub fn validate_transaction_of_a_peer(
         return Err(errors);
     }
     tx.is_valid = false;
-    let _the_scripts_ran = (Phase2SkipGuard::new(), WellFormedScripts::assume());
+    let _the_scripts_ran = (Phase2SkipGuard::new(), CheckedOnAdmission::assume());
     validate(tx, context)
 }
 

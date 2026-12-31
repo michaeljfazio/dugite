@@ -1431,6 +1431,9 @@ pub(crate) fn verify_bootstrap_witness_signatures(
     tx_hash_bytes: &[u8],
     pv_major: u64,
 ) -> Vec<ValidationError> {
+    if super::CheckedOnAdmission::assumed() {
+        return Vec::new();
+    }
     tx.witness_set
         .bootstrap_witnesses
         .iter()
@@ -1457,6 +1460,9 @@ fn verify_witness_signatures<W: HasWitnessFields + Sync>(
     tx_hash_bytes: &[u8],
 ) -> Vec<ValidationError> {
     use rayon::prelude::*;
+    if super::CheckedOnAdmission::assumed() {
+        return Vec::new();
+    }
     // A thread that has the large-decode permit (a validation keeps it for the rest of its
     // judgement) checks the signatures itself: the pool's workers may all be phase-2 items
     // that wait for that permit, and this thread would wait for them. Same errors in the same
@@ -1478,6 +1484,9 @@ fn verify_witness_signatures<W: HasWitnessFields>(
     witnesses: &[W],
     tx_hash_bytes: &[u8],
 ) -> Vec<ValidationError> {
+    if super::CheckedOnAdmission::assumed() {
+        return Vec::new();
+    }
     witnesses
         .iter()
         .filter_map(|w| verify_single_witness(w, tx_hash_bytes))
