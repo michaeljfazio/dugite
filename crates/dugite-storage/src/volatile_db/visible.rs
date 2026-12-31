@@ -136,6 +136,14 @@ impl VolatileDB {
         visible.find(|hash| hashes.contains(*hash)).copied()
     }
 
+    /// The last visible block, if it is not on the selected chain.
+    pub(crate) fn visible_tip_off_selection(&self) -> Option<Hash32> {
+        let tip = self.visible_chain.back()?;
+        // At or near the end of the selected chain, unless the selection was cut.
+        let on_it = self.selected_chain.iter().rev().any(|hash| hash == tip);
+        (!on_it).then_some(*tip)
+    }
+
     /// The visible blocks that are not in the ImmutableDB, oldest first.
     pub(crate) fn visible_blocks(&self) -> impl DoubleEndedIterator<Item = &Hash32> {
         self.visible_chain.iter()

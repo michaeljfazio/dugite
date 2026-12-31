@@ -21,14 +21,21 @@ pub(super) enum Step {
     Settled,
     /// After a rollback of the ledger, which may be on its way to another place.
     Rollback,
+    /// The selection has moved, and the ledger is still on the chain that is left.
+    BeforeSwitch,
     /// The maintenance tick. There is nothing left to show, or a call is missing.
     Tick,
 }
+
+/// The state in which the ledger is ahead of the store.
+const NOT_STORED: &str = "the ledger's tip is not stored";
 
 /// What was logged last, so that a state that lasts is logged once.
 #[derive(Debug, Default)]
 pub(super) struct Shadow {
     last: Mutex<Option<&'static str>>,
+    /// Ledger and visible chain, as a tick found them apart and asked for a selection.
+    apart: Mutex<Option<(Point, Point)>>,
     /// Every error, for the tests.
     #[cfg(test)]
     faults: Mutex<Vec<String>>,
@@ -59,6 +66,13 @@ impl Shadow {
         std::mem::take(&mut self.faults.lock())
     }
 
+    /// For a test that leaves the ledger ahead of the store.
+    #[cfg(test)]
+    #[track_caller]
+    pub(super) fn assert_not_stored(&self) {
+        assert_eq!(self.last.lock().take(), Some(NOT_STORED));
+    }
+
     /// The one error that a test makes on purpose.
     #[cfg(test)]
     #[track_caller]
@@ -74,6 +88,8 @@ impl Drop for Shadow {
         let faults = self.take_faults();
         if !std::thread::panicking() {
             assert!(faults.is_empty(), "the visible chain: {faults:#?}");
+            let last = self.last.get_mut();
+            assert_ne!(*last, Some(NOT_STORED), "the visible chain");
         }
     }
 }
@@ -94,6 +110,15 @@ impl Node {
             Some(anchor) => anchor.clone(),
             None => self.ledger_state.read().await.tip.point.clone(),
         };
+        // The usual tick, four times a second, waits for no reader.
+        if step == Step::Tick {
+            let db = self.chain_db.read().await;
+            if db.visible_tip() == ledger && db.get_tip().point == ledger {
+                self.visible_chain.is_new(None);
+                self.visible_chain.apart.lock().take();
+                return;
+            }
+        }
         let (shown, visible, selected) = {
             let mut db = self.chain_db.write().await;
             let shown = db.show_chain_to(&ledger);
@@ -111,7 +136,7 @@ impl Node {
             (Shown::DoesNotConnect, _) => "the ledger's chain does not connect to it",
             // The ledger ahead of the store, until the blocks have arrived.
             (Shown::NotStored, _) => {
-                if self.visible_chain.is_new(Some("not stored")) {
+                if self.visible_chain.is_new(Some(NOT_STORED)) {
                     warn!(%ledger, %visible, "Visible chain: the ledger's tip is not stored");
                 }
                 return;
@@ -130,6 +155,58 @@ impl Node {
             .fault(fault, &ledger, &visible, &selected);
     }
 
+    /// Once a selection has settled, the ledger, the selected and the visible chain end at one
+    /// block. If they do not, nothing but a new block could change that, and a node that makes
+    /// the only blocks would stand still. So the stored blocks are looked at once more, from
+    /// the ledger's place: chain selection goes back to the visible chain if none is better.
+    /// If that does not help, the node stops: a start makes the visible chain anew.
+    ///
+    /// Two states are left to others. A ledger ahead of the store waits for blocks (the apply
+    /// watchdog), and so does one that is visible but behind the selection (the ledger
+    /// watchdog).
+    async fn bring_the_chains_together(&self) {
+        let settled = self.unsettled_selections == 0 && !self.reselect.is_pending();
+        if !settled || !self.pending_phase2.is_empty() {
+            return;
+        }
+        let ledger = self.ledger_state.read().await.tip.point.clone();
+        let (visible, selected, can_cut) = {
+            let db = self.chain_db.read().await;
+            if ledger.hash().is_some_and(|hash| !db.has_block(hash)) {
+                return;
+            }
+            let can_cut = super::can_cut_selection_to(&db, &ledger);
+            (db.visible_tip(), db.get_tip().point, can_cut)
+        };
+        let together = visible == ledger && (selected == ledger || selected.slot() > ledger.slot());
+        let apart = (!together).then(|| (ledger.clone(), visible.clone()));
+        let before = std::mem::replace(&mut *self.visible_chain.apart.lock(), apart.clone());
+        if together {
+            return;
+        }
+        if before == apart {
+            self.halt_for_a_restart(
+                &format!(
+                    "The ledger ends at {ledger}, the selected chain at {selected} and the chain \
+                     that peers see at {visible}, and another chain selection did not bring them \
+                     together."
+                ),
+                "Restart the node: it goes on from the newest ledger snapshot on the selected \
+                 chain. If it halts for this reason again, import the database again with \
+                 `dugite-node mithril-import`.",
+            );
+            return;
+        }
+        warn!(
+            %ledger, %visible, %selected,
+            "Visible chain: it is not where the ledger is. The stored blocks are looked at again"
+        );
+        if can_cut && selected != ledger {
+            self.cut_selected_chain(&ledger).await;
+        }
+        self.reselect.request();
+    }
+
     /// What the maintenance tick does: take a step that was forgotten, and look for refused
     /// blocks on the visible chain. Either is a defect of the node.
     pub(super) async fn check_visible_chain(&self) {
@@ -137,6 +214,7 @@ impl Node {
             return;
         }
         self.show_applied_chain(Step::Tick).await;
+        self.bring_the_chains_together().await;
         // Copied, so that the ChainDB is never locked under the lock of the set.
         let invalid: HashSet<Hash32> = match &self.chain_sel_handle {
             Some(handle) => handle.invalid_cache.read().await.hash_set(),

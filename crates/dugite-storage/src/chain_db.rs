@@ -2001,6 +2001,14 @@ impl ChainDB {
         }
     }
 
+    /// Slot, hash and number of the last visible block if it is not on the selected chain:
+    /// the node was on it before a switch that failed, and may have to go back.
+    pub(crate) fn visible_tip_off_selection(&self) -> Option<(SlotNo, BlockHeaderHash, BlockNo)> {
+        let tip = self.volatile.visible_tip_off_selection()?;
+        let (slot, number) = self.get_volatile_block_meta(&tip)?;
+        Some((slot, tip, number))
+    }
+
     /// The first volatile block of the visible chain that is in `hashes`.
     pub fn first_visible_of(&self, hashes: &HashSet<Hash32>) -> Option<Hash32> {
         self.volatile.first_visible_of(hashes)

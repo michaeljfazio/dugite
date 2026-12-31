@@ -2,6 +2,7 @@
 //! and its rules one by one.
 
 use crate::chain_db::{immutable_chunk_size, ChainDB};
+use crate::chain_sel_queue::{run_selection_pass, AddBlockResult, Candidates, FailedSwitch};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::shelley_body_check;
 use crate::volatile_db::Shown;
@@ -35,8 +36,9 @@ fn open(dir: &Path) -> ChainDB {
     .unwrap()
 }
 
-/// A Babbage view: at equal length the lower `vrf` is better, at any distance.
-fn view(slot: u64, number: u64, vrf: u8) -> SelectView {
+/// At equal length the lower `vrf` is better: in Babbage at any distance, in Conway up to 5 slots
+/// apart.
+fn view(era: Era, slot: u64, number: u64, vrf: u8) -> SelectView {
     let header = BlockHeader {
         header_hash: Hash32::ZERO,
         prev_hash: Hash32::ZERO,
@@ -64,7 +66,7 @@ fn view(slot: u64, number: u64, vrf: u8) -> SelectView {
         header_protocol: HeaderProtocol::Praos,
         leios: None,
     };
-    SelectView::of_header(Era::Babbage, &header, false)
+    SelectView::of_header(era, &header, false)
 }
 
 #[derive(Clone)]
@@ -79,6 +81,7 @@ struct Stored {
 /// A ChainDB and what the test knows of its blocks.
 struct World {
     db: ChainDB,
+    era: Era,
     blocks: HashMap<Hash32, Stored>,
     next: u32,
     _dir: tempfile::TempDir,
@@ -89,6 +92,7 @@ impl World {
         let dir = tempfile::tempdir().unwrap();
         Self {
             db: open(dir.path()),
+            era: Era::Babbage,
             blocks: HashMap::new(),
             next: 1,
             _dir: dir,
@@ -103,7 +107,7 @@ impl World {
         let (slot, number) = (SlotNo(block.slot), BlockNo(block.number));
         let bytes = at.as_bytes().to_vec();
         if block.readable {
-            let view = view(block.slot, block.number, block.vrf);
+            let view = view(self.era, block.slot, block.number, block.vrf);
             let add = self
                 .db
                 .add_block_with_view(at, slot, number, parent, bytes, view);
@@ -256,6 +260,22 @@ fn the_visible_chain_starts_after_the_immutable_tip() {
     assert_eq!(w.show(genesis_child), Shown::DoesNotConnect);
     assert_eq!(w.show(chain[8]), Shown::Moved);
     assert_eq!(w.visible(), chain[6..9]);
+}
+
+/// A ledger below the immutable tip, with visible blocks above it: they stay.
+#[test]
+fn a_ledger_below_the_immutable_tip_hides_nothing() {
+    let mut w = World::new();
+    let mut chain = vec![w.child(Hash32::ZERO, 1)];
+    for _ in 0..9 {
+        chain.push(w.child(chain[chain.len() - 1], 1));
+    }
+    assert_eq!(w.show(chain[9]), Shown::Moved);
+    assert_eq!(w.copy(4), 6);
+    for below in [0, 4, 5] {
+        assert_eq!(w.show(chain[below]), Shown::NotBetter);
+        assert_eq!(w.visible(), chain[6..]);
+    }
 }
 
 #[test]
@@ -655,6 +675,163 @@ fn the_visible_chain_is_sound_whatever_happens() {
     ] {
         assert!(n >= 5, "{what} happened {n} times only");
     }
+}
+
+/// The real selection pass, with a node around it that refuses some blocks, stops a selection at
+/// its cap now and then, and looks at all stored chains later. `refused` names the bad blocks.
+struct Selecting {
+    w: World,
+    refused: HashSet<Hash32>,
+    invalid: HashSet<Hash32>,
+    settled: bool,
+    capped: usize,
+    switched: usize,
+    /// Switches back to the visible chain, which the selection had left.
+    returned: usize,
+}
+
+impl Selecting {
+    fn pass(&mut self, candidates: Candidates) -> AddBlockResult {
+        run_selection_pass(&mut self.w.db, candidates, Some(&self.invalid), true, true)
+            .unwrap_or(AddBlockResult::StoredAsFork)
+    }
+
+    /// The ledger refuses `bad`.
+    fn refuse(&mut self, bad: Hash32) {
+        self.invalid.insert(bad);
+        self.w.db.hide_blocks(&[bad]);
+        let parent = self.w.blocks[&bad].parent;
+        let to = match self.w.blocks.contains_key(&parent) {
+            true => self.w.point(parent),
+            false => Point::Origin,
+        };
+        self.w.db.rollback_to_point(&to).unwrap();
+    }
+
+    /// What the node does with the answer of a pass. It gives up after `cap` more passes.
+    fn follow(&mut self, mut result: AddBlockResult, trigger: Option<Hash32>, cap: usize) {
+        let mut failed = FailedSwitch {
+            trigger,
+            ..Default::default()
+        };
+        loop {
+            match result {
+                AddBlockResult::AddedAsTip { tip_hash, .. } => {
+                    if self.refused.contains(&tip_hash) {
+                        self.refuse(tip_hash);
+                    }
+                    return;
+                }
+                AddBlockResult::TriggeredFork { apply, .. } => {
+                    self.switched += 1;
+                    let visible = self.w.visible();
+                    self.returned += usize::from(visible.last() == apply.last());
+                    let bad = apply.iter().find(|at| self.refused.contains(*at)).copied();
+                    let Some(bad) = bad else {
+                        self.settled = true;
+                        return;
+                    };
+                    self.refuse(bad);
+                    failed.tried.push(apply);
+                    if failed.tried.len() > cap {
+                        self.capped += 1;
+                        self.settled = false;
+                        return;
+                    }
+                    result = self.pass(Candidates::After(failed.clone()));
+                }
+                AddBlockResult::StoredAsFork => {
+                    self.settled |= trigger.is_none() || !failed.tried.is_empty();
+                    return;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
+/// Once a selection has settled, the visible chain ends where the selection and the ledger do.
+/// If it did not, it would not later either: a node that makes the only blocks would never go on.
+#[test]
+fn a_settled_selection_is_visible() {
+    let (mut capped, mut switched, mut returned) = (0, 0, 0);
+    for seed in 0..60u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) + 7);
+        let mut w = World::new();
+        w.era = [Era::Conway, Era::Conway, Era::Babbage][seed as usize % 3];
+        let mut node = Selecting {
+            w,
+            refused: HashSet::new(),
+            invalid: HashSet::new(),
+            settled: true,
+            capped: 0,
+            switched: 0,
+            returned: 0,
+        };
+        for step in 0..150 {
+            let cap = random.below(3);
+            match random.below(10) {
+                0..=6 => {
+                    let mut near = node.w.visible();
+                    near.drain(..near.len().saturating_sub(4));
+                    near.extend(node.w.valid_tips(&node.invalid));
+                    let parent = random
+                        .of(&near)
+                        .or(node.w.db.get_tip().point.hash().copied());
+                    let parent = parent.unwrap_or(Hash32::ZERO);
+                    let of = node.w.blocks.get(&parent);
+                    let (slot, number) = of.map_or((0, 0), |of| (of.slot, of.number));
+                    let block = Stored {
+                        parent,
+                        slot: slot + 1 + random.below(9) as u64,
+                        number: number + 1,
+                        vrf: random.below(6) as u8,
+                        readable: true,
+                    };
+                    let selected = node.w.db.get_tip().point;
+                    let at = hash(node.w.next);
+                    node.w.next += 1;
+                    let view = view(node.w.era, block.slot, block.number, block.vrf);
+                    let (slot, number) = (SlotNo(block.slot), BlockNo(block.number));
+                    let bytes = at.as_bytes().to_vec();
+                    let db = &mut node.w.db;
+                    db.store_block(at, slot, number, parent, bytes, Some(view))
+                        .unwrap();
+                    assert_eq!(db.get_tip().point, selected, "stored only");
+                    node.w.blocks.insert(at, block);
+                    if random.below(6) == 0 {
+                        node.refused.insert(at);
+                    }
+                    let result = node.pass(Candidates::Containing(at));
+                    node.follow(result, Some(at), cap);
+                }
+                7 if node.settled => {
+                    let retain = K as u64 + random.below(3) as u64;
+                    node.w.copy(retain);
+                }
+                _ => {
+                    let result = node.pass(Candidates::All);
+                    node.follow(result, None, cap);
+                }
+            }
+            let what = format!("seed {seed}, step {step}");
+            let selected = node.w.db.get_tip().point;
+            let shown = node.w.db.show_chain_to(&selected);
+            if node.settled {
+                assert!(
+                    matches!(shown, Shown::Moved | Shown::NothingToDo),
+                    "{what}: {shown:?}"
+                );
+                assert_eq!(node.w.db.visible_tip(), selected, "{what}");
+            }
+            node.w.check(&node.invalid, &what);
+        }
+        capped += node.capped;
+        switched += node.switched;
+        returned += node.returned;
+    }
+    println!("capped {capped}, switched {switched}, returned {returned}");
+    assert!(capped >= 50 && switched >= 200 && returned >= 20);
 }
 
 /// What the step adds to the time between a block's adoption and its announcement.
