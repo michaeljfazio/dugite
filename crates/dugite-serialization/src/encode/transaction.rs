@@ -4242,4 +4242,23 @@ mod tests {
             }
         }
     }
+
+    /// Outside a block a Dijkstra transaction does not say whether it is valid, and its block
+    /// does. So the bytes for our peers are the same, and those in the block are not.
+    #[test]
+    fn a_dijkstra_transaction_says_that_it_is_invalid_in_its_block_only() {
+        let body = [0xa3, 0, 0x80, 1, 0x80, 2, 0x18, 5];
+        let sent = [&[0x83], &body[..], &[0xbf, 0xff], &[0xf6]].concat();
+        let dijkstra = Era::Dijkstra.to_era_index() as u16;
+        let valid = crate::decode_transaction(dijkstra, &sent).expect("decodes");
+        let invalid = with_validity(valid.clone(), false);
+        assert!(!invalid.is_valid);
+        assert_eq!(invalid.raw_cbor, valid.raw_cbor);
+        assert_eq!(invalid.raw_cbor, Some(sent));
+        let certs = dugite_primitives::block::DijkstraBlockCerts::default();
+        let in_block = |tx| crate::encode::encode_dijkstra_block_body(&[tx], &certs);
+        let (valid, invalid) = (in_block(valid), in_block(invalid));
+        let flag = valid.iter().zip(&invalid).filter(|(a, b)| a != b);
+        assert_eq!(flag.collect::<Vec<_>>(), [(&0xf5, &0xf4)]);
+    }
 }

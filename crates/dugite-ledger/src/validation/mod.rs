@@ -3208,7 +3208,7 @@ pub fn validate_transaction_of_a_peer(
     slot_config: Option<&SlotConfig>,
     context: ValidationContext,
 ) -> Result<(), Vec<ValidationError>> {
-    let validate = |tx: &Transaction, context| {
+    let validate = |tx: &Transaction| {
         validate_transaction_with_context(
             tx,
             utxo_set,
@@ -3216,20 +3216,32 @@ pub fn validate_transaction_of_a_peer(
             current_slot,
             tx_size,
             slot_config,
-            context,
+            context.clone(),
         )
     };
+    judge_by_its_scripts(tx, |errors| only_a_script_failed(errors), validate)
+}
+
+/// `isIncorrectClaimedFlag` for a transaction that was judged as valid.
+pub fn only_a_script_failed(errors: &[ValidationError]) -> bool {
+    matches!(errors, [ValidationError::ScriptFailed(_)])
+}
+
+/// [`validate_transaction_of_a_peer`] with any `judge`, which runs the full validation.
+/// `only_a_script_failed` says whether that is all that an error of it means.
+pub fn judge_by_its_scripts<E>(
+    tx: &mut Transaction,
+    only_a_script_failed: impl FnOnce(&E) -> bool,
+    mut judge: impl FnMut(&Transaction) -> Result<(), E>,
+) -> Result<(), E> {
     tx.is_valid = true;
-    let errors = match validate(tx, context.clone()) {
-        Err(errors) => errors,
-        Ok(()) => return Ok(()),
-    };
-    if !matches!(errors[..], [ValidationError::ScriptFailed(_)]) {
-        return Err(errors);
+    match judge(tx) {
+        Err(error) if only_a_script_failed(&error) => {}
+        verdict => return verdict,
     }
     tx.is_valid = false;
-    let _the_scripts_ran = (Phase2SkipGuard::new(), CheckedOnAdmission::assume());
-    validate(tx, context)
+    let _checked = (Phase2SkipGuard::new(), CheckedOnAdmission::assume());
+    judge(tx)
 }
 
 /// The `NoCostModel` failure of Haskell's `collectPlutusScriptsWithContext` for
