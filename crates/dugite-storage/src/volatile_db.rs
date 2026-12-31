@@ -44,13 +44,16 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::leios_db::InHeader;
 use crate::stop::{StopCause, StopState};
 #[cfg(test)]
 use crate::write_failure::fault;
 use crate::write_failure::WriteFailure;
+
+mod visible;
+pub use visible::Shown;
 
 /// WAL entry magic bytes: "TWAL"
 const WAL_MAGIC: [u8; 4] = *b"TWAL";
@@ -753,6 +756,8 @@ pub struct VolatileDB {
     /// Currently-selected chain fragment, ordered oldest to newest. Blocks leave it at
     /// both ends: at the front when they are copied to the ImmutableDB.
     selected_chain: VecDeque<Hash32>,
+    /// The chain that the ledger has validated, oldest first, see [`visible`]. Not saved.
+    visible_chain: VecDeque<Hash32>,
     /// How often a removal has looked at every block of `selected_chain`.
     #[cfg(test)]
     chain_scans: usize,
@@ -785,6 +790,7 @@ impl VolatileDB {
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             durability,
             selected_chain: VecDeque::new(),
+            visible_chain: VecDeque::new(),
             #[cfg(test)]
             chain_scans: 0,
             gc_schedule: VecDeque::new(),
@@ -823,6 +829,7 @@ impl VolatileDB {
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             durability,
             selected_chain: VecDeque::new(),
+            visible_chain: VecDeque::new(),
             #[cfg(test)]
             chain_scans: 0,
             gc_schedule: VecDeque::new(),
@@ -1408,6 +1415,7 @@ impl VolatileDB {
 
     /// Remove a specific block from all indexes.
     pub fn remove_block(&mut self, hash: &Hash32) {
+        self.hide_blocks(&HashSet::from([*hash]));
         if let Some(block) = self.blocks.remove(hash) {
             if let Some(hashes) = self.slot_index.get_mut(&block.slot) {
                 hashes.retain(|h| h != hash);
@@ -1559,6 +1567,7 @@ impl VolatileDB {
                 "WAL rewrite refused: flushed blocks are not durable in the ImmutableDB",
             ));
         }
+        self.hide_blocks(&hashes.iter().copied().collect());
         self.remove_blocks_in_memory(hashes);
 
         // Rewrite WAL with remaining entries (upgrades legacy format)
@@ -1707,6 +1716,7 @@ impl VolatileDB {
 
         // Trim flushed blocks from selected_chain front
         self.selected_chain.retain(|h| !removed_set.contains(h));
+        self.hide_blocks(&removed_set);
 
         // Rewrite WAL with remaining entries
         let _ = self.rewrite_log();
@@ -1850,6 +1860,7 @@ impl VolatileDB {
             self.remove_block(&hash);
             removed.push(hash);
         }
+        self.hide_blocks(&removed.iter().copied().collect());
         self.rebuild_selected_chain();
         let _ = self.rewrite_log();
         removed
@@ -1868,6 +1879,7 @@ impl VolatileDB {
         self.successors.clear();
         self.leaves.clear();
         self.selected_chain.clear();
+        self.visible_chain.clear();
         self.gc_schedule.clear();
         self.views.clear();
         self.tip = None;
@@ -2624,6 +2636,7 @@ impl VolatileDB {
     /// after it. What is selected already stays; see
     /// [`Self::reselect_selected_chain`].
     pub fn anchor_at(&mut self, immutable_tip: Hash32) {
+        self.anchor_visible_chain_at(&immutable_tip);
         self.anchor = SelectionAnchor::ImmutableTip(immutable_tip);
     }
 
@@ -2827,6 +2840,10 @@ impl VolatileDB {
             .flat_map(|(_, hashes)| hashes.iter().copied())
             .collect();
         if !old.is_empty() {
+            // A visible block descends from the ImmutableDB's tip, so its slot is not before.
+            if let Some(block) = self.hide_blocks(&old.iter().copied().collect()) {
+                error!(%block, before, "Visible chain: a block of it is garbage-collected");
+            }
             self.remove_blocks_in_memory(&old);
             debug!(removed = old.len(), before, "VolatileDB: garbage collected");
         }

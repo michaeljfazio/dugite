@@ -1,0 +1,689 @@
+//! The visible chain against random stores, switches, refusals, removals, copies and collections,
+//! and its rules one by one.
+
+use crate::chain_db::{immutable_chunk_size, ChainDB};
+use crate::config::ImmutableConfig;
+use crate::immutable_validation::shelley_body_check;
+use crate::volatile_db::Shown;
+use dugite_consensus::SelectView;
+use dugite_primitives::block::{
+    BlockHeader, HeaderProtocol, OperationalCert, Point, ProtocolVersion, VrfOutput,
+};
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::{BlockNo, SlotNo};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+const K: usize = 4;
+
+fn hash(n: u32) -> Hash32 {
+    let mut bytes = [0xAB; 32];
+    bytes[..4].copy_from_slice(&n.to_be_bytes());
+    Hash32::from_bytes(bytes)
+}
+
+fn open(dir: &Path) -> ChainDB {
+    ChainDB::open_with_genesis_parents(
+        dir,
+        &ImmutableConfig::default(),
+        K,
+        immutable_chunk_size(K),
+        &[],
+        shelley_body_check,
+    )
+    .unwrap()
+}
+
+/// A Babbage view: at equal length the lower `vrf` is better, at any distance.
+fn view(slot: u64, number: u64, vrf: u8) -> SelectView {
+    let header = BlockHeader {
+        header_hash: Hash32::ZERO,
+        prev_hash: Hash32::ZERO,
+        issuer_vkey: vec![vrf; 32],
+        vrf_vkey: vec![],
+        vrf_result: VrfOutput {
+            output: vec![vrf; 32],
+            proof: vec![],
+        },
+        block_number: BlockNo(number),
+        slot: SlotNo(slot),
+        epoch_nonce: Hash32::ZERO,
+        body_size: 0,
+        body_hash: Hash32::ZERO,
+        operational_cert: OperationalCert {
+            hot_vkey: vec![],
+            sequence_number: 0,
+            kes_period: 0,
+            sigma: vec![],
+        },
+        protocol_version: ProtocolVersion { major: 8, minor: 0 },
+        kes_signature: vec![],
+        nonce_vrf_output: vec![],
+        nonce_vrf_proof: vec![],
+        header_protocol: HeaderProtocol::Praos,
+        leios: None,
+    };
+    SelectView::of_header(Era::Babbage, &header, false)
+}
+
+#[derive(Clone)]
+struct Stored {
+    parent: Hash32,
+    slot: u64,
+    number: u64,
+    vrf: u8,
+    readable: bool,
+}
+
+/// A ChainDB and what the test knows of its blocks.
+struct World {
+    db: ChainDB,
+    blocks: HashMap<Hash32, Stored>,
+    next: u32,
+    _dir: tempfile::TempDir,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        Self {
+            db: open(dir.path()),
+            blocks: HashMap::new(),
+            next: 1,
+            _dir: dir,
+        }
+    }
+
+    /// Store a block, selected if it extends the selection. A block that is not readable has
+    /// neither a view nor bytes to make one from.
+    fn store(&mut self, parent: Hash32, block: Stored) -> Hash32 {
+        let at = hash(self.next);
+        self.next += 1;
+        let (slot, number) = (SlotNo(block.slot), BlockNo(block.number));
+        let bytes = at.as_bytes().to_vec();
+        if block.readable {
+            let view = view(block.slot, block.number, block.vrf);
+            let add = self
+                .db
+                .add_block_with_view(at, slot, number, parent, bytes, view);
+            add.unwrap();
+        } else {
+            self.db.add_block(at, slot, number, parent, bytes).unwrap();
+        }
+        self.blocks.insert(at, Stored { parent, ..block });
+        at
+    }
+
+    /// The next block after `parent`.
+    fn child(&mut self, parent: Hash32, vrf: u8) -> Hash32 {
+        self.child_with(parent, vrf, true)
+    }
+
+    fn child_with(&mut self, parent: Hash32, vrf: u8, readable: bool) -> Hash32 {
+        let (slot, number) = match self.blocks.get(&parent) {
+            Some(parent) => (parent.slot + 1, parent.number + 1),
+            None => (1, 1),
+        };
+        let block = Stored {
+            parent,
+            slot,
+            number,
+            vrf,
+            readable,
+        };
+        self.store(parent, block)
+    }
+
+    fn point(&self, at: Hash32) -> Point {
+        Point::Specific(SlotNo(self.blocks[&at].slot), at)
+    }
+
+    fn show(&mut self, at: Hash32) -> Shown {
+        let to = self.point(at);
+        self.db.show_chain_to(&to)
+    }
+
+    fn visible(&self) -> Vec<Hash32> {
+        self.db.visible_volatile_blocks()
+    }
+
+    fn copy(&mut self, retain: u64) -> u64 {
+        self.db
+            .flush_to_immutable_batch_retain(retain, 100)
+            .unwrap()
+    }
+
+    /// The chain up to `at`, oldest first, as far as it is in the VolatileDB.
+    fn chain(&self, at: Hash32) -> Vec<Hash32> {
+        let mut chain = vec![];
+        let mut at = at;
+        while self.db.get_volatile_block_meta(&at).is_some() {
+            chain.push(at);
+            at = self.blocks[&at].parent;
+        }
+        chain.reverse();
+        chain
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The rules one by one
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_step_adds_the_blocks_up_to_the_new_tip() {
+    let mut w = World::new();
+    assert_eq!(w.db.show_chain_to(&Point::Origin), Shown::NothingToDo);
+    assert_eq!(w.db.visible_tip(), Point::Origin);
+    let one = w.child(Hash32::ZERO, 1);
+    let two = w.child(one, 1);
+    let three = w.child(two, 1);
+    assert_eq!(w.visible(), [], "storing and selecting shows nothing");
+    assert_eq!(w.show(two), Shown::Moved);
+    assert_eq!(w.visible(), [one, two]);
+    assert_eq!(w.db.visible_tip(), w.point(two));
+    assert_eq!(w.show(two), Shown::NothingToDo);
+    assert_eq!(w.show(three), Shown::Moved);
+    assert_eq!(w.visible(), [one, two, three]);
+}
+
+#[test]
+fn a_step_to_a_fork_needs_a_strictly_better_chain() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    let old = w.child(one, 5);
+    assert_eq!(w.show(old), Shown::Moved);
+    let equal = w.child(one, 5);
+    let worse = w.child(one, 6);
+    for tip in [one, equal, worse] {
+        assert_eq!(w.show(tip), Shown::NotBetter);
+        assert_eq!(w.visible(), [one, old]);
+    }
+    assert_eq!(w.db.show_chain_to(&Point::Origin), Shown::NotBetter);
+    let better = w.child(one, 4);
+    assert_eq!(w.show(better), Shown::Moved);
+    assert_eq!(w.visible(), [one, better]);
+    let longer = w.child(worse, 9);
+    assert_eq!(w.show(longer), Shown::Moved);
+    assert_eq!(w.visible(), [one, worse, longer]);
+}
+
+#[test]
+fn a_tip_that_is_not_there_or_does_not_connect_moves_nothing() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    assert_eq!(w.show(one), Shown::Moved);
+    let nowhere = Point::Specific(SlotNo(7), hash(99_999));
+    assert_eq!(w.db.show_chain_to(&nowhere), Shown::NotStored);
+    let orphan = Stored {
+        parent: hash(88_888),
+        slot: 50,
+        number: 50,
+        vrf: 0,
+        readable: true,
+    };
+    let orphan = w.store(hash(88_888), orphan);
+    let its_child = w.child(orphan, 0);
+    assert_eq!(w.show(orphan), Shown::DoesNotConnect);
+    assert_eq!(w.show(its_child), Shown::DoesNotConnect);
+    assert_eq!(w.visible(), [one]);
+}
+
+/// With no visible volatile block only a child of the immutable tip fits, and one that follows
+/// genesis does not.
+#[test]
+fn the_visible_chain_starts_after_the_immutable_tip() {
+    let mut w = World::new();
+    let mut chain = vec![w.child(Hash32::ZERO, 1)];
+    for _ in 0..9 {
+        chain.push(w.child(chain[chain.len() - 1], 1));
+    }
+    assert_eq!(w.copy(4), 6);
+    let tip = w.point(chain[5]);
+    assert_eq!(w.db.visible_tip(), tip, "nothing volatile was visible");
+    assert_eq!(w.show(chain[5]), Shown::NothingToDo);
+    assert_eq!(w.show(chain[2]), Shown::NotBetter, "below the tip");
+    assert_eq!(w.db.show_chain_to(&Point::Origin), Shown::NotBetter);
+    let genesis_child = Stored {
+        parent: Hash32::ZERO,
+        slot: 100,
+        number: 100,
+        vrf: 0,
+        readable: true,
+    };
+    let genesis_child = w.store(Hash32::ZERO, genesis_child);
+    assert_eq!(w.show(genesis_child), Shown::DoesNotConnect);
+    assert_eq!(w.show(chain[8]), Shown::Moved);
+    assert_eq!(w.visible(), chain[6..9]);
+}
+
+#[test]
+fn a_copied_block_leaves_the_visible_chain_at_its_start() {
+    let mut w = World::new();
+    let mut chain = vec![w.child(Hash32::ZERO, 1)];
+    for _ in 0..9 {
+        chain.push(w.child(chain[chain.len() - 1], 1));
+    }
+    assert_eq!(w.show(chain[9]), Shown::Moved);
+    assert_eq!(w.copy(4), 6);
+    assert_eq!(w.visible(), chain[6..]);
+    assert_eq!(w.db.visible_tip(), w.point(chain[9]));
+    // All of what is visible, and more.
+    let more: Vec<_> = (0..10).fold(vec![chain[9]], |mut more, _| {
+        more.push(w.child(more[more.len() - 1], 1));
+        more
+    });
+    assert_eq!(w.copy(4), 10);
+    assert_eq!(w.visible(), []);
+    assert_eq!(w.db.visible_tip(), w.point(more[6]));
+}
+
+/// A copied chain that is not the visible one: nothing visible follows the immutable tip.
+#[test]
+fn copying_another_chain_leaves_nothing_visible() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    let seen = w.child(one, 9);
+    assert_eq!(w.show(seen), Shown::Moved);
+    w.db.rollback_to_point(&w.point(one)).unwrap();
+    let mut other = w.child(one, 1);
+    for _ in 0..6 {
+        other = w.child(other, 1);
+    }
+    assert!(w.db.switch_to_fork(&other, true).is_some() || w.db.get_tip().point == w.point(other));
+    assert_eq!(w.copy(4), 4);
+    assert_eq!(w.visible(), []);
+    assert_eq!(w.db.visible_tip(), w.db.get_immutable_tip().point);
+    assert_eq!(w.show(other), Shown::Moved);
+}
+
+/// An epoch boundary block has the slot and the number of a block next to it.
+#[test]
+fn a_boundary_block_is_shown_and_copied_like_any_other() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    let two = w.child(one, 1);
+    let at = w.blocks[&two].clone();
+    let boundary = w.store(two, Stored { slot: 3, ..at });
+    let after = Stored {
+        slot: 3,
+        number: 3,
+        ..w.blocks[&two].clone()
+    };
+    let after = w.store(boundary, after);
+    assert_eq!(w.show(two), Shown::Moved);
+    assert_eq!(w.show(boundary), Shown::Moved);
+    assert_eq!(w.show(two), Shown::NotBetter, "a step back");
+    assert_eq!(w.show(after), Shown::Moved);
+    assert_eq!(w.visible(), [one, two, boundary, after]);
+    let mut tip = after;
+    for _ in 0..4 {
+        tip = w.child(tip, 1);
+    }
+    assert_eq!(w.show(tip), Shown::Moved);
+    assert_eq!(w.copy(5), 3, "up to the boundary block");
+    assert_eq!(w.db.get_immutable_tip().point, w.point(boundary));
+    assert_eq!(w.visible()[0], after);
+    assert_eq!(w.visible().len(), 5);
+}
+
+#[test]
+fn a_refused_or_removed_block_takes_those_after_it_along() {
+    for removal in 0..5 {
+        let mut w = World::new();
+        let one = w.child(Hash32::ZERO, 1);
+        let two = w.child(one, 1);
+        let three = w.child(two, 1);
+        assert_eq!(w.show(three), Shown::Moved);
+        let fork = w.child(one, 9);
+        match removal {
+            0 => assert_eq!(w.db.hide_blocks(&[fork, two]), Some(two)),
+            1 => w.db.remove_volatile_block(&two),
+            2 => w.db.remove_volatile_blocks_durable(&[three, two]).unwrap(),
+            3 => {
+                w.db.hide_blocks(&[fork]);
+                assert_eq!(w.visible(), [one, two, three]);
+                w.db.remove_volatile_block(&fork);
+                assert_eq!(w.visible(), [one, two, three], "it was not visible");
+                w.db.remove_volatile_block(&two);
+            }
+            _ => {
+                w.db.clear_volatile();
+                assert_eq!(w.visible(), []);
+                continue;
+            }
+        }
+        assert_eq!(w.visible(), [one], "removal {removal}");
+        // Shorter than what was visible, and shown: nothing visible is dropped for it.
+        if w.db.has_block(&fork) {
+            assert_eq!(w.show(fork), Shown::Moved);
+        }
+    }
+}
+
+/// `rollback_to_point` moves the selection only.
+#[test]
+fn a_cut_of_the_selection_leaves_the_visible_chain() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    let two = w.child(one, 1);
+    assert_eq!(w.show(two), Shown::Moved);
+    assert_eq!(w.db.rollback_to_point(&w.point(one)).unwrap(), [two]);
+    assert_eq!(w.visible(), [one, two]);
+}
+
+#[test]
+fn a_new_tip_that_cannot_be_read_does_not_win() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    let old = w.child(one, 9);
+    assert_eq!(w.show(old), Shown::Moved);
+    let fork = w.child(one, 1);
+    let new = w.child_with(fork, 1, false);
+    assert_eq!(w.show(new), Shown::NotBetter);
+    assert_eq!(w.visible(), [one, old]);
+    // It drops nothing: no comparison is needed.
+    let after = w.child_with(old, 1, false);
+    assert_eq!(w.show(after), Shown::Moved);
+}
+
+/// Otherwise it would win for ever.
+#[test]
+fn an_old_tip_that_cannot_be_read_does_not_stay() {
+    let mut w = World::new();
+    let one = w.child(Hash32::ZERO, 1);
+    let two = w.child(one, 5);
+    let three = w.child_with(two, 1, false);
+    let four = w.child_with(three, 1, false);
+    assert_eq!(w.show(four), Shown::Moved);
+    let worse = w.child(one, 6);
+    assert_eq!(w.show(worse), Shown::NotBetter, "`two` is better");
+    assert_eq!(w.visible(), [one, two], "and is what is left");
+    let better = w.child(one, 4);
+    assert_eq!(w.show(better), Shown::Moved);
+    assert_eq!(w.visible(), [one, better]);
+}
+
+// ---------------------------------------------------------------------------
+// Random operations
+// ---------------------------------------------------------------------------
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) as usize) % n
+    }
+
+    fn of(&mut self, from: &[Hash32]) -> Option<Hash32> {
+        (!from.is_empty()).then(|| from[self.below(from.len())])
+    }
+}
+
+/// How often each thing happened, so that a green run is known to have seen it.
+#[derive(Default, Debug)]
+struct Seen {
+    moved: usize,
+    dropped: usize,
+    not_better: usize,
+    refused: usize,
+    removed: usize,
+    copied: u64,
+    boundary_tips: usize,
+    collected: usize,
+    unreadable: usize,
+}
+
+impl World {
+    /// What must hold after every operation.
+    fn check(&self, invalid: &HashSet<Hash32>, what: &str) {
+        let visible = self.visible();
+        let immutable = self.db.get_immutable_tip().point;
+        let mut before = immutable.hash().copied().unwrap_or(Hash32::ZERO);
+        for at in &visible {
+            assert_eq!(self.blocks[at].parent, before, "{what}: not linked");
+            let meta = self.db.get_volatile_block_meta(at);
+            assert!(meta.is_some(), "{what}: not stored");
+            assert!(!invalid.contains(at), "{what}: a refused block is visible");
+            before = *at;
+        }
+        assert_eq!(self.db.first_visible_of(invalid), None, "{what}");
+        let tip = visible.last().map_or(immutable, |at| self.point(*at));
+        assert_eq!(self.db.visible_tip(), tip, "{what}");
+    }
+
+    /// The stored blocks whose chain holds no refused block and starts at the immutable tip.
+    fn valid_tips(&self, invalid: &HashSet<Hash32>) -> Vec<Hash32> {
+        let root = self.db.get_immutable_tip().point;
+        let root = root.hash().copied().unwrap_or(Hash32::ZERO);
+        let mut tips: Vec<_> = self.blocks.keys().copied().collect();
+        tips.retain(|at| {
+            let chain = self.chain(*at);
+            !chain.is_empty()
+                && self.blocks[&chain[0]].parent == root
+                && !chain.iter().any(|at| invalid.contains(at))
+        });
+        tips.sort_by_key(|at| *at.as_bytes());
+        tips
+    }
+
+    /// One step, compared with the rule spelled out on whole chains.
+    fn checked_show(&mut self, at: Hash32, seen: &mut Seen) {
+        let before = self.visible();
+        let chain = self.chain(at);
+        let kept = before.iter().zip(&chain).take_while(|(a, b)| a == b);
+        let kept = kept.count();
+        let (shown, after) = (self.show(at), self.visible());
+        let expected = if before == chain {
+            Shown::NothingToDo
+        } else if kept == before.len() {
+            Shown::Moved
+        } else if kept == chain.len() || !self.blocks[&at].readable {
+            Shown::NotBetter
+        } else {
+            let rank = |at: &Hash32| {
+                let block = &self.blocks[at];
+                (block.number, u8::MAX - block.vrf)
+            };
+            let readable = before[kept..].iter().rev();
+            let mut readable = readable.filter(|at| self.blocks[*at].readable);
+            match readable.next() {
+                Some(old) if rank(&at) <= rank(old) => Shown::NotBetter,
+                _ => Shown::Moved,
+            }
+        };
+        assert_eq!(shown, expected, "{before:?} to {chain:?}");
+        match shown {
+            Shown::Moved => {
+                assert_eq!(after, chain);
+                seen.moved += 1;
+                seen.dropped += usize::from(kept < before.len());
+                let old = before[kept..].last();
+                seen.unreadable += usize::from(old.is_some_and(|at| !self.blocks[at].readable));
+            }
+            Shown::NotBetter if self.blocks[&at].readable => {
+                assert!(before.starts_with(&after));
+                let lost = &before[after.len()..];
+                assert!(lost.iter().all(|at| !self.blocks[at].readable));
+                seen.not_better += 1;
+                seen.unreadable += usize::from(!lost.is_empty());
+            }
+            _ => assert_eq!(after, before),
+        }
+    }
+}
+
+#[test]
+fn the_visible_chain_is_sound_whatever_happens() {
+    let mut seen = Seen::default();
+    for seed in 0..12u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) + 1);
+        let mut w = World::new();
+        let mut invalid = HashSet::new();
+        for step in 0..500 {
+            let op = random.below(100);
+            let tips = w.valid_tips(&invalid);
+            match op {
+                // A block, mostly near the best tip; now and then a boundary block.
+                0..=44 => {
+                    let best = w.db.get_tip().point.hash().copied();
+                    let parent = match random.below(4) {
+                        0 => random.of(&tips).or(best),
+                        // Next to the visible chain's last blocks.
+                        1 => {
+                            let visible = w.visible();
+                            let last = visible.len().saturating_sub(3);
+                            random.of(&visible[last..]).or(best)
+                        }
+                        _ => best,
+                    };
+                    let parent = parent.unwrap_or(Hash32::ZERO);
+                    let vrf = random.below(4) as u8;
+                    let readable = random.below(5) > 0;
+                    match w.blocks.get(&parent).cloned() {
+                        Some(of) if random.below(10) == 0 => {
+                            let slot = of.slot + 1;
+                            let boundary = Stored { slot, ..of };
+                            w.store(parent, boundary);
+                        }
+                        _ => {
+                            w.child_with(parent, vrf, readable);
+                        }
+                    }
+                }
+                // The ledger has validated a chain.
+                45..=64 => {
+                    if let Some(at) = random.of(&tips) {
+                        w.checked_show(at, &mut seen);
+                    }
+                }
+                // The selection switches, a block of the new chain may be refused, and the ledger
+                // ends where the selection does.
+                65..=76 => {
+                    if let Some(at) = random.of(&tips) {
+                        if w.db.switch_to_fork(&at, true).is_some() && random.below(3) == 0 {
+                            let bad = random.of(&w.chain(at)).unwrap();
+                            let parent = w.blocks[&bad].parent;
+                            let to = match w.blocks.contains_key(&parent) {
+                                true => w.point(parent),
+                                false => Point::Origin,
+                            };
+                            w.db.rollback_to_point(&to).unwrap();
+                            invalid.insert(bad);
+                            w.db.hide_blocks(&[bad]);
+                            seen.refused += 1;
+                        }
+                        let tip = w.db.get_tip().point.hash().copied();
+                        if let Some(tip) = tip.filter(|at| !w.chain(*at).is_empty()) {
+                            if !w.chain(tip).iter().any(|at| invalid.contains(at)) {
+                                w.checked_show(tip, &mut seen);
+                            }
+                        }
+                    }
+                }
+                // A visible block is refused. The caller names it.
+                77..=79 => {
+                    if let Some(bad) = random.of(&w.visible()) {
+                        let first = w.visible().iter().position(|at| *at == bad).unwrap();
+                        let before = w.visible();
+                        invalid.insert(bad);
+                        w.db.hide_blocks(&[bad]);
+                        assert_eq!(w.visible(), before[..first]);
+                        seen.refused += 1;
+                    }
+                }
+                80..=83 => {
+                    let stored: Vec<_> = tips;
+                    if let Some(at) = random.of(&stored) {
+                        seen.removed += usize::from(w.visible().contains(&at));
+                        let gone = w.db.volatile_with_descendants(&[at]);
+                        if random.below(2) == 0 {
+                            w.db.remove_volatile_blocks_durable(&gone).unwrap();
+                        } else {
+                            gone.iter().for_each(|at| w.db.remove_volatile_block(at));
+                        }
+                    }
+                }
+                84..=93 => {
+                    let retain = K as u64 + random.below(3) as u64;
+                    // The selection may hold a chain with a gap, which is not copied.
+                    if let Ok(n) = w.db.flush_to_immutable_batch_retain(retain, 3) {
+                        seen.copied += n;
+                    }
+                    if let Some(tip) = w.db.get_immutable_tip().point.hash() {
+                        let tip = &w.blocks[tip];
+                        let parent = w.blocks.get(&tip.parent);
+                        let boundary = parent.is_some_and(|p| p.number == tip.number);
+                        seen.boundary_tips += usize::from(boundary);
+                    }
+                }
+                _ => {
+                    w.db.expire_gc_schedule_for_test();
+                    seen.collected += w.db.gc_volatile();
+                }
+            }
+            w.check(&invalid, &format!("seed {seed}, step {step}, op {op}"));
+        }
+    }
+    println!("{seen:?}");
+    let Seen {
+        moved,
+        dropped,
+        not_better,
+        refused,
+        removed,
+        copied,
+        boundary_tips,
+        collected,
+        unreadable,
+    } = seen;
+    for (what, n) in [
+        ("moved", moved),
+        ("dropped", dropped),
+        ("not better", not_better),
+        ("refused", refused),
+        ("removed", removed),
+        ("copied", copied as usize),
+        ("boundary tips", boundary_tips),
+        ("collected", collected),
+        ("unreadable", unreadable),
+    ] {
+        assert!(n >= 5, "{what} happened {n} times only");
+    }
+}
+
+/// What the step adds to the time between a block's adoption and its announcement.
+/// `cargo test --release -- --ignored --nocapture the_time_of_a_step`
+#[test]
+#[ignore = "a measurement"]
+fn the_time_of_a_step() {
+    let mut w = World::new();
+    let mut tip = w.child(Hash32::ZERO, 1);
+    for _ in 0..10_000 {
+        tip = w.child(tip, 1);
+    }
+    let start = std::time::Instant::now();
+    assert_eq!(w.show(tip), Shown::Moved);
+    println!("first step, 10001 blocks: {:?}", start.elapsed());
+    let mut times = vec![];
+    for _ in 0..1_000 {
+        tip = w.child(tip, 1);
+        let start = std::time::Instant::now();
+        assert_eq!(w.show(tip), Shown::Moved);
+        times.push(start.elapsed());
+    }
+    times.sort();
+    println!("one block: median {:?}, worst {:?}", times[500], times[999]);
+    let fork = w.blocks[&w.blocks[&tip].parent].parent;
+    let fork = w.child(fork, 0);
+    let mut fork = w.child(fork, 0);
+    fork = w.child(fork, 0);
+    let start = std::time::Instant::now();
+    assert_eq!(w.show(fork), Shown::Moved);
+    println!("a switch over 2 blocks: {:?}", start.elapsed());
+}

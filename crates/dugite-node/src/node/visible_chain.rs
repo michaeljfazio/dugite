@@ -1,0 +1,169 @@
+//! The node's side of the visible chain (`ChainDB::show_chain_to`), which ends at the last block
+//! that the ledger has validated.
+//!
+//! In shadow for now: it is kept and compared, and nobody is served from it. What would be a
+//! fault once peers and clients read it is logged as an error.
+
+use std::collections::HashSet;
+
+use dugite_primitives::block::Point;
+use dugite_primitives::hash::Hash32;
+use dugite_storage::Shown;
+use parking_lot::Mutex;
+use tracing::{error, trace, warn};
+
+use super::Node;
+
+/// Where a step is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Step {
+    /// The selection and the ledger are on one chain.
+    Settled,
+    /// After a rollback of the ledger, which may be on its way to another place.
+    Rollback,
+    /// The maintenance tick. There is nothing left to show, or a call is missing.
+    Tick,
+}
+
+/// What was logged last, so that a state that lasts is logged once.
+#[derive(Debug, Default)]
+pub(super) struct Shadow {
+    last: Mutex<Option<&'static str>>,
+    /// Every error, for the tests.
+    #[cfg(test)]
+    faults: Mutex<Vec<String>>,
+    /// From the adoption of a block to its announcement, and the step's part of that.
+    #[cfg(test)]
+    pub(super) times: Mutex<Vec<(std::time::Duration, std::time::Duration)>>,
+}
+
+impl Shadow {
+    /// Whether `state` is new. `None` is the state in which all is well.
+    fn is_new(&self, state: Option<&'static str>) -> bool {
+        std::mem::replace(&mut *self.last.lock(), state) != state
+    }
+
+    fn fault(&self, what: &'static str, ledger: &Point, visible: &Point, selected: &Point) {
+        #[cfg(test)]
+        self.faults.lock().push(format!(
+            "{what}: ledger {ledger}, visible {visible}, selected {selected}"
+        ));
+        if self.is_new(Some(what)) {
+            error!(%ledger, %visible, %selected, "Visible chain: {what}");
+        }
+    }
+
+    /// The errors so far. A test that expects some takes them; any other fails with them.
+    #[cfg(test)]
+    pub(super) fn take_faults(&self) -> Vec<String> {
+        std::mem::take(&mut self.faults.lock())
+    }
+
+    /// The one error that a test makes on purpose.
+    #[cfg(test)]
+    #[track_caller]
+    pub(super) fn assert_one_fault(&self, what: &str) {
+        let faults = self.take_faults();
+        assert!(faults.len() == 1 && faults[0].contains(what), "{faults:#?}");
+    }
+}
+
+#[cfg(test)]
+impl Drop for Shadow {
+    fn drop(&mut self) {
+        let faults = self.take_faults();
+        if !std::thread::panicking() {
+            assert!(faults.is_empty(), "the visible chain: {faults:#?}");
+        }
+    }
+}
+
+impl Node {
+    /// Let the visible chain follow the ledger, whose tip is validated. Called wherever the
+    /// ledger has got to a new tip and the selection has settled on it, before anyone is told.
+    ///
+    /// Not to be called with the ledger or the ChainDB locked. It holds one lock at a time.
+    pub(super) async fn show_applied_chain(&self, step: Step) {
+        // The ledger may be at no chain's tip, and the node is stopping.
+        if self.ledger_halted().is_some() {
+            return;
+        }
+        // The Plutus scripts of the blocks from here on are still to be run.
+        let unconfirmed = self.pending_phase2_anchor.as_ref();
+        let ledger = match unconfirmed.filter(|_| !self.pending_phase2.is_empty()) {
+            Some(anchor) => anchor.clone(),
+            None => self.ledger_state.read().await.tip.point.clone(),
+        };
+        let (shown, visible, selected) = {
+            let mut db = self.chain_db.write().await;
+            let shown = db.show_chain_to(&ledger);
+            (shown, db.visible_tip(), db.get_tip().point)
+        };
+        // The ledger may be on a worse chain than the visible one, which stays, until the
+        // stored blocks have been looked at again.
+        let settled = self.unsettled_selections == 0 && !self.reselect.is_pending();
+        trace!(?step, ?shown, %ledger, %visible, %selected, "Visible chain: step");
+        let fault = match (shown, step) {
+            (Shown::Moved, Step::Tick) => "the ledger moved and its chain was not shown",
+            (Shown::NotBetter, Step::Settled | Step::Tick) if settled => {
+                "the chain that was settled on is not better than the visible one"
+            }
+            (Shown::DoesNotConnect, _) => "the ledger's chain does not connect to it",
+            // The ledger ahead of the store, until the blocks have arrived.
+            (Shown::NotStored, _) => {
+                if self.visible_chain.is_new(Some("not stored")) {
+                    warn!(%ledger, %visible, "Visible chain: the ledger's tip is not stored");
+                }
+                return;
+            }
+            (Shown::Moved | Shown::NothingToDo, Step::Settled)
+                if visible != selected && self.pending_phase2.is_empty() =>
+            {
+                "it ends at the ledger's tip, but the selected chain does not"
+            }
+            _ => {
+                self.visible_chain.is_new(None);
+                return;
+            }
+        };
+        self.visible_chain
+            .fault(fault, &ledger, &visible, &selected);
+    }
+
+    /// What the maintenance tick does: take a step that was forgotten, and look for refused
+    /// blocks on the visible chain. Either is a defect of the node.
+    pub(super) async fn check_visible_chain(&self) {
+        if self.ledger_halted().is_some() {
+            return;
+        }
+        self.show_applied_chain(Step::Tick).await;
+        // Copied, so that the ChainDB is never locked under the lock of the set.
+        let invalid: HashSet<Hash32> = match &self.chain_sel_handle {
+            Some(handle) => handle.invalid_cache.read().await.hash_set(),
+            None => return,
+        };
+        if invalid.is_empty()
+            || self
+                .chain_db
+                .read()
+                .await
+                .first_visible_of(&invalid)
+                .is_none()
+        {
+            return;
+        }
+        let mut db = self.chain_db.write().await;
+        let Some(refused) = db.first_visible_of(&invalid) else {
+            return;
+        };
+        let visible = db.visible_tip();
+        db.hide_blocks(&[refused]);
+        drop(db);
+        error!(%refused, %visible, "Visible chain: a refused block was on it");
+        #[cfg(test)]
+        self.visible_chain
+            .faults
+            .lock()
+            .push(format!("refused block {refused} was visible"));
+    }
+}

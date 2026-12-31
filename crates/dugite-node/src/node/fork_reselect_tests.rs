@@ -285,6 +285,9 @@ async fn a_switch_that_ends_at_the_intersection(p2_fails_in_the_ledger: bool) {
     assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![scene.expiring]);
     let slot = &h.node.metrics.slot_number;
     assert_eq!(slot.load(std::sync::atomic::Ordering::Relaxed), a.0);
+    // With chain selection, X would have been selected again.
+    let visible = &h.node.visible_chain;
+    visible.assert_one_fault("settled on is not better than the visible one");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -317,13 +320,11 @@ async fn a_switch_is_shown_before_the_pool_has_followed_it() {
 
     let a_slot = dugite_primitives::time::SlotNo(a.0);
     let mut judging = mempool.lock_state().await;
-    let mut switch = std::pin::pin!(h.node.apply_fork_switch_plan(
-        None,
-        a.1,
-        a_slot,
-        vec![scene.x.1],
-        scene.fork
-    ));
+    let mut switch =
+        Box::pin(
+            h.node
+                .apply_fork_switch_plan(None, a.1, a_slot, vec![scene.x.1], scene.fork),
+        );
     let mut held = 0;
     loop {
         held += 1;
@@ -362,4 +363,7 @@ async fn a_switch_is_shown_before_the_pool_has_followed_it() {
     drop(judging);
     switch.await;
     assert_eq!(mempool.tx_hashes_ordered(), vec![scene.expiring]);
+    // With chain selection, X would have been selected again.
+    let visible = &h.node.visible_chain;
+    visible.assert_one_fault("settled on is not better than the visible one");
 }

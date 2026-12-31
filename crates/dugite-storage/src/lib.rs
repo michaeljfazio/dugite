@@ -20,6 +20,8 @@ pub mod stop;
 mod test_log;
 #[cfg(test)]
 mod tip_era_tests;
+#[cfg(test)]
+mod visible_chain_tests;
 pub mod volatile_db;
 pub mod write_failure;
 #[cfg(test)]
@@ -38,5 +40,5 @@ pub use leios_db::{
     Closure, EbStoreError, EndorserBlocks, InMemoryEndorserBlocks, LeiosDb, Progress,
 };
 pub use stop::StopCause;
-pub use volatile_db::{Durability, SwitchPlan, UnreachablePrune, VolatileDB};
+pub use volatile_db::{Durability, Shown, SwitchPlan, UnreachablePrune, VolatileDB};
 pub use write_failure::WriteFailure;

@@ -776,7 +776,6 @@ impl ReselectSignal {
     }
 
     /// Whether a request is waiting to be taken.
-    #[cfg(test)]
     pub fn is_pending(&self) -> bool {
         self.pending.load(std::sync::atomic::Ordering::Acquire)
     }

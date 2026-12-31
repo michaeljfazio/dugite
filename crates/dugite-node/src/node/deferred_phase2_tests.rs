@@ -36,7 +36,7 @@ fn point(p: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
 
-fn utxo(n: u8) -> TransactionInput {
+pub(super) fn utxo(n: u8) -> TransactionInput {
     TransactionInput {
         transaction_id: Hash32::from_bytes([n; 32]),
         index: 0,
@@ -45,7 +45,7 @@ fn utxo(n: u8) -> TransactionInput {
 
 /// A node on a chain with one block (`A`), deferral on, and the wall clock far
 /// enough ahead of the chain that every later block is deferred.
-async fn deferring_harness() -> (Harness, (u64, Hash32)) {
+pub(super) async fn deferring_harness() -> (Harness, (u64, Hash32)) {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let a = h.bootstrap(Era::Conway, PV).await;
     for n in [0x46, 0x47, 0x48] {
@@ -65,7 +65,7 @@ async fn deferring_harness() -> (Harness, (u64, Hash32)) {
 /// Deliver the next block after `parent`, carrying a valid spend of `input`
 /// when given (an empty block otherwise). It is applied to the ledger and
 /// deferred.
-async fn deliver_deferred(
+pub(super) async fn deliver_deferred(
     h: &mut Harness,
     parent: (u64, Hash32),
     block_no: u64,
@@ -134,7 +134,7 @@ async fn pool_a_tx_of_the_window(h: &Harness, block: &Block) -> Hash32 {
 
 /// Make the pending window entry at `idx` fail evaluation with a block-fatal
 /// collection error: a work item whose transaction cannot be decoded.
-fn poison(h: &mut Harness, idx: usize) {
+pub(super) fn poison(h: &mut Harness, idx: usize) {
     use dugite_ledger::plutus::{Phase2WorkItem, SlotConfig};
     h.node.pending_phase2[idx].items.push(Phase2WorkItem {
         tx_idx: 0,
@@ -398,7 +398,7 @@ async fn spent(h: &Harness, n: u8) -> bool {
 /// competing branch off window block `fork_from` (0 = B, 1 = C) that ends one
 /// block longer than D, so its last block triggers the switch. Returns the
 /// window blocks and the triggering block's slot and bytes.
-async fn window_then_fork(
+pub(super) async fn window_then_fork(
     h: &mut Harness,
     a: (u64, Hash32),
     fork_from: usize,

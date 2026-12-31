@@ -303,6 +303,11 @@ pub(super) async fn ledger_below_the_immutable_tip() -> (Harness, u64) {
             .expect("blocks were flushed")
     };
     *h.node.ledger_state.write().await = at_b1;
+    // As at a start.
+    let mut db = h.node.chain_db.write().await;
+    let visible = db.visible_volatile_blocks();
+    db.hide_blocks(&visible);
+    drop(db);
     (h, imm)
 }
 

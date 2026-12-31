@@ -73,6 +73,7 @@ pub(crate) mod stop_limits;
 pub(crate) mod sync;
 pub mod tip_broadcast;
 pub(crate) mod topology_roots;
+mod visible_chain;
 mod wire_header;
 
 use anyhow::Result;
@@ -1865,6 +1866,8 @@ pub struct Node {
     pub(crate) reselect: Arc<crate::gsm::ReselectSignal>,
     /// Chain selections in a row that ended at `MAX_RESELECT_ROUNDS`.
     unsettled_selections: u32,
+    /// What the steps of the visible chain have found.
+    visible_chain: visible_chain::Shadow,
 
     /// Limit on Patience (capacity, rate) handed to every ChainSync task;
     /// `None` in praos mode or with `EnableLoP=false`.
@@ -2039,6 +2042,18 @@ enum Phase2FlushOutcome {
     /// Shutdown interrupted the evaluation; the ledger is back at the window
     /// anchor.
     Cancelled,
+}
+
+/// How one replay of a switch plan ended, see [`Node::apply_fork_switch_plan_once`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayOutcome {
+    /// At the end of the plan, or where no other selection helps.
+    Done,
+    /// A block of the fork was rejected, and so put in the invalid set or discarded: a fresh
+    /// selection pass is worth running.
+    Abandoned,
+    /// A block of the fork could not be read. A selection at once would find the same.
+    Unreadable,
 }
 
 /// What a fork switch has applied to the ledger since the intersection.
@@ -4594,6 +4609,7 @@ impl Node {
             loe_out,
             reselect,
             unsettled_selections: 0,
+            visible_chain: Default::default(),
             lop_params,
             historicity_cutoff_secs,
             csj,
@@ -5061,6 +5077,7 @@ impl Node {
         self.publish_view_now().await;
         // Before anything after this can halt: see `drop_refused_blocks`.
         self.drop_refused_blocks().await;
+        self.show_applied_chain(visible_chain::Step::Settled).await;
         // The selection may just have been cut below stored chains it was compared
         // with, and nothing but a block on one of them would select it. Haskell's
         // `initialChainSelection` goes on to its next candidate when one is refused
@@ -9195,6 +9212,8 @@ impl Node {
         parent: &dugite_primitives::block::Point,
     ) {
         let mut db = self.chain_db.write().await;
+        // Also if the storage has stopped, and the removal below does nothing.
+        db.hide_blocks(&[bad_hash]);
         match db.rollback_to_point(parent) {
             Ok(dropped) => self.announce_cut(&dropped, parent),
             Err(e) => {
@@ -9337,7 +9356,7 @@ impl Node {
     }
 
     /// Record a block in the invalid-block cache, so chain selection never
-    /// adopts a candidate containing it.
+    /// adopts a candidate containing it, and take it off the visible chain.
     async fn mark_block_invalid(
         &self,
         (bad_slot, bad_hash): (
@@ -9355,6 +9374,8 @@ impl Node {
                 cause,
             );
         }
+        // The lock of the set is released: never the ChainDB under it.
+        self.chain_db.write().await.hide_blocks(&[bad_hash]);
     }
 
     /// Roll the VolatileDB selected chain and the ledger back to
@@ -9853,7 +9874,7 @@ impl Node {
         // Cleared below: nothing returns from this function in between.
         self.switching_fork
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut abandoned = self
+        let mut outcome = self
             .apply_fork_switch_plan_once(
                 intersection_hash,
                 intersection_slot,
@@ -9865,7 +9886,7 @@ impl Node {
             .await;
         let mut rounds = 0;
         let mut settled = true;
-        while abandoned {
+        while outcome == ReplayOutcome::Abandoned {
             let Some(handle) = self.chain_sel_handle.clone() else {
                 break;
             };
@@ -9897,7 +9918,7 @@ impl Node {
                 "Failed fork replay: re-selected a chain from the stored candidates"
             );
             failed.tried.push(apply.clone());
-            abandoned = self
+            outcome = self
                 .apply_fork_switch_plan_once(
                     intersection_hash,
                     intersection_slot,
@@ -9907,6 +9928,17 @@ impl Node {
                     &mut replay,
                 )
                 .await;
+        }
+        if outcome == ReplayOutcome::Unreadable {
+            // The chain from before the switch is stored and may be the better one, and
+            // nothing but a new block would have it selected again.
+            settled = false;
+            let wait = self.ask_for_a_later_reselection();
+            warn!(
+                retry_in_secs = wait.as_secs(),
+                "A block of the fork could not be read: the node looks at the stored blocks \
+                 again later"
+            );
         }
         if settled {
             self.unsettled_selections = 0;
@@ -9987,10 +10019,7 @@ impl Node {
         wait
     }
 
-    /// One replay of a switch plan. True when the replay was
-    /// abandoned because a block of the fork was rejected (and so put in the
-    /// invalid set or discarded), which makes a fresh selection pass worth
-    /// running. `replay` is set once the ledger has left its chain, for
+    /// One replay of a switch plan. `replay` is set once the ledger has left its chain, for
     /// [`Self::follow_fork_switch`].
     async fn apply_fork_switch_plan_once(
         &mut self,
@@ -10000,13 +10029,13 @@ impl Node {
         apply: Vec<dugite_primitives::hash::Hash32>,
         added: Option<AddedBlock>,
         replay: &mut Option<ForkReplay>,
-    ) -> bool {
+    ) -> ReplayOutcome {
         // Set where a rejected block abandons the replay.
-        let mut abandoned = false;
+        let mut outcome = ReplayOutcome::Done;
         // A halted ledger takes no further switch, from either caller (an
         // arriving block, or `reprocess_stored_blocks`), while the node shuts down.
         if self.ledger_halted().is_some() {
-            return false;
+            return ReplayOutcome::Done;
         }
         // ── Phase-2 deferral safety: flush BEFORE the ledger rolls back ──────
         //
@@ -10050,7 +10079,7 @@ impl Node {
         {
             // The ledger has gone back: its followers go with it.
             replay.get_or_insert_with(ForkReplay::default);
-            return false;
+            return ReplayOutcome::Done;
         }
 
         // Chain selection determined a competing fork is strictly
@@ -10092,7 +10121,10 @@ impl Node {
             // The ledger may have moved: its followers catch up with it.
             replay.get_or_insert_with(ForkReplay::default);
             let settled = self.settle_after_a_failed_rollback(&rollback_point).await;
-            return settled;
+            return match settled {
+                true => ReplayOutcome::Abandoned,
+                false => ReplayOutcome::Done,
+            };
         }
 
         // Replay the new fork's blocks from VolatileDB onto the ledger,
@@ -10177,7 +10209,7 @@ impl Node {
                                         WrongEraCulprit::StoredBytes(&cbor),
                                     )
                                     .await;
-                                    abandoned = true;
+                                    outcome = ReplayOutcome::Abandoned;
                                     break;
                                 }
                             }
@@ -10198,7 +10230,7 @@ impl Node {
                                     WrongEraCulprit::StoredBytes(&cbor),
                                 )
                                 .await;
-                                abandoned = true;
+                                outcome = ReplayOutcome::Abandoned;
                                 break;
                             }
 
@@ -10227,7 +10259,7 @@ impl Node {
                                         WrongEraCulprit::StoredBytes(&cbor),
                                     )
                                     .await;
-                                    abandoned = true;
+                                    outcome = ReplayOutcome::Abandoned;
                                     break;
                                 }
                                 // FutureBlock during fork replay: transient — do NOT
@@ -10254,7 +10286,7 @@ impl Node {
                                         &rollback_point,
                                     )
                                     .await;
-                                    abandoned = true;
+                                    outcome = ReplayOutcome::Abandoned;
                                     break;
                                 }
                                 warn!(
@@ -10291,7 +10323,7 @@ impl Node {
                                         self.report_peer_fault(sender);
                                     }
                                 }
-                                abandoned = true;
+                                outcome = ReplayOutcome::Abandoned;
                                 break;
                             }
 
@@ -10341,7 +10373,7 @@ impl Node {
                                             fork_slot,
                                             &fork_block.header.header_hash,
                                         );
-                                        return false;
+                                        return ReplayOutcome::Done;
                                     }
                                     Err(e) => {
                                         if !refused::endorser_block_is_missing(&e, &fork_block) {
@@ -10388,7 +10420,7 @@ impl Node {
                                             )
                                             .await;
                                         }
-                                        return true;
+                                        return ReplayOutcome::Abandoned;
                                     }
                                 }
                             };
@@ -10480,7 +10512,7 @@ impl Node {
                                 WrongEraCulprit::Reported,
                             )
                             .await;
-                            abandoned = true;
+                            outcome = ReplayOutcome::Abandoned;
                             break;
                         }
                     }
@@ -10494,6 +10526,7 @@ impl Node {
                          back to the intersection, the stored copy is kept"
                     );
                     self.truncate_selected_chain(&rollback_point).await;
+                    outcome = ReplayOutcome::Unreadable;
                     break;
                 }
                 StoredCopy::Missing => {
@@ -10508,12 +10541,12 @@ impl Node {
                         WrongEraCulprit::Reported,
                     )
                     .await;
-                    abandoned = true;
+                    outcome = ReplayOutcome::Abandoned;
                     break;
                 }
             }
         }
-        abandoned
+        outcome
     }
 
     /// The end of a fork switch, whatever way its replays went, and of a deferred
@@ -10556,6 +10589,7 @@ impl Node {
         let slot = slot.unwrap_or(dugite_primitives::time::SlotNo(0));
         self.post_block_apply_updates(era, slot, tip.block_number)
             .await;
+        self.show_applied_chain(visible_chain::Step::Settled).await;
         // The transactions of EVERY replayed block are confirmed. A pooled tx that only
         // the last block's list would miss is refused as already spent, and its pooled
         // children leave with it.
@@ -11648,6 +11682,8 @@ impl Node {
                 }
             }
         };
+        #[cfg(test)]
+        let adopted = std::time::Instant::now();
         let confirmed = endorser_blocks::confirmed_by(block, &delta);
         // Push delta to LedgerSeq (ledger_state lock already released above).
         let seq_incoherent = {
@@ -11722,6 +11758,15 @@ impl Node {
         self.post_block_apply_updates(block.era, block_slot, block_number)
             .await;
 
+        #[cfg(test)]
+        let step_from = std::time::Instant::now();
+        // Before anyone is told. Not yet for a block whose Plutus scripts are still to be run.
+        if deferred_parent.is_none() {
+            self.show_applied_chain(visible_chain::Step::Settled).await;
+        }
+        #[cfg(test)]
+        let step = step_from.elapsed();
+
         // Announce to downstream peers. The block is in the ChainDB (stored above) and the
         // ledger has applied it: it is adopted. The announcement does not wait for the mempool,
         // which syncs afterwards in its own step (`sync_mempool_with_ledger`).
@@ -11734,6 +11779,11 @@ impl Node {
                 hash: hash_bytes,
                 block_number: block_number.0,
             });
+            #[cfg(test)]
+            self.visible_chain
+                .times
+                .lock()
+                .push((adopted.elapsed(), step));
             if let Some(ref tb) = self.tip_broadcaster {
                 tb.announce_apply(tip_broadcast::TipApply {
                     slot: block_slot.0,
@@ -11967,6 +12017,10 @@ impl Node {
             elapsed_ms = t_flush.elapsed().as_millis() as u64,
             "Deferred Phase-2 window flushed (pooled, memory-bounded)"
         );
+        // In front of a switch, the selected chain is another one already.
+        if fork_rollback.is_none() {
+            self.show_applied_chain(visible_chain::Step::Settled).await;
+        }
         Phase2FlushOutcome::Confirmed
     }
 
@@ -12035,6 +12089,7 @@ impl Node {
     /// `LedgerSeq::push` (it advances its anchor on overflow), so it needs no
     /// action here.
     async fn run_background_maintenance(&mut self) {
+        self.check_visible_chain().await;
         // Bisection/diagnostic escape hatch: `DUGITE_NO_MAINT=1` disables the
         // volatile→immutable maintenance entirely (reverts to the pre-fix
         // unbounded-VolatileDB behaviour) so the maintenance can be isolated
@@ -15753,6 +15808,8 @@ mod txsubmission_reply_match_tests;
 mod unreadable_header_tests;
 #[cfg(test)]
 mod utxo_pairing_tests;
+#[cfg(test)]
+mod visible_chain_tests;
 #[cfg(test)]
 mod vrf_output_tests;
 #[cfg(test)]
