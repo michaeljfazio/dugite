@@ -42,7 +42,7 @@
 # byte-identical against real cardano-cli); 8 governance items (action
 # create-hardfork/update-committee made cardano-cli's names PRIMARY over
 # dugite's prior create-hard-fork-initiation/create-update-committee, both
-# kept as visible aliases; action view; vote view; committee
+# kept as hidden aliases; action view; vote view; committee
 # create-cold-key-resignation-certificate/create-hot-key-authorization-certificate/
 # key-gen-cold/key-gen-hot/key-hash); and 3 MIR certificate commands
 # (create-mir-certificate stake-addresses/transfer-to-treasury/

@@ -39,7 +39,7 @@ enum HashSubcommand {
         /// Text file to hash
         #[arg(long, conflicts_with_all = ["text", "file_binary", "url"])]
         file_text: Option<PathBuf>,
-        /// A URL to the file to hash (HTTP(S) only; IPFS is not yet supported)
+        /// A URL to the file to hash (HTTP(S), or IPFS through the gateway in IPFS_GATEWAY_URI)
         #[arg(long, conflicts_with_all = ["text", "file_binary", "file_text"])]
         url: Option<String>,
         /// Expected hash for the anchor data, for verification purposes
@@ -76,24 +76,24 @@ fn print_no_newline(text: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch `url`'s raw response body bytes (http/https only — IPFS explicitly
-/// rejected rather than silently mishandled or guessed at).
-///
-/// `pub(crate)` so `commands::governance::DRepSubcommand::MetadataHash`
-/// (`governance drep metadata-hash`, #1008) can share it: cardano-api's
-/// `hashDRepMetadata` and `hashAnnotated (AnchorData bytes)` are two
-/// different Haskell code paths but both ultimately hash
-/// `blake2b_256(raw bytes)` with zero canonicalization (oracle-verified),
-/// so the URL-fetch plumbing has no reason to exist twice.
+/// The bytes behind a URL. cardano-cli asks the gateway that `IPFS_GATEWAY_URI` names for an
+/// `ipfs://` URL (12.0.0.0 `EraIndependent/Hash/Internal/Common.hs` L99-116), and has no default.
 pub(crate) fn fetch_url_bytes(url: &str) -> Result<Vec<u8>> {
-    if url.starts_with("ipfs://") {
-        bail!(
-            "--url: IPFS URLs are not yet supported by dugite-cli (got '{url}'). \
-             Use --file-binary/--file-text with a locally-fetched copy instead."
-        );
-    }
+    let from_gateway = match url.strip_prefix("ipfs://") {
+        Some(path) => {
+            let gateway = std::env::var("IPFS_GATEWAY_URI").map_err(|_| {
+                anyhow::anyhow!(
+                    "an IPFS URL needs the address of a gateway in the environment variable \
+                     IPFS_GATEWAY_URI (got '{url}')"
+                )
+            })?;
+            Some(format!("{}/ipfs/{path}", gateway.trim_end_matches('/')))
+        }
+        None => None,
+    };
+    let url = from_gateway.as_deref().unwrap_or(url);
     if !(url.starts_with("http://") || url.starts_with("https://")) {
-        bail!("--url: only http(s) and ipfs URLs are supported, got '{url}'");
+        bail!("only http(s) and ipfs URLs are supported, got '{url}'");
     }
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
@@ -109,6 +109,19 @@ pub(crate) fn fetch_url_bytes(url: &str) -> Result<Vec<u8>> {
             .map_err(|e| anyhow::anyhow!("failed to read response body from '{url}': {e}"))?;
         Ok(bytes.to_vec())
     })
+}
+
+/// For `--check-anchor-data` and its like: the data behind `url` has this hash.
+pub(super) fn check_url(url: &str, expected: &[u8]) -> Result<()> {
+    let found = blake2b_256(&fetch_url_bytes(url)?);
+    if found.as_bytes() != expected {
+        bail!(
+            "the data at {url} has the hash {}, not {}",
+            found.to_hex(),
+            hex::encode(expected)
+        );
+    }
+    Ok(())
 }
 
 impl HashCmd {

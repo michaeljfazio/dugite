@@ -1,5 +1,5 @@
-//! The changes of a protocol parameters update action, from JSON with the names of
-//! `query protocol-parameters`.
+//! The changes of a protocol parameters update action: from cardano-cli's option for each parameter,
+//! or from JSON with the names of `query protocol-parameters`.
 
 use super::cost_models;
 use super::min_fee::exact;
@@ -7,11 +7,13 @@ use super::transaction::write_var_len_list;
 use super::tx_file::TxEra;
 use super::tx_metadata::{aeson_encode, parse_json_and_repeated, Json};
 use anyhow::{bail, ensure, Context, Result};
+use clap::builder::ArgAction;
+use clap::{Arg, ArgMatches, Args, Command, FromArgMatches};
 use num_bigint::BigInt;
 use std::collections::BTreeMap;
 
 /// What the value of a parameter can be.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 enum Kind {
     /// A whole number of at most so many bits
     Whole(u32),
@@ -34,34 +36,134 @@ enum Kind {
 
 use Kind::*;
 
-/// The parameters of Conway: the number in an update, the name, and other names that dugite-cli
-/// takes. The numbers are those of `ppuTag` in cardano-ledger rev
+/// The number in an update, the name, the options of cardano-cli in the order of the encoding, and
+/// other names that dugite-cli takes in a file.
+type Parameter = (
+    u32,
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+    Kind,
+);
+
+/// The parameters of Conway. The numbers are those of `ppuTag` in cardano-ledger rev
 /// 8af7a3a915 (`{Shelley,Alonzo,Babbage,Conway}/PParams.hs`).
-const CONWAY: &[(u32, &str, &[&str], Kind)] = &[
-    (0, "txFeePerByte", &["minFeeA"], Whole(64)),
-    (1, "txFeeFixed", &["minFeeB"], Whole(64)),
-    (2, "maxBlockBodySize", &[], Whole(32)),
-    (3, "maxTxSize", &[], Whole(32)),
-    (4, "maxBlockHeaderSize", &[], Whole(16)),
-    (5, "stakeAddressDeposit", &["keyDeposit"], Whole(64)),
-    (6, "stakePoolDeposit", &["poolDeposit"], Whole(64)),
-    (7, "poolRetireMaxEpoch", &["eMax"], Whole(32)),
-    (8, "stakePoolTargetNum", &["nOpt"], Whole(16)),
-    (9, "poolPledgeInfluence", &[], Fraction),
-    (10, "monetaryExpansion", &[], Unit),
-    (11, "treasuryCut", &[], Unit),
-    (16, "minPoolCost", &[], Whole(64)),
-    (17, "utxoCostPerByte", &["adaPerUtxoByte"], Whole(64)),
-    (18, "costModels", &[], CostModels),
-    (19, "executionUnitPrices", &[], Prices),
-    (20, "maxTxExecutionUnits", &[], Units),
-    (21, "maxBlockExecutionUnits", &[], Units),
-    (22, "maxValueSize", &[], Whole(32)),
-    (23, "collateralPercentage", &[], Whole(16)),
-    (24, "maxCollateralInputs", &[], Whole(16)),
+const CONWAY: &[Parameter] = &[
+    (
+        0,
+        "txFeePerByte",
+        &["min-fee-linear"],
+        &["minFeeA"],
+        Whole(64),
+    ),
+    (
+        1,
+        "txFeeFixed",
+        &["min-fee-constant"],
+        &["minFeeB"],
+        Whole(64),
+    ),
+    (
+        2,
+        "maxBlockBodySize",
+        &["max-block-body-size"],
+        &[],
+        Whole(32),
+    ),
+    (3, "maxTxSize", &["max-tx-size"], &[], Whole(32)),
+    (
+        4,
+        "maxBlockHeaderSize",
+        &["max-block-header-size"],
+        &[],
+        Whole(16),
+    ),
+    (
+        5,
+        "stakeAddressDeposit",
+        &["key-reg-deposit-amt"],
+        &["keyDeposit"],
+        Whole(64),
+    ),
+    (
+        6,
+        "stakePoolDeposit",
+        &["pool-reg-deposit"],
+        &["poolDeposit"],
+        Whole(64),
+    ),
+    (
+        7,
+        "poolRetireMaxEpoch",
+        &["pool-retirement-epoch-interval"],
+        &["eMax"],
+        Whole(32),
+    ),
+    (
+        8,
+        "stakePoolTargetNum",
+        &["number-of-pools"],
+        &["nOpt"],
+        Whole(16),
+    ),
+    (9, "poolPledgeInfluence", &["pool-influence"], &[], Fraction),
+    (10, "monetaryExpansion", &["monetary-expansion"], &[], Unit),
+    (11, "treasuryCut", &["treasury-expansion"], &[], Unit),
+    (16, "minPoolCost", &["min-pool-cost"], &[], Whole(64)),
+    (
+        17,
+        "utxoCostPerByte",
+        &["utxo-cost-per-byte"],
+        &["adaPerUtxoByte"],
+        Whole(64),
+    ),
+    (18, "costModels", &["cost-model-file"], &[], CostModels),
+    (
+        19,
+        "executionUnitPrices",
+        &["price-execution-memory", "price-execution-steps"],
+        &[],
+        Prices,
+    ),
+    (
+        20,
+        "maxTxExecutionUnits",
+        &["max-tx-execution-units"],
+        &[],
+        Units,
+    ),
+    (
+        21,
+        "maxBlockExecutionUnits",
+        &["max-block-execution-units"],
+        &[],
+        Units,
+    ),
+    (22, "maxValueSize", &["max-value-size"], &[], Whole(32)),
+    (
+        23,
+        "collateralPercentage",
+        &["collateral-percent"],
+        &[],
+        Whole(16),
+    ),
+    (
+        24,
+        "maxCollateralInputs",
+        &["max-collateral-inputs"],
+        &[],
+        Whole(16),
+    ),
     (
         25,
         "poolVotingThresholds",
+        &[
+            "pool-voting-threshold-motion-no-confidence",
+            "pool-voting-threshold-committee-normal",
+            "pool-voting-threshold-committee-no-confidence",
+            "pool-voting-threshold-hard-fork-initiation",
+            "pool-voting-threshold-pp-security-group",
+        ],
         &[],
         Thresholds(&[
             "motionNoConfidence",
@@ -74,6 +176,18 @@ const CONWAY: &[(u32, &str, &[&str], Kind)] = &[
     (
         26,
         "dRepVotingThresholds",
+        &[
+            "drep-voting-threshold-motion-no-confidence",
+            "drep-voting-threshold-committee-normal",
+            "drep-voting-threshold-committee-no-confidence",
+            "drep-voting-threshold-update-to-constitution",
+            "drep-voting-threshold-hard-fork-initiation",
+            "drep-voting-threshold-pp-network-group",
+            "drep-voting-threshold-pp-economic-group",
+            "drep-voting-threshold-pp-technical-group",
+            "drep-voting-threshold-pp-governance-group",
+            "drep-voting-threshold-treasury-withdrawal",
+        ],
         &[],
         Thresholds(&[
             "motionNoConfidence",
@@ -88,40 +202,202 @@ const CONWAY: &[(u32, &str, &[&str], Kind)] = &[
             "treasuryWithdrawal",
         ]),
     ),
-    (27, "committeeMinSize", &[], Whole(16)),
-    (28, "committeeMaxTermLength", &[], Whole(32)),
-    (29, "govActionLifetime", &[], Whole(32)),
-    (30, "govActionDeposit", &[], Whole(64)),
-    (31, "dRepDeposit", &["drepDeposit"], Whole(64)),
-    (32, "dRepActivity", &[], Whole(32)),
-    (33, "minFeeRefScriptCostPerByte", &[], Fraction),
+    (
+        27,
+        "committeeMinSize",
+        &["min-committee-size"],
+        &[],
+        Whole(16),
+    ),
+    (
+        28,
+        "committeeMaxTermLength",
+        &["committee-term-length"],
+        &[],
+        Whole(32),
+    ),
+    (
+        29,
+        "govActionLifetime",
+        &["governance-action-lifetime"],
+        &[],
+        Whole(32),
+    ),
+    (
+        30,
+        "govActionDeposit",
+        &["new-governance-action-deposit"],
+        &[],
+        Whole(64),
+    ),
+    (
+        31,
+        "dRepDeposit",
+        &["drep-deposit"],
+        &["drepDeposit"],
+        Whole(64),
+    ),
+    (32, "dRepActivity", &["drep-activity"], &[], Whole(32)),
+    (
+        33,
+        "minFeeRefScriptCostPerByte",
+        &["ref-script-cost-per-byte"],
+        &[],
+        Fraction,
+    ),
 ];
 
 /// What Dijkstra adds (`Dijkstra/PParams.hs` L799-1130).
-const DIJKSTRA: &[(u32, &str, &[&str], Kind)] = &[
-    (34, "maxRefScriptSizePerBlock", &[], Whole(32)),
-    (35, "maxRefScriptSizePerTx", &[], Whole(32)),
-    (36, "refScriptCostStride", &[], Positive(32)),
-    (37, "refScriptCostMultiplier", &[], PositiveFraction),
-    (MAX_PLEDGE_LEVERAGE, "maxPledgeLeverage", &[], Fraction),
-    (39, "minPoolMargin", &[], Unit),
-    (40, "leiosAnnouncementPeriodLength", &[], Whole(32)),
-    (41, "leiosVotePeriodLength", &[], Whole(32)),
-    (42, "leiosDiffusionPeriodLength", &[], Whole(32)),
-    (43, "leiosCommitteeSize", &[], Whole(16)),
-    (44, "leiosQuorumStakeThreshold", &[], Unit),
-    (45, "maxEndorserBlockReferencesSize", &[], Whole(32)),
-    (46, "maxEndorserBlockTxsSize", &[], Whole(32)),
-    (47, "maxEndorserBlockExecutionUnits", &[], Units),
-    (48, "maxRefScriptSizePerEndorserBlock", &[], Whole(32)),
-    (49, "perasMinCandidateBlockAge", &[], Whole(32)),
-    (50, "perasHealingFactor", &[], Fraction),
-    (51, "perasCertBoost", &[], Whole(16)),
-    (52, "perasTargetCommitteeSize", &[], Whole(16)),
-    (PERAS_BOOTSTRAP_ROUND, "perasBootstrapRound", &[], Whole(32)),
-    (54, "perasQuorumThresholdSafetyMargin", &[], Unit),
-    (55, "refInputsCostPerMultiAssetByte", &[], Whole(64)),
-    (56, "refInputsCostPerDatumByte", &[], Whole(64)),
+const DIJKSTRA: &[Parameter] = &[
+    (
+        34,
+        "maxRefScriptSizePerBlock",
+        &["max-ref-script-size-per-block"],
+        &[],
+        Whole(32),
+    ),
+    (
+        35,
+        "maxRefScriptSizePerTx",
+        &["max-ref-script-size-per-tx"],
+        &[],
+        Whole(32),
+    ),
+    (
+        36,
+        "refScriptCostStride",
+        &["ref-script-cost-stride"],
+        &[],
+        Positive(32),
+    ),
+    (
+        37,
+        "refScriptCostMultiplier",
+        &["ref-script-cost-multiplier"],
+        &[],
+        PositiveFraction,
+    ),
+    (
+        MAX_PLEDGE_LEVERAGE,
+        "maxPledgeLeverage",
+        &["max-pledge-leverage"],
+        &[],
+        Fraction,
+    ),
+    (39, "minPoolMargin", &["min-pool-margin"], &[], Unit),
+    (
+        40,
+        "leiosAnnouncementPeriodLength",
+        &["leios-announcement-period-length"],
+        &[],
+        Whole(32),
+    ),
+    (
+        41,
+        "leiosVotePeriodLength",
+        &["leios-vote-period-length"],
+        &[],
+        Whole(32),
+    ),
+    (
+        42,
+        "leiosDiffusionPeriodLength",
+        &["leios-diffusion-period-length"],
+        &[],
+        Whole(32),
+    ),
+    (
+        43,
+        "leiosCommitteeSize",
+        &["leios-committee-size"],
+        &[],
+        Whole(16),
+    ),
+    (
+        44,
+        "leiosQuorumStakeThreshold",
+        &["leios-quorum-stake-threshold"],
+        &[],
+        Unit,
+    ),
+    (
+        45,
+        "maxEndorserBlockReferencesSize",
+        &["max-endorser-block-references-size"],
+        &[],
+        Whole(32),
+    ),
+    (
+        46,
+        "maxEndorserBlockTxsSize",
+        &["max-endorser-block-txs-size"],
+        &[],
+        Whole(32),
+    ),
+    (
+        47,
+        "maxEndorserBlockExecutionUnits",
+        &["max-endorser-block-execution-units"],
+        &[],
+        Units,
+    ),
+    (
+        48,
+        "maxRefScriptSizePerEndorserBlock",
+        &["max-ref-script-size-per-endorser-block"],
+        &[],
+        Whole(32),
+    ),
+    (
+        49,
+        "perasMinCandidateBlockAge",
+        &["peras-min-candidate-block-age"],
+        &[],
+        Whole(32),
+    ),
+    (
+        50,
+        "perasHealingFactor",
+        &["peras-healing-factor"],
+        &[],
+        PositiveFraction,
+    ),
+    (51, "perasCertBoost", &["peras-cert-boost"], &[], Whole(16)),
+    (
+        52,
+        "perasTargetCommitteeSize",
+        &["peras-target-committee-size"],
+        &[],
+        Whole(16),
+    ),
+    (
+        PERAS_BOOTSTRAP_ROUND,
+        "perasBootstrapRound",
+        &["peras-bootstrap-round"],
+        &[],
+        Whole(32),
+    ),
+    (
+        54,
+        "perasQuorumThresholdSafetyMargin",
+        &["peras-quorum-threshold-safety-margin"],
+        &[],
+        Unit,
+    ),
+    (
+        55,
+        "refInputsCostPerMultiAssetByte",
+        &["ref-inputs-cost-per-multi-asset-byte"],
+        &[],
+        Whole(64),
+    ),
+    (
+        56,
+        "refInputsCostPerDatumByte",
+        &["ref-inputs-cost-per-datum-byte"],
+        &[],
+        Whole(64),
+    ),
 ];
 
 /// `null` takes these two away. For any other parameter it is an error.
@@ -132,21 +408,29 @@ const PERAS_BOOTSTRAP_ROUND: u32 = 53;
 /// would not do what the file says. For the same reason `null` and a name that is there
 /// twice are errors. Without a change the update is empty, as cardano-cli writes it.
 pub(super) fn encode(text: &str, era: TxEra) -> Result<Vec<u8>> {
+    let Json::Object(changes) = unrepeated(text)? else {
+        bail!("the protocol parameters update is not a JSON object");
+    };
+    encode_changes(changes, era)
+}
+
+fn unrepeated(text: &str) -> Result<Json> {
     let (json, repeated) = parse_json_and_repeated(text).map_err(|e| anyhow::anyhow!("{e}"))?;
     if let Some(name) = repeated {
         bail!("\"{name}\" is there twice");
     }
-    let Json::Object(changes) = json else {
-        bail!("the protocol parameters update is not a JSON object");
-    };
+    Ok(json)
+}
+
+fn encode_changes(changes: BTreeMap<String, Json>, era: TxEra) -> Result<Vec<u8>> {
     let mut fields: BTreeMap<u32, (&str, Vec<u8>)> = BTreeMap::new();
     for (name, value) in &changes {
-        let named = |table: &'static [(u32, &'static str, &[&str], Kind)]| {
+        let named = |table: &'static [Parameter]| {
             table
                 .iter()
-                .find(|(_, own, others, _)| own == name || others.contains(&name.as_str()))
+                .find(|(_, own, _, others, _)| own == name || others.contains(&name.as_str()))
         };
-        let (number, _, _, kind) = match (named(CONWAY), named(DIJKSTRA), era) {
+        let (number, _, _, _, kind) = match (named(CONWAY), named(DIJKSTRA), era) {
             (Some(parameter), _, _) | (None, Some(parameter), TxEra::Dijkstra) => parameter,
             (None, Some(_), TxEra::Conway) => {
                 bail!("the protocol parameter \"{name}\" exists only from the Dijkstra era on")
@@ -273,12 +557,19 @@ fn whole(value: &Json, bits: u32) -> Result<u64> {
     Ok(numerator)
 }
 
-/// In lowest terms, as the ledger's `BoundedRational` is.
+/// In lowest terms, as the ledger's `BoundedRational` is. The number of an option can be `1/3`, that
+/// of a JSON text cannot.
 fn fraction(value: &Json) -> Result<(u64, u64)> {
     let Json::Number(literal) = value else {
         bail!("it is not a number");
     };
-    let (numerator, denominator) = exact(literal).with_context(|| format!("it is {literal}"))?;
+    let parts = match literal.split_once('/') {
+        Some((numerator, denominator)) => numerator.parse().ok().zip(denominator.parse().ok()),
+        None => exact(literal),
+    };
+    let (numerator, denominator) = parts
+        .filter(|(_, denominator)| *denominator != BigInt::from(0))
+        .with_context(|| format!("it is {literal}"))?;
     ensure!(numerator >= BigInt::from(0), "it is negative");
     let (mut divisor, mut rest) = (denominator.clone(), numerator.clone());
     while rest != BigInt::from(0) {
@@ -288,6 +579,185 @@ fn fraction(value: &Json) -> Result<(u64, u64)> {
         u64::try_from(part / &divisor).with_context(|| format!("{literal} is out of range"))
     };
     Ok((part(numerator)?, part(denominator)?))
+}
+
+/// The parameters that the options of the command line change, each with its option's texts.
+#[derive(Debug)]
+pub(super) struct ParameterOptions(Vec<(&'static Parameter, Vec<Option<String>>)>);
+
+/// The options that take a parameter away.
+const REMOVALS: [(u32, &str, &str); 2] = [
+    (
+        MAX_PLEDGE_LEVERAGE,
+        "no-max-pledge-leverage",
+        "max-pledge-leverage",
+    ),
+    (
+        PERAS_BOOTSTRAP_ROUND,
+        "no-peras-bootstrap-round",
+        "peras-bootstrap-round",
+    ),
+];
+
+fn both_eras() -> impl Iterator<Item = &'static Parameter> {
+    CONWAY.iter().chain(DIJKSTRA)
+}
+
+impl ParameterOptions {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The `PParamsUpdate`. Without an option it is empty, as cardano-cli writes it.
+    pub fn encode(&self, era: TxEra) -> Result<Vec<u8>> {
+        let changes = self.0.iter().map(|(parameter, texts)| {
+            let (_, name, options, _, kind) = parameter;
+            let value = option_value(*kind, options, texts)
+                .with_context(|| format!("--{}", options.join(", --")))?;
+            Ok(((*name).to_owned(), value))
+        });
+        encode_changes(changes.collect::<Result<_>>()?, era)
+    }
+}
+
+/// The value as a file would have it. Without texts it is the `null` of a removal.
+fn option_value(kind: Kind, options: &[&str], texts: &[Option<String>]) -> Result<Json> {
+    if texts.is_empty() {
+        return Ok(Json::Null);
+    }
+    let texts: Vec<&str> = texts
+        .iter()
+        .zip(options)
+        .map(|(text, option)| {
+            text.as_deref()
+                .with_context(|| format!("these options go together, and --{option} is missing"))
+        })
+        .collect::<Result<_>>()?;
+    let object = |names: &[&str], values: Vec<Json>| {
+        let names = names.iter().map(|name| (*name).to_owned());
+        Json::Object(names.zip(values).collect())
+    };
+    let numbers =
+        || -> Result<Vec<Json>> { texts.iter().map(|text| rational_text(text)).collect() };
+    Ok(match kind {
+        Whole(_) | Positive(_) => whole_text(texts[0])?,
+        Unit | Fraction | PositiveFraction => rational_text(texts[0])?,
+        Units => {
+            let (steps, memory) = texts[0]
+                .trim()
+                .strip_prefix('(')
+                .and_then(|text| text.strip_suffix(')')?.split_once(','))
+                .context("it is not (STEPS, MEMORY)")?;
+            let values = vec![whole_text(memory.trim())?, whole_text(steps.trim())?];
+            object(&["memory", "steps"], values)
+        }
+        Prices => object(&["priceMemory", "priceSteps"], numbers()?),
+        Thresholds(names) => object(names, numbers()?),
+        CostModels => {
+            let text = std::fs::read_to_string(texts[0]).with_context(|| texts[0].to_owned())?;
+            let models = unrepeated(&text).with_context(|| texts[0].to_owned())?;
+            let is_empty = matches!(&models, Json::Object(models) if models.is_empty());
+            ensure!(!is_empty, "{} has no cost model", texts[0]);
+            models
+        }
+    })
+}
+
+fn are_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn whole_text(text: &str) -> Result<Json> {
+    ensure!(are_digits(text), "\"{text}\" is not a whole number");
+    Ok(Json::Number(text.to_owned()))
+}
+
+/// `0.25`, `25e-2` or `1/4` (`readRational` of cardano-cli).
+fn rational_text(text: &str) -> Result<Json> {
+    let is_number = match text.split_once('/') {
+        Some((numerator, denominator)) => are_digits(numerator) && are_digits(denominator),
+        None => {
+            let unsigned = |text: &str| text.strip_prefix(['-', '+']).unwrap_or(text).to_owned();
+            let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+            let mantissa = unsigned(mantissa);
+            let (whole, decimals) = mantissa.split_once('.').unwrap_or((&mantissa, "0"));
+            let decimals_are_digits = decimals.is_empty() || are_digits(decimals);
+            are_digits(whole) && decimals_are_digits && are_digits(&unsigned(exponent))
+        }
+    };
+    ensure!(is_number, "\"{text}\" is not a number such as 0.25 or 1/4");
+    Ok(Json::Number(text.to_owned()))
+}
+
+impl Args for ParameterOptions {
+    fn augment_args(command: Command) -> Command {
+        let options = both_eras().flat_map(|(number, name, options, _, kind)| {
+            let value = match kind {
+                Whole(_) | Positive(_) => "NATURAL",
+                Units => "(STEPS, MEMORY)",
+                CostModels => "FILE",
+                _ => "RATIONAL",
+            };
+            let era = if *number >= DIJKSTRA[0].0 {
+                ", from the Dijkstra era on"
+            } else {
+                ""
+            };
+            let help = format!("New value of {name}{era}");
+            options.iter().map(move |option| {
+                Arg::new(*option)
+                    .long(*option)
+                    .value_name(value)
+                    .help(help.clone())
+            })
+        });
+        let removals = REMOVALS.iter().map(|(_, option, value)| {
+            Arg::new(*option)
+                .long(*option)
+                .action(ArgAction::SetTrue)
+                .conflicts_with(*value)
+                .help(format!("Take the value of --{value} away"))
+        });
+        command
+            .next_help_heading("The changes")
+            .args(options)
+            .args(removals)
+    }
+
+    fn augment_args_for_update(command: Command) -> Command {
+        Self::augment_args(command)
+    }
+}
+
+impl FromArgMatches for ParameterOptions {
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        Self::from_arg_matches_mut(&mut matches.clone())
+    }
+
+    fn from_arg_matches_mut(matches: &mut ArgMatches) -> Result<Self, clap::Error> {
+        let mut changes = Vec::new();
+        for parameter in both_eras() {
+            let (number, _, options, _, _) = parameter;
+            let texts: Vec<Option<String>> = options
+                .iter()
+                .map(|option| matches.remove_one(option))
+                .collect();
+            let is_removed = REMOVALS
+                .iter()
+                .any(|(removed, option, _)| removed == number && matches.get_flag(option));
+            if is_removed {
+                changes.push((parameter, Vec::new()));
+            } else if texts.iter().any(Option::is_some) {
+                changes.push((parameter, texts));
+            }
+        }
+        Ok(Self(changes))
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -370,7 +840,7 @@ mod tests {
     #[test]
     fn other_names_and_no_change() {
         assert_eq!(encode("{}", TxEra::Conway).unwrap(), [0xa0]);
-        for (_, name, others, _) in CONWAY {
+        for (_, name, _, others, _) in CONWAY {
             for other in *others {
                 let update =
                     |name: &str| encode(&format!("{{\"{name}\": 7}}"), TxEra::Conway).unwrap();
