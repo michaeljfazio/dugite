@@ -94,6 +94,7 @@ pub(super) fn pool_credentials_with_counter(opcert_seq: u64) -> (BlockProducerCr
             opcert_kes_period,
             opcert_sigma: sigma,
             pool_id,
+            voting_keys: Vec::new(),
         },
         vrf_keyhash,
     )
@@ -355,6 +356,7 @@ pub(super) fn try_build_node_as_configured(
         shelley_kes_key: kes,
         shelley_vrf_key: vrf,
         shelley_operational_certificate: opcert,
+        shelley_bls_key: None,
         _shelley_cold_key: None,
         rpc_config: None,
         metrics_host: "127.0.0.1".to_string(),

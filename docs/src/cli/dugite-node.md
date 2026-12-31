@@ -49,6 +49,7 @@ dugite-node run [OPTIONS]
 | `--shelley-kes-key` | | Path to the KES signing key (enables block production) |
 | `--shelley-vrf-key` | | Path to the VRF signing key (enables block production) |
 | `--shelley-operational-certificate` | | Path to the operational certificate (enables block production) |
+| `--shelley-bls-key` | | Path to the BLS signing key to vote on endorser blocks with (from the Dijkstra era on), or to a JSON array of such keys. Has no effect without the three options above |
 | `--shelley-cold-key` | | Path to the cold signing key file, used for pool ID derivation |
 | `--log-output` | `stdout` | Log output target: `stdout`, `file`, or `journald`. Can be specified multiple times. |
 | `--log-format` | `text` | Log format: `text` (human-readable) or `json` (structured). |

@@ -21,7 +21,7 @@ fiat-crypto = { workspace = true }
 kes-summed-ed25519 = { workspace = true }
 dashu-int = { workspace = true }
 dashu-base = { workspace = true }
-zeroize = "1.8.2"
+zeroize = { version = "1.8.2", features = ["serde"] }
 # The proof of possession of a pool's Leios key; the same library as the uplc and serialization
 # crates use.
 blst = "0.3"
@@ -32,6 +32,7 @@ test-fixtures = []
 
 [dev-dependencies]
 criterion = { workspace = true }
+tempfile = { workspace = true }
 
 [[bench]]
 name = "crypto_bench"

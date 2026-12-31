@@ -439,6 +439,11 @@ struct RunArgs {
     #[arg(long)]
     shelley_operational_certificate: Option<PathBuf>,
 
+    /// Path to the BLS (Leios) signing key to vote on endorser blocks with: a text envelope, or
+    /// a JSON array of them, to vote with every key that has a seat in the committee
+    #[arg(long)]
+    shelley_bls_key: Option<PathBuf>,
+
     /// Path to the cold signing key file (for pool ID derivation)
     #[arg(long)]
     shelley_cold_key: Option<PathBuf>,
@@ -2885,9 +2890,12 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     // on it, and the SIGHUP reload reads the same file under the same role.
     let mut node_config = config::NodeConfig::load_for_startup(
         &args.config,
-        args.shelley_kes_key.as_deref(),
-        args.shelley_vrf_key.as_deref(),
-        args.shelley_operational_certificate.as_deref(),
+        [
+            args.shelley_kes_key.as_deref(),
+            args.shelley_vrf_key.as_deref(),
+            args.shelley_operational_certificate.as_deref(),
+            args.shelley_bls_key.as_deref(),
+        ],
     )?;
     if let Some(vrf_key) = &args.shelley_vrf_key {
         forge::check_vrf_key_permissions(vrf_key)?;
@@ -3135,6 +3143,7 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         shelley_kes_key: args.shelley_kes_key,
         shelley_vrf_key: args.shelley_vrf_key,
         shelley_operational_certificate: args.shelley_operational_certificate,
+        shelley_bls_key: args.shelley_bls_key,
         _shelley_cold_key: args.shelley_cold_key,
         rpc_config,
         metrics_host,

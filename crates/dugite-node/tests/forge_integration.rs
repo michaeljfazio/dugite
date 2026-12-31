@@ -61,6 +61,7 @@ fn synthetic_credentials() -> BlockProducerCredentials {
         opcert_kes_period: 0,
         opcert_sigma,
         pool_id,
+        voting_keys: Vec::new(),
     }
 }
 

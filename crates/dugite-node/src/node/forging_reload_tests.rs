@@ -58,7 +58,12 @@ fn write_credentials(dir: &Path, seq: u8, kes_seed: u8) -> CredentialPaths {
     cbor.extend(cbor_bytes(&sigma));
     cbor.extend(cbor_bytes(&creds.cold_vkey));
     let opcert = text_envelope(dir, "opcert.cert", "NodeOperationalCertificate", &cbor);
-    CredentialPaths { vrf, kes, opcert }
+    CredentialPaths {
+        vrf,
+        kes,
+        opcert,
+        bls: None,
+    }
 }
 
 /// A node on a one-block chain, started with credential files: forging, or a
@@ -169,6 +174,62 @@ async fn a_reload_without_a_credential_file_stops_forging_and_with_it_resumes() 
             .expect("forging resumed");
         slot = forged + 1;
     }
+}
+
+/// The BLS keys are read again too, and are part of the credentials that a reload replaces. A
+/// file that is there but cannot be read counts as a missing one, unlike the other files
+/// (cardano-node 12.0.1 `Run.hs` L710-713, `CredentialsReadError`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_reads_the_bls_keys_again() {
+    let (mut h, _, mut paths) = node_with_files(false).await;
+    let write = |seeds: &[u8]| {
+        let envelopes = seeds.iter().map(|seed| {
+            let secret = dugite_crypto::leios::secret_of_seed(&[*seed; 32]);
+            serde_json::json!({
+                "type": dugite_crypto::leios::VotingKey::ENVELOPE_TYPE,
+                "description": "",
+                "cborHex": hex::encode(cbor_bytes(&secret)),
+            })
+        });
+        serde_json::Value::Array(envelopes.collect()).to_string()
+    };
+    let bls = h.dir.path().join("bls.skey");
+    paths.bls = Some(bls.clone());
+    h.node.credential_paths = Some(paths);
+    let reloader = h.node.forging_reloader();
+    let keys = async || {
+        h.node
+            .forging
+            .begin()
+            .await
+            .map(|s| s.credentials().voting_keys.len())
+    };
+
+    assert_eq!(keys().await, Some(0));
+    std::fs::write(&bls, write(&[1])).unwrap();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+    assert_eq!(keys().await, Some(1));
+    std::fs::write(&bls, write(&[1, 2])).unwrap();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+    assert_eq!(keys().await, Some(2));
+
+    std::fs::write(&bls, "[").unwrap();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Unchanged);
+    assert_eq!(keys().await, Some(2));
+
+    let hidden = hide(&bls);
+    assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+    assert_eq!(keys().await, None);
+    std::fs::create_dir(&bls).unwrap();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+    std::fs::remove_dir(&bls).unwrap();
+    std::fs::rename(&hidden, &bls).unwrap();
+    assert_eq!(
+        reloader.reload().await,
+        ForgingUpdate::Unchanged,
+        "still malformed"
+    );
+    assert_eq!(keys().await, None);
 }
 
 /// `updateBlockForging` never reads `ncStartAsNonProducingNode`: a SIGHUP is

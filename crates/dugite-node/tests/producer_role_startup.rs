@@ -31,9 +31,12 @@ fn a_producer_gets_the_producer_targets_at_startup_and_on_reload() {
 
     let started = NodeConfig::load_for_startup(
         &path,
-        Some(key),
-        Some(Path::new("vrf.skey")),
-        Some(Path::new("node.cert")),
+        [
+            Some(key),
+            Some(Path::new("vrf.skey")),
+            Some(Path::new("node.cert")),
+            None,
+        ],
     )
     .unwrap();
     assert_eq!(
