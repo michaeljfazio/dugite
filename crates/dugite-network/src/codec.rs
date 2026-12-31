@@ -258,7 +258,7 @@ impl CborBoundary {
 /// handshake.
 ///
 /// The walk runs over a peer-controlled reassembly buffer of up to the ingress limit
-/// (48 MiB on a BlockFetch channel). Without a bound, a buffer of `0x81` bytes would
+/// (23 MB on a BlockFetch channel). Without a bound, a buffer of `0x81` bytes would
 /// cost a work-stack frame per byte, 16 to 21 times the buffer: an unauthenticated
 /// memory amplification (finding A-004, security audit 2026-05-19, was the stack-overflow
 /// form of the same input).
@@ -723,7 +723,7 @@ mod tests {
         });
     }
 
-    /// A buffer at the BlockFetch ingress limit (48 MiB) of nested-array headers must
+    /// A buffer of nested-array headers, larger than the BlockFetch ingress limit, must
     /// be refused after a bounded amount of work and memory, not walked into a work
     /// stack as large as the buffer. Memory is measured with a counting allocator in
     /// `tests/mux_walk_allocation.rs`; here the work: the walk reads one header per

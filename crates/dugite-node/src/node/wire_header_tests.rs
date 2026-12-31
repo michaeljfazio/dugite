@@ -3,7 +3,7 @@
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::blake2b_256;
 
-use super::wire_header::{Unreadable, WireHeader};
+use super::wire_header::{byron_block_size, Unreadable, WireHeader};
 
 /// The genesis boundary block's header, as a cardano-node on preprod sends it.
 const PREPROD_GENESIS_EBB: &str = "82008282001853d818584c\
@@ -174,6 +174,17 @@ pub(super) fn wrap_byron(kind: u8, header: &[u8]) -> Vec<u8> {
     e.tag(minicbor::data::Tag::new(24)).unwrap();
     e.bytes(header).unwrap();
     e.into_writer()
+}
+
+/// The size a Byron header travels with is its block's, a boundary block's too.
+#[test]
+fn a_byron_header_brings_the_size_of_its_block() {
+    for kind in [0, 1] {
+        assert_eq!(byron_block_size(&wrap_byron(kind, &[0x80])), Some(647));
+    }
+    assert_eq!(byron_block_size(&wrap_byron(2, &[0x80])), None, "no kind");
+    assert_eq!(byron_block_size(&[0x82, 0x06, 0xd8, 0x18, 0x40]), None);
+    assert_eq!(byron_block_size(&[]), None);
 }
 
 fn preprod_byron_blocks() -> Vec<Vec<u8>> {
