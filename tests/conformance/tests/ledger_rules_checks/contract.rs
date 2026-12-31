@@ -287,9 +287,12 @@ fn the_committed_titles_are_the_pinned_ones() {
 
 #[test]
 fn a_corpus_count_is_pinned_for_the_manifest_tag() {
-    let (ledger, newepoch) = pinned_counts(&manifest_tag().unwrap())
+    let counts = pinned_counts(&manifest_tag().unwrap())
         .expect("vector counts must be pinned for the corpus manifest.toml names");
-    assert!(ledger > 0 && newepoch > 0);
+    assert!(!counts.is_empty());
+    for (era, ledger, newepoch) in counts {
+        assert!(*ledger > 0 && *newepoch > 0, "{era:?}");
+    }
 }
 
 // ── DECODE_REJECT: the Haskell wire decoder's refusal, an explicit per-vector exception ──

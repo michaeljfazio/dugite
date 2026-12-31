@@ -10,6 +10,9 @@
 //! conformance_dump_st.cbor      — State = NewEpochState as array(7)  (initial, before transition)
 //! conformance_dump_sig.cbor     — Signal (u64 EpochNo for NEWEPOCH; tx CBOR for UTXO)
 //! conformance_dump_st_out.cbor  — Expected final state from Haskell (optional — absent when STS rejects)
+//! conformance_dump_failures.cbor — The predicate failures of a refused LEDGER transition (only in
+//!                                  a capture of the cardano-ledger of cardano-node 12.0.1 or later)
+//! conformance_dump_era.txt      — The era (absent from the ExecSpecRule vectors, which are Conway's)
 //! ```
 //!
 //! The first 4 files are required (`REQUIRED_FILES`).  `st_out` is optional:
@@ -33,6 +36,8 @@
 
 use std::path::Path;
 
+use dugite_primitives::era::Era;
+
 /// A test vector decoded from a test-case ImpSpec dump directory.
 ///
 /// All CBOR blobs are kept as raw bytes so that downstream modules
@@ -42,6 +47,8 @@ use std::path::Path;
 pub struct ImpVector {
     /// Ledger rule name derived from the directory name (e.g. "ConwayNEWEPOCH").
     pub rule: String,
+    /// The era that the rule ran in.
+    pub era: Era,
     /// Raw CBOR bytes of `conformance_dump_ctx.cbor` (ExecContext).
     pub ctx_cbor: Vec<u8>,
     /// Raw CBOR bytes of `conformance_dump_env.cbor` (Environment).
@@ -56,6 +63,30 @@ pub struct ImpVector {
     /// Haskell STS rule rejected the transition (signal out of range, idempotent epoch, etc.).
     /// Real Haskell-generated vectors always include this file for successful transitions.
     pub st_out_cbor: Option<Vec<u8>>,
+    /// Raw CBOR bytes of `conformance_dump_failures.cbor`: `NonEmpty (PredicateFailure LEDGER)`.
+    pub failures_cbor: Option<Vec<u8>>,
+}
+
+/// The era of the vector in `dir`. A vector without the file is Conway's.
+pub fn era_of(dir: &Path) -> Result<Era, String> {
+    match std::fs::read_to_string(dir.join("conformance_dump_era.txt")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Era::Conway),
+        Err(e) => Err(format!("conformance_dump_era.txt: {e}")),
+        Ok(name) => match name.trim() {
+            "Conway" => Ok(Era::Conway),
+            "Dijkstra" => Ok(Era::Dijkstra),
+            other => Err(format!("a vector of the era `{other}` is not replayed")),
+        },
+    }
+}
+
+/// An optional file: absent is `None`, unreadable is an error.
+fn read_optional(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(dir.join(name)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{name}: {e}")),
+    }
 }
 
 /// Decode an ImpSpec dump vector from a test-case directory.
@@ -85,15 +116,21 @@ pub fn decode_vector(dir: &Path) -> Result<ImpVector, String> {
 
     // Optional 5th file: Haskell's expected final state.
     // Present in real Haskell-generated vectors; absent in synthetic fixtures.
-    let st_out_cbor = std::fs::read(dir.join("conformance_dump_st_out.cbor")).ok();
+    let st_out_cbor = read_optional(dir, "conformance_dump_st_out.cbor")?;
+    let failures_cbor = read_optional(dir, "conformance_dump_failures.cbor")?;
+    if st_out_cbor.is_some() && failures_cbor.is_some() {
+        return Err("both a final state and predicate failures".into());
+    }
 
     Ok(ImpVector {
         rule,
+        era: era_of(dir)?,
         ctx_cbor,
         env_cbor,
         st_cbor,
         sig_cbor,
         st_out_cbor,
+        failures_cbor,
     })
 }
 

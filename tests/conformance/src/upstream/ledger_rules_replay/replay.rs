@@ -22,7 +22,11 @@
 //!   (#1131). The validator's error list goes into the observed result.
 //! * `st_out` present (Haskell accepted) and the validator rejects: a divergence,
 //!   whatever the post-state looks like.
-//! * `st_out` absent (Haskell rejected): the dump does not say WHICH predicate
+//! * `st_out` absent (Haskell rejected) and the predicate failures dumped (a capture of
+//!   cardano-node 12.0.1's cardano-ledger): dugite's failures, as its node would send them, must
+//!   be the same bytes ([`compare_reasons`]). Then the verdict is [`Verdict::SameReject`], else a
+//!   divergence.
+//! * `st_out` absent and no failures (a capture of 11.2's): the dump does not say WHICH predicate
 //!   failed, so a validator rejection is recorded as `AgreedReject` with dugite's
 //!   reason, not as a proof that the two reasons agree. A validator that accepts is
 //!   a divergence.
@@ -45,7 +49,7 @@
 use sha2::{Digest, Sha256};
 
 use crate::upstream::ledger_rules_replay::apply::{
-    apply_ledger, apply_newepoch, import_state, Applied, ValidatorVerdict,
+    apply_ledger, apply_newepoch, import_state, list_members, Applied, ValidatorVerdict,
 };
 use crate::upstream::ledger_rules_replay::bridge::decode_epoch_no;
 use crate::upstream::ledger_rules_replay::compare::{compare_projections, CompareResult};
@@ -53,12 +57,15 @@ use crate::upstream::ledger_rules_replay::imp_state::{decode_imp_state, RuleKind
 use crate::upstream::ledger_rules_replay::project::{from_dugite, from_haskell, Projection, Scope};
 use crate::upstream::ledger_rules_replay::vector::ImpVector;
 use dugite_ledger::LedgerState;
+use dugite_primitives::era::Era;
 
 /// What the replay concluded for one vector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     /// dugite agrees with Haskell on every compared field.
     Match,
+    /// Haskell rejected and dugite's validator rejects with the same predicate failures.
+    SameReject,
     /// Haskell rejected and dugite's validator rejects too; carries dugite's
     /// reason (Haskell's predicate is not in the dump).
     AgreedReject(String),
@@ -76,6 +83,9 @@ pub enum Verdict {
     DecodeReject(String),
 }
 
+/// Predicate failures, each in its CBOR.
+pub type Failures = Vec<Vec<u8>>;
+
 /// A replayed vector with the evidence behind its verdict.
 #[derive(Debug)]
 pub struct Replay {
@@ -88,6 +98,10 @@ pub struct Replay {
     pub pre: CompareResult,
     /// dugite's validator verdict (LEDGER).
     pub validator: Option<ValidatorVerdict>,
+    /// The predicate failures of dugite and of Haskell, where both refused and the dump has them.
+    pub reasons: Option<(Failures, Failures)>,
+    /// Why dugite refuses the block with the signal, where it does.
+    pub refusal: Option<String>,
     /// dugite's post-state, when it accepted. Kept so a test can perturb it.
     pub dugite_state: Option<Box<LedgerState>>,
     /// Haskell's post-state projection (`st_out`), when present.
@@ -140,6 +154,55 @@ pub fn replay_vector_with(vec: &ImpVector, hook: Option<PostHook<'_>>) -> Option
     Some(replay.unwrap_or_else(|_| harness_error(kind, "replay thread panicked".into())))
 }
 
+/// Where a failure is, by its leading constructor tags: `[1, [0, [5, ..]]]` is `1.0.5`. One that
+/// dugite can only tell as text is `text`.
+fn failure_path(failure: &[u8]) -> String {
+    let mut d = minicbor::Decoder::new(failure);
+    let mut path = Vec::new();
+    while let Ok(Some(len)) = d.array() {
+        let Ok(tag) = d.u64() else { break };
+        if path.is_empty() && matches!(d.datatype(), Ok(minicbor::data::Type::String)) {
+            return "text".into();
+        }
+        path.push(tag.to_string());
+        // `[tag, failure]` of LEDGER and UTXOW wraps another one; below them are values.
+        if len != 2 || path.len() == 3 {
+            break;
+        }
+    }
+    path.join(".")
+}
+
+/// What differs between the predicate failures of both sides, or `None`.
+///
+/// The bytes of every failure have to be equal, with all the values in them. In Dijkstra the
+/// order too: small-steps adds a new failure at the end there, whatever the depth of the rule
+/// (cardano-ledger 12.0.1 `Control/State/Transition/Extended.hs` L722-738), so LEDGER alone gives
+/// the list that a node sends. The order in Conway's replies is that of a node of 11.2, in which
+/// it depends on the depth and LEDGER is run one deeper, by MEMPOOL. It is not compared.
+pub fn compare_reasons(era: Era, dugite: &[Vec<u8>], haskell: &[Vec<u8>]) -> Option<String> {
+    let mut ours: Vec<&Vec<u8>> = dugite.iter().collect();
+    let mut theirs: Vec<&Vec<u8>> = haskell.iter().collect();
+    let same_order = ours == theirs;
+    ours.sort();
+    theirs.sort();
+    let what = match (ours == theirs, same_order) {
+        (true, true) => return None,
+        (true, false) if era != Era::Dijkstra => return None,
+        (true, false) => "REASON_ORDER",
+        (false, _) => "REASON_DIFFERS",
+    };
+    let paths = |failures: &[Vec<u8>]| {
+        let paths: Vec<_> = failures.iter().map(|f| failure_path(f)).collect();
+        paths.join("+")
+    };
+    Some(format!(
+        "{what} dugite={} haskell={}",
+        paths(dugite),
+        paths(haskell)
+    ))
+}
+
 fn harness_error(kind: RuleKind, msg: String) -> Replay {
     Replay {
         kind,
@@ -147,6 +210,8 @@ fn harness_error(kind: RuleKind, msg: String) -> Replay {
         post: None,
         pre: CompareResult::default(),
         validator: None,
+        reasons: None,
+        refusal: None,
         dugite_state: None,
         haskell_post: None,
     }
@@ -238,14 +303,14 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
     let dugite_pre = from_dugite(&imported, kind, Scope::Pre);
     let pre = compare_projections(&dugite_pre, &haskell_pre);
 
-    // (validator verdict, apply result)
-    let (validator, applied) = match kind {
+    // (validator verdict, predicate failures, apply result)
+    let (validator, failures, applied) = match kind {
         RuleKind::Ledger => {
             let run = apply_ledger(imported, vec, env_slot);
-            (run.validator, run.applied)
+            (run.validator, run.failures, run.applied)
         }
         RuleKind::NewEpoch => match decode_epoch_no(&vec.sig_cbor) {
-            Ok(e) => (None, apply_newepoch(imported, e)),
+            Ok(e) => (None, vec![], apply_newepoch(imported, e)),
             Err(e) => return harness_error(kind, format!("sig decode: {e}")),
         },
     };
@@ -271,17 +336,25 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
             post: None,
             pre,
             validator: None,
+            reasons: None,
+            refusal: None,
             dugite_state: None,
             haskell_post: None,
         };
     }
 
+    let refusal = match &applied {
+        Applied::Rejected(_, text) => Some(text.clone()),
+        _ => None,
+    };
     let mk = |verdict, post, state, haskell_post| Replay {
         kind,
         verdict,
         post,
         pre: pre.clone(),
         validator: validator.clone(),
+        reasons: None,
+        refusal: refusal.clone(),
         dugite_state: state,
         haskell_post,
     };
@@ -301,7 +374,34 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
 
         // ── Haskell rejected ────────────────────────────────────────────────
         (None, applied) => {
-            if v_rejects {
+            let haskell_failures = match vec.failures_cbor.as_deref().map(list_members) {
+                Some(Err(e)) => return harness_error(kind, format!("failures decode: {e}")),
+                Some(Ok(failures)) => Some(failures),
+                None => None,
+            };
+            if let (true, Some(theirs)) = (v_rejects, &haskell_failures) {
+                let verdict = match compare_reasons(vec.era, &failures, theirs) {
+                    // An import that is not faithful is pinned also where the outcome agrees.
+                    None if pre.matches() => Verdict::SameReject,
+                    differs => {
+                        let mut parts: Vec<_> = failures.iter().map(hex::encode).collect();
+                        parts.push("--haskell--".into());
+                        parts.extend(theirs.iter().map(hex::encode));
+                        parts.push("--pre--".into());
+                        parts.extend(pre.digest_lines());
+                        Verdict::Diverges(format!(
+                            "{} pre={} #{}",
+                            differs.unwrap_or_else(|| "SAME_REJECT".into()),
+                            kinds_or(&pre, "none"),
+                            digest_of(&parts)
+                        ))
+                    }
+                };
+                Replay {
+                    reasons: Some((failures.clone(), theirs.clone())),
+                    ..mk(verdict, None, None, None)
+                }
+            } else if v_rejects {
                 // Haskell's predicate is not in the dump: record dugite's reason.
                 // The digest covers every validator error WITH its values and the
                 // import diff, so a swap between reasons that share a class name
@@ -326,7 +426,7 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
                         "applied".to_string(),
                         projection_digest(&from_dugite(s, kind, Scope::Post)),
                     ),
-                    Applied::Rejected(c) => (format!("apply_rejected={c}"), String::new()),
+                    Applied::Rejected(c, _) => (format!("apply_rejected={c}"), String::new()),
                     Applied::Harness(_) | Applied::TxDecodeRejected(_) => unreachable!(),
                 };
                 let mut parts = vec![v_class.clone(), apply_note.clone(), state_digest];
@@ -345,7 +445,7 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
         }
 
         // ── Haskell accepted, dugite's apply failed ─────────────────────────
-        (Some(_), Applied::Rejected(class)) => {
+        (Some(_), Applied::Rejected(class, _)) => {
             let mut parts = vec![v_class.clone(), class.clone()];
             parts.extend(v_details.clone());
             parts.extend(pre.digest_lines());

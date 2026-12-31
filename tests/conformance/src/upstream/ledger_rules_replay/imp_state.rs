@@ -15,6 +15,11 @@
 //!   non-myopic record at all. Those groups are reported as "absent from the
 //!   Haskell dump", never as matched.
 //!
+//! The cardano-ledger of cardano-node 12.0.1 (89d02d31) writes other forms in both eras: a
+//! `LedgerState` of three fields (`lsLastEbAnnouncement` last), a `NewEpochState` that begins with
+//! `nesLastTickSlotNo` and has no `nesPd`, and native assets in outputs as `instance MemPack
+//! MultiAsset` packs them. The production decoder takes both; [`asset_layout`] tells which one it is.
+//!
 //! `LedgerEnv` (cardano-ledger `a88b60bd`,
 //! `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Ledger.hs`, `data LedgerEnv`;
 //! Conway's `Environment (LEDGER era)` is that type) is encoded as
@@ -84,6 +89,7 @@ pub struct Carried {
 /// A decoded ImpSpec state, ready to import and to project.
 pub struct ImpState {
     pub kind: RuleKind,
+    pub era: Era,
     /// The production decoder's `NewEpochState`. For a LEDGER dump the
     /// NES-level fields the dump does not carry are empty/zero — see
     /// [`Carried`].
@@ -95,20 +101,43 @@ pub struct ImpState {
     pub env_slot: Option<u64>,
 }
 
+/// How the outputs of a dumped state hold their native assets, from the form of the state around
+/// them.
+fn asset_layout(kind: RuleKind, bytes: &[u8]) -> Result<MultiAssetLayout, String> {
+    let mut d = minicbor::Decoder::new(bytes);
+    let mut of_12_0_1 = || -> Result<bool, minicbor::decode::Error> {
+        let len = d.array()?;
+        if kind == RuleKind::Ledger {
+            return Ok(len == Some(3));
+        }
+        // The second field is the epoch there and the `nesBprev` map before.
+        d.skip()?;
+        Ok(d.u64().is_ok())
+    };
+    match of_12_0_1() {
+        Ok(true) => Ok(MultiAssetLayout::Packed),
+        Ok(false) => Ok(MultiAssetLayout::Regions),
+        Err(e) => Err(format!("the form of the state: {e}")),
+    }
+}
+
 /// Decode `st` (or `st_out`) of `vec` for its rule.
 ///
 /// `which` is only used in error text. `env` is the vector's `env` (LEDGER
 /// pots and epoch come from there, for both `st` and `st_out`: the rule does not
 /// change them).
 pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result<ImpState, String> {
+    let era = vec.era;
+    let layout = asset_layout(kind, bytes)?;
     match kind {
         RuleKind::NewEpoch => {
             let (nes, entries) = decode_bare_new_epoch_state(bytes)
                 .map_err(|e| format!("NewEpochState decode: {e}"))?;
             Ok(ImpState {
                 kind,
+                era,
                 nes,
-                utxo: convert_utxo(&entries, IMP_ERA)?,
+                utxo: convert_utxo(&entries, era, layout)?,
                 carried: Carried { nes_level: true },
                 env_slot: None,
             })
@@ -159,8 +188,9 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
             };
             Ok(ImpState {
                 kind,
+                era,
                 nes,
-                utxo: convert_utxo(&ls.utxo, IMP_ERA)?,
+                utxo: convert_utxo(&ls.utxo, era, layout)?,
                 carried: Carried { nes_level: false },
                 env_slot: Some(env.slot),
             })
@@ -243,6 +273,7 @@ pub fn reconstruct_tip_slot(epoch: u64, reward_update_present: bool) -> u64 {
 fn convert_utxo(
     entries: &[HaskellUtxoEntry],
     era: Era,
+    layout: MultiAssetLayout,
 ) -> Result<Vec<(TransactionInput, TransactionOutput)>, String> {
     entries
         .iter()
@@ -253,7 +284,7 @@ fn convert_utxo(
             };
             let (txout, _) = dugite_serialization::mempack::txout::decode_mempack_txout(
                 &e.txout_mempack,
-                MultiAssetLayout::Regions,
+                layout,
             )
             .map_err(|er| format!("MemPack TxOut for {}#{}: {er}", e.txid.to_hex(), e.txix))?;
             if txout.address.is_empty() {
@@ -363,6 +394,7 @@ fn zero_praos() -> HaskellPraosState {
 /// fixed hash, and the harness's block connects to it.
 pub fn to_haskell_ledger_state(
     nes: HaskellNewEpochState,
+    era: Era,
     tip_slot: u64,
     tip_hash: Hash32,
 ) -> HaskellLedgerState {
@@ -371,7 +403,7 @@ pub fn to_haskell_ledger_state(
         tip_block_no: 1,
         tip_hash,
         epoch: nes.epoch,
-        era: IMP_ERA,
+        era,
         // A `NewEpochState` dump has neither.
         era_starts: Vec::new(),
         blocks_after_voting: None,
@@ -382,10 +414,6 @@ pub fn to_haskell_ledger_state(
         last_eb_announcement: None,
     }
 }
-
-/// The era of every ImpSpec dump: the vectors are Conway `Environment (LEDGER era)` states, so
-/// their reference scripts decode with the Conway native-script grammar.
-const IMP_ERA: Era = Era::Conway;
 
 /// Hash28 → typed Hash32 (28-byte hash, type byte at index 28), the key the
 /// ledger uses for credentials (`Credential::to_typed_hash32`).
