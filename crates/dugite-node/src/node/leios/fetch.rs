@@ -218,7 +218,7 @@ impl Fetch {
         }
     }
 
-    /// A stored block certifies this endorser block.
+    /// A valid certificate names this endorser block.
     pub(crate) fn certified(&mut self, point: LeiosPoint, complete: bool) {
         if point.slot >= self.oldest {
             self.certified.insert(point);
@@ -250,6 +250,11 @@ impl Fetch {
         for peer in self.peers.values_mut() {
             peer.offers = peer.offers.split_off(&first);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_certified(&self, point: LeiosPoint) -> bool {
+        self.certified.contains(&point)
     }
 
     /// How many bytes this peer owes us.

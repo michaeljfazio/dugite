@@ -57,6 +57,7 @@ use tracing::{debug, error, warn};
 
 use dugite_consensus::praos::{ConsensusError, OuroborosPraos};
 use dugite_consensus::EraHistory;
+use dugite_crypto::leios::{verify_certificate, Seat};
 use dugite_ledger::state::header_state::{
     HeaderClock, HeaderHistory, HeaderMark, HeaderTip, HeaderViews, ViewLookup,
 };
@@ -76,6 +77,7 @@ use super::header_check::{
 use super::header_refusal::{class_of, Blame, Refusal, RefusedPeers};
 use super::header_wait::OWN_CHAIN_STALL;
 use super::invalid_blocks::InvalidBlocks;
+use super::leios::Judge;
 use super::stalled_sessions::StalledSessions;
 use super::wire_header::WireHeader;
 use crate::metrics::NodeMetrics;
@@ -860,6 +862,29 @@ impl HeaderShadow {
             ViewLookup::Known(view) => view.endorser_blocks,
             _ => None,
         }
+    }
+
+    /// Judges certificates of what is announced at `slot`, whose block is stored and so had its
+    /// header judged. It is certified in the same epoch, or not at all. `None` if our chain has no
+    /// view of that epoch.
+    pub(crate) fn certificate_judge(&self, slot: SlotNo) -> Option<Judge> {
+        let own = self.shared.own.load();
+        let own = own.as_ref()?;
+        let epoch = own.clock.epoch_of_slot(slot);
+        let ViewLookup::Known(view) = own.views.lookup(epoch, epoch, epoch) else {
+            return None;
+        };
+        let quorum = view.leios_quorum.clone()?;
+        let committee = Arc::clone(view.leios_committee());
+        Some(Box::new(move |announcing, certificate| {
+            let total = committee.first().map_or(0, |s| s.total_active_stake.0);
+            let seats = committee.iter().map(|seat| Seat {
+                stake: seat.stake.0,
+                public_key: seat.public_key.as_deref(),
+            });
+            let seats: Vec<_> = seats.collect();
+            verify_certificate(&seats, total, &quorum, announcing.as_ref(), certificate)
+        }))
     }
 
     /// Judges a header that announces an endorser block and came without its chain, but for the

@@ -470,12 +470,12 @@ async fn a_certificate_in_a_header_is_an_offer() {
     assert!(matches!(requests.try_recv(), Ok(Request::Body(at)) if at == point));
 }
 
-/// Also if no header told us of it, as after a restart.
-#[tokio::test(flavor = "multi_thread")]
-async fn what_a_stored_block_waits_for_is_fetched() {
+/// The chain has a block that announces, and one on it that certifies with `cert`. A peer offers
+/// the endorser block, of which no header told us, as after a restart. What the peer is asked for
+/// within three seconds.
+async fn asked_for_with(cert: Cert) -> (Arc<LeiosNet>, LeiosPoint, Option<Request>) {
     let (mut h, net) = net(100).await;
-    let tip = h.ledger_tip_point().await;
-    let tip = *tip.hash().unwrap();
+    let tip = *h.ledger_tip_point().await.hash().unwrap();
     let block = h.next(30, 2, tip, ANNOUNCES).await;
     let block = h.deliver(&block).await;
     let (slot, hash) = (block.slot(), Announced::Payments.announcement().hash);
@@ -487,15 +487,36 @@ async fn what_a_stored_block_waits_for_is_fetched() {
         fetch.decide(|_| Some(LIMITS), None, 0);
     }
     assert!(requests.try_recv().is_err(), "control: nobody wants it");
-    let cert = h.next(slot.0 + GAP, 3, *block.hash(), CERTIFIES).await;
-    let cert = h.deliver(&cert).await;
-    assert!(h.is_waiting(&cert).await, "control");
+    let content = Content {
+        cert: Some(cert),
+        ..CERTIFIES
+    };
+    let block = h.next(slot.0 + GAP, 3, *block.hash(), content).await;
+    // Only stored: the ledger has no say in this.
+    let block = h.store(&block).await;
+    assert!(h.is_waiting(&block).await, "control");
     let asked = async {
         tokio::select! {
             () = Arc::clone(&net).run() => None,
             asked = requests.recv() => asked,
+            () = tokio::time::sleep(std::time::Duration::from_secs(3)) => None,
         }
     };
-    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), asked).await;
-    assert!(matches!(asked, Ok(Some(Request::Body(at))) if at == point));
+    let asked = asked.await;
+    (net, point, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_certificate_of_a_stored_block_makes_us_fetch() {
+    let (net, point, asked) = asked_for_with(Cert::Valid).await;
+    assert!(matches!(asked, Some(Request::Body(at)) if at == point));
+    assert!(net.fetch.lock().is_certified(point));
+}
+
+/// With such a block a pool would get past the limit for all peers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_block_with_an_invalid_certificate_gains_nothing() {
+    let (net, point, asked) = asked_for_with(Cert::Bad).await;
+    assert!(asked.is_none());
+    assert!(!net.fetch.lock().is_certified(point));
 }

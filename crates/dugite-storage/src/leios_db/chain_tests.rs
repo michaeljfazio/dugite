@@ -395,6 +395,11 @@ fn a_client_gets_the_transactions_of_the_endorser_block_in_the_block() {
     }
 }
 
+/// What the parked blocks wait for.
+fn awaited_by(db: &ChainDB) -> HashSet<LeiosPoint> {
+    db.parked_blocks().iter().map(|b| b.awaits).collect()
+}
+
 /// Also a block that extends the selected chain.
 #[test]
 fn a_block_that_waits_is_stored_and_not_selected() {
@@ -407,13 +412,13 @@ fn a_block_that_waits_is_stored_and_not_selected() {
     add(&mut db, &chain);
     assert_eq!(db.parked(), HashSet::from(certifying));
     let awaited = CERTIFIED.map(point);
-    assert_eq!(db.awaited_endorser_blocks(), HashSet::from(awaited));
+    assert_eq!(awaited_by(&db), HashSet::from(awaited));
     assert_eq!(db.get_tip_info().unwrap().0 .0, 40);
     assert!(!db.has_unselected_certifying_block());
     put(&db, &CERTIFIED[..1]);
     assert_eq!(db.parked(), HashSet::from([certifying[1], certifying[2]]));
     let awaited = [awaited[1], awaited[2]];
-    assert_eq!(db.awaited_endorser_blocks(), HashSet::from(awaited));
+    assert_eq!(awaited_by(&db), HashSet::from(awaited));
     assert!(db.has_unselected_certifying_block());
     drop(db);
     let db = open(dir.path(), &chain);

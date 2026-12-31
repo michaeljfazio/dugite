@@ -10,13 +10,14 @@
 //!
 //! No lock is held over a wait or over file access.
 
+mod certificates;
 pub(crate) mod fetch;
 pub(super) mod fetching;
 pub(super) mod notified;
 pub(super) mod serving;
 mod votes;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,6 +40,7 @@ use tracing::debug;
 
 use super::header_shadow::HeaderShadow;
 use super::wire_header::WireHeader;
+pub(super) use certificates::Judge;
 use fetch::{Election, Fetch, Run};
 
 /// `interval` of the fetch logic: it decides at most this often.
@@ -69,6 +71,8 @@ pub(crate) struct LeiosNet {
     /// Something changed that a decision of [`Fetch`] depends on.
     changed: Notify,
     votes: votes::Votes,
+    /// The parked blocks whose certificate was judged.
+    judged: Mutex<HashSet<Hash32>>,
     /// The slot of our last final block, as [`Self::run`] last saw it. It can only be behind, so
     /// no peer is blamed too early.
     pub(super) last_final: AtomicU64,
@@ -94,6 +98,7 @@ impl LeiosNet {
             passed_on: Mutex::default(),
             changed: Notify::new(),
             votes: votes::Votes::default(),
+            judged: Mutex::default(),
             last_final: AtomicU64::new(0),
             runs: AtomicU64::new(1),
         })
@@ -109,11 +114,9 @@ impl LeiosNet {
                     self.log.prune(Utc::now());
                     self.votes.prune(Utc::now());
                     let db = self.chain_db.read().await;
-                    let (tip, awaited) = (db.get_immutable_tip_point(), db.awaited_endorser_blocks());
+                    let (tip, parked) = (db.get_immutable_tip_point(), db.parked_blocks());
                     drop(db);
-                    for point in awaited {
-                        self.certified(point);
-                    }
+                    self.judge_certificates(parked).await;
                     let slot = tip.and_then(|tip| tip.slot()).unwrap_or(SlotNo(0));
                     if self.last_final.swap(slot.0, Ordering::Relaxed) == slot.0 {
                         continue;
@@ -168,8 +171,10 @@ impl LeiosNet {
         summary.slot_to_wallclock(slot, &times.system_start).ok()
     }
 
-    /// A stored block certifies this endorser block, and is not selected before we have it.
+    /// A valid certificate of a stored block names this endorser block: a quorum of the stake
+    /// voted for it. The block is not selected before we have it.
     pub(crate) fn certified(&self, point: LeiosPoint) {
+        self.store.certify(point);
         let complete = self.store.is_complete(point);
         self.fetch.lock().certified(point, complete);
         self.changed.notify_one();
