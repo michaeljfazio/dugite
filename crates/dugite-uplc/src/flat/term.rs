@@ -91,14 +91,11 @@ fn plc_version_1_1_0() -> (
     )
 }
 
-/// First protocol version at which `maxBoundsByPV` applies — the van Rossem
-/// intra-era hard fork (`vanRossemPV = MajorProtocolVersion 11` in
-/// `PlutusLedgerApi.Common.ProtocolVersions`). Below this PV both bounds are
-/// `maxBound`, i.e. no limit at all.
-pub(crate) const VAN_ROSSEM_PV: u32 = 11;
-
-/// Cap on a `Constr`'s NUMBER OF FIELDS once `maxBoundsByPV` is active
-/// (PV >= 11) — `MaxBounds { mbConstr = 1024 }`.
+/// Cap on a `Constr`'s NUMBER OF FIELDS, at every protocol version —
+/// `maxConstrFields = 1024` (`PlutusLedgerApi/Common/Versions.hs` L393-394,
+/// plutus 1.73.0.0, cardano-node 12.0.1). Before plutus 1.72 this bound and
+/// [`MAX_CONSTANT_UNI_SIZE`] began at protocol version 11; the changelog of
+/// 1.72.0.0 says no script ever submitted on-chain exceeds either.
 ///
 /// This bounds the field count, NOT the tag. `UntypedPlutusCore.Core.Instance.
 /// Flat.decodeTerm` applies the predicate to `length fields`:
@@ -118,8 +115,8 @@ pub(crate) const VAN_ROSSEM_PV: u32 = 11;
 /// ```
 ///
 /// and `SerialisedScript.scriptCBORDecoder` supplies
-/// `checkConstr n | n <= maxBoundConstr = Nothing | otherwise = Just $
-/// "constr with " ++ show n ++ " fields is not available in protocol version" …`.
+/// `checkConstr n | n <= maxConstrFields = Nothing | otherwise = Just $
+/// "constr with " ++ show n ++ " fields exceeds the maximum of " …`.
 ///
 /// Bounding the tag instead would diverge from consensus in BOTH directions:
 /// a valid script with tag > 1024 would be falsely rejected (halting chain
@@ -127,13 +124,13 @@ pub(crate) const VAN_ROSSEM_PV: u32 = 11;
 /// accepted (forking away from the network).
 const MAX_CONSTR_FIELDS: usize = 1024;
 
-/// Cap on a constant's TYPE size once `maxBoundsByPV` is active (PV >= 11) —
-/// `MaxBounds { mbHeader = 32 }`.
+/// Cap on a constant's TYPE size, at every protocol version —
+/// `maxHeaderSize = 32` (`Versions.hs` L390-391).
 ///
 /// `SerialisedScript.scriptCBORDecoder` supplies
-/// `checkConstant (Some (ValueOf uni _)) | defaultUniSize uni <= maxBoundHeader
-/// = Nothing | otherwise = Just $ "Constant of type … is not available in
-/// protocol version …"`, and `PlutusCore.Default.Universe` defines
+/// `checkConstant (SomeTypeIn uni) | defaultUniSize uni <= maxHeaderSize
+/// = Nothing | otherwise = Just $ "Constant of type … exceeds the maximum
+/// type header size of …"`, and `PlutusCore.Default.Universe` defines
 ///
 /// ```haskell
 /// defaultUniSize :: forall k (a :: k). DefaultUni (Esc a) -> Int
@@ -152,15 +149,14 @@ const MAX_CONSTANT_UNI_SIZE: usize = 32;
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Decode a single [`Term`] from a flat bit stream, with no protocol-version
-/// bound on a constant's type (see [`decode_term_for_pv`]).
+/// Decode a single [`Term`] from a flat bit stream, with no bound on a
+/// constant's type (see [`decode_term_for_pv`]).
 pub fn decode_term(r: &mut BitReader<'_>) -> FlatResult<Term> {
     decode_term_for_pv(r, None)
 }
 
 /// Decode a single [`Term`] as plutus' `scriptCBORDecoder` does for `major_pv`:
-/// from protocol version 11 a constant whose type is larger than
-/// `mbHeader = 32` is refused as soon as its TYPE has been read, BEFORE its
+/// a constant whose type is larger than `maxHeaderSize = 32` is refused as soon as its TYPE has been read, BEFORE its
 /// value is decoded.
 ///
 /// `IntersectMBO/plutus` @ `1.71.0.0`,
@@ -178,7 +174,7 @@ pub fn decode_term(r: &mut BitReader<'_>) -> FlatResult<Term> {
 /// The order matters for cost: the value of a constant of an unbounded type
 /// can be far larger than its encoding (a list of deeply nested pairs), so
 /// the bound has to stop the decode before the value is built, not after.
-/// `None` applies no bound (below PV11 `maxBoundsByPV` is `maxBound`).
+/// `None` applies no bound: it is for programs that are not on-chain scripts.
 pub fn decode_term_for_pv(r: &mut BitReader<'_>, major_pv: Option<u32>) -> FlatResult<Term> {
     let _intern = InternScope::open();
     let _pv = PvScope::set(major_pv);
@@ -196,21 +192,24 @@ pub fn decode_constant(r: &mut BitReader<'_>) -> FlatResult<Constant> {
     decode_constant_in_scope(r)
 }
 
-/// Read a constant's type, apply the protocol-version bound to it, then read
+/// `checkConstant`: the type of an on-chain constant has at most
+/// [`MAX_CONSTANT_UNI_SIZE`] atoms.
+fn check_constant_uni_size(size: usize) -> FlatResult<()> {
+    if size > MAX_CONSTANT_UNI_SIZE {
+        return Err(UplcError::FlatDecode(format!(
+            "constant of type size {size} exceeds the maximum type header size of \
+             {MAX_CONSTANT_UNI_SIZE}"
+        )));
+    }
+    Ok(())
+}
+
+/// Read a constant's type, apply the size bound to it, then read
 /// its value (the order of `handleTerm 4`).
 fn decode_constant_in_scope(r: &mut BitReader<'_>) -> FlatResult<Constant> {
     let type_tag = decode_type_tag(r)?;
-    if let Some(major_pv) = DECODE_PV.with(|c| c.get()) {
-        if major_pv >= VAN_ROSSEM_PV {
-            let size = uni_size(&type_tag);
-            if size > MAX_CONSTANT_UNI_SIZE {
-                return Err(UplcError::FlatDecode(format!(
-                    "constant of type size {size} is not available in protocol \
-                     version {major_pv} (maximum {MAX_CONSTANT_UNI_SIZE} from \
-                     protocol version {VAN_ROSSEM_PV})"
-                )));
-            }
-        }
+    if DECODE_PV.with(|c| c.get()).is_some() {
+        check_constant_uni_size(uni_size(&type_tag))?;
     }
     decode_constant_value(r, &type_tag)
 }
@@ -275,8 +274,8 @@ pub fn encode_constant(w: &mut BitWriter, c: &Constant) -> FlatResult<()> {
 //
 // A single generic `UplcError::FlatDecode` covers all three sub-gates,
 // matching Haskell's own granularity: builtin-unavailability, the constr
-// field-count bound, and the constant-universe-header bound (both from
-// PV11, `maxBoundsByPV` in plutus 1.71.0.0; the header bound is checked
+// field-count bound, and the constant-universe-header bound (both at every
+// protocol version since plutus 1.72.0.0; the header bound is checked
 // again at decode time, see [`decode_constant_in_scope`]) all
 // surface as the same generic `CBORDeserialiseError (OtherReason msg)`
 // there too — only ledger-language-unavailability gets a typed
@@ -297,8 +296,8 @@ pub fn encode_constant(w: &mut BitWriter, c: &Constant) -> FlatResult<()> {
 ///    be `>= 1.1.0` (`decodeTerm`'s `plcVersion110` check). The *textual*
 ///    parser already enforces this (`syn/parser.rs`); this is the flat
 ///    (consensus) path's equivalent.
-/// 3. From protocol version 11 (`vanRossemPV`), a `Constr`'s FIELD COUNT is
-///    bounded at 1024 (`maxBoundsByPV`'s `mbConstr`). The tag is unbounded —
+/// 3. A `Constr`'s FIELD COUNT is
+///    bounded at 1024 (`maxConstrFields`). The tag is unbounded —
 ///    see [`MAX_CONSTR_FIELDS`].
 /// 4. The program's declared version is in `plcVersionsAvailableIn language
 ///    major_pv` (`mkTermToEvaluate`, see [`validate_plc_version_available`]).
@@ -515,19 +514,8 @@ fn validate_term_inner(
     match term {
         Term::Var(_) | Term::Error => Ok(()),
         Term::Const(c) => {
-            // van Rossem `mbHeader`: reject constants whose TYPE tree exceeds
-            // 32 (`checkConstant`/`defaultUniSize`). Unbounded before PV11.
-            if major_pv >= VAN_ROSSEM_PV {
-                let size = constant_uni_size(c);
-                if size > MAX_CONSTANT_UNI_SIZE {
-                    return Err(UplcError::FlatDecode(format!(
-                        "constant of type size {size} is not available in protocol \
-                         version {major_pv} (maximum {MAX_CONSTANT_UNI_SIZE} from \
-                         protocol version {VAN_ROSSEM_PV})"
-                    )));
-                }
-            }
-            Ok(())
+            // `checkConstant`/`defaultUniSize`.
+            check_constant_uni_size(constant_uni_size(c))
         }
         Term::Lam(body) | Term::Delay(body) | Term::Force(body) => {
             validate_term_depth(body, language, major_pv, version_1_1_0_or_later, depth + 1)
@@ -548,7 +536,7 @@ fn validate_term_inner(
                 )))
             }
         }
-        // NB: the `Constr` tag is deliberately ignored — `maxBoundsByPV` bounds
+        // NB: the `Constr` tag is deliberately ignored — `checkConstr` bounds
         // the field count only (see `MAX_CONSTR_FIELDS`).
         Term::Constr { tag: _, args } => {
             if !version_1_1_0_or_later {
@@ -556,11 +544,9 @@ fn validate_term_inner(
                     "'constr' is not allowed before version 1.1.0".into(),
                 ));
             }
-            if major_pv >= VAN_ROSSEM_PV && args.len() > MAX_CONSTR_FIELDS {
+            if args.len() > MAX_CONSTR_FIELDS {
                 return Err(UplcError::FlatDecode(format!(
-                    "constr with {} fields is not available in protocol version \
-                     {major_pv} (maximum {MAX_CONSTR_FIELDS} from protocol version \
-                     {VAN_ROSSEM_PV})",
+                    "constr with {} fields exceeds the maximum of {MAX_CONSTR_FIELDS}",
                     args.len()
                 )));
             }
@@ -789,8 +775,8 @@ fn encode_term_list(w: &mut BitWriter, terms: &[Rc<Term>], depth: usize) -> Flat
 /// `Pair(a,b)` = `Apply(Apply(ProtoPair, a), b)` ⇒ `1 + (1 + 1 + size(a)) + size(b)`.
 /// `Array` is encoded as `Apply(ProtoArray, a)`, so it matches `List`.
 pub fn uni_size(tag: &TypeTag) -> usize {
-    // Iterative: below PV11 a constant's type can be as deep as the script
-    // allows, so one native stack frame per level is not safe.
+    // Iterative: the bound is checked with this, so the type can still be as
+    // deep as the script allows, and one native stack frame per level is not safe.
     let mut size = 0usize;
     let mut pending: Vec<&TypeTag> = vec![tag];
     while let Some(t) = pending.pop() {
@@ -893,13 +879,9 @@ fn decode_type_tag(r: &mut BitReader<'_>) -> FlatResult<TypeTag> {
 /// ```
 ///
 /// reads the whole list with no limit, and the only bound on the resulting type
-/// is `checkConstant` (`defaultUniSize uni <= mbHeader`, `SerialisedScript.hs`
-/// L205-211), where `maxBoundsByPV` (`Versions.hs` L397-402) is `maxBound`
-/// below van Rossem (PV11) and `32` from it. That bound is applied after the
-/// decode, by [`validate_term_depth`], for PV >= 11 only.
-///
-/// A fixed cap here (it was 64) refused, at every protocol version, a type
-/// that cardano-node accepts at PV7-10.
+/// is `checkConstant` (`defaultUniSize uni <= maxHeaderSize`,
+/// `SerialisedScript.hs`). That bound is applied to the finished type, by
+/// [`decode_constant_in_scope`], and again by [`validate_term_depth`].
 ///
 /// No resource bound is needed to keep this loop safe: each iteration consumes
 /// 5 bits (`1` + a 4-bit atom) and `read_bit`/`read_bits8` fail at the end of
@@ -1071,7 +1053,7 @@ fn apply_uni_nodes(it: &mut TypeInterner, func: UniNode, arg: UniNode) -> FlatRe
 ///
 /// The recursive form this replaces needed one native stack frame per nested
 /// type level, which is harmless under a 64-atom cap but not once the type is
-/// unbounded (below PV11 it can be as long as the transaction allows).
+/// unbounded, and the bound is applied only to the type this returns.
 ///
 /// Accepts exactly the lists the recursive parser accepted: one well-formed
 /// application tree and nothing else. A list with leftover atoms leaves more
@@ -1227,8 +1209,8 @@ fn constant_type_tag(c: &Constant) -> FlatResult<TypeTag> {
 }
 
 fn decode_constant_value(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Constant> {
-    // A list-of-list-of-... value recurses once per type level, and below PV11
-    // the type is not bounded, so grow the stack as `decode_term_depth` does.
+    // A list-of-list-of-... value recurses once per type level, and
+    // `decode_term` does not bound the type, so grow the stack as `decode_term_depth` does.
     stacker::maybe_grow(128 * 1024, 1024 * 1024, || {
         decode_constant_value_inner(r, tag)
     })
@@ -2322,7 +2304,7 @@ mod tests {
             .expect("case must be allowed at PLC 1.1.0");
     }
 
-    /// van Rossem (PV11) `mbConstr` bounds the FIELD COUNT, not the tag:
+    /// `maxConstrFields` bounds the FIELD COUNT, not the tag:
     /// `constrPred (length fields)` in `UntypedPlutusCore.Core.Instance.Flat.
     /// decodeTerm`. 1025 fields must be rejected.
     #[test]
@@ -2351,15 +2333,16 @@ mod tests {
             .expect("1024 fields is exactly at the boundary and must be accepted");
     }
 
-    /// Below PV11 `maxBoundsByPV` is unbounded, so a huge field count is legal.
+    /// The field-count bound holds before PV11 too.
     #[test]
-    fn validate_does_not_bound_constr_fields_before_pv11() {
+    fn validate_bounds_constr_fields_before_pv11() {
         let t = Term::Constr {
             tag: 0,
-            args: (0..2000).map(|_| Rc::new(Term::Error)).collect(),
+            args: (0..1025).map(|_| Rc::new(Term::Error)).collect(),
         };
-        validate_program_availability(&t, &ver(1, 1, 0), ScriptLanguage::PlutusV3, 10)
-            .expect("the constr field bound only applies from PV11");
+        let err = validate_program_availability(&t, &ver(1, 1, 0), ScriptLanguage::PlutusV3, 10)
+            .unwrap_err();
+        assert!(format!("{err:?}").contains("1025"), "{err:?}");
     }
 
     /// `uni_size` must equal Haskell `defaultUniSize`:
@@ -2434,15 +2417,14 @@ mod tests {
         }
     }
 
-    /// van Rossem `mbHeader = 32`: a constant whose type tree exceeds 32 is
-    /// rejected from PV11 and accepted below it (`maxBoundsByPV` is unbounded
-    /// pre-vanRossem).
+    /// `maxHeaderSize = 32`: a constant whose type tree exceeds 32 is rejected
+    /// at every protocol version.
     ///
     /// Note every `DefaultUni` type size is ODD — base types are 1, `List`
     /// adds 2, and `Pair` adds 3 to two odd operands — so 32 itself is
     /// unreachable and the effective boundary is "accept ≤ 31, reject ≥ 33".
     #[test]
-    fn validate_bounds_constant_uni_size_only_from_pv11() {
+    fn validate_bounds_constant_uni_size_at_every_pv() {
         use crate::term::{Constant, TypeTag as T};
 
         // size(list^n integer) = 2n + 1, so 15 levels = 31.
@@ -2458,15 +2440,19 @@ mod tests {
         });
         assert_eq!(uni_size(&too_big_type(&too_big)), 33);
 
-        let err =
-            validate_program_availability(&too_big, &ver(1, 0, 0), ScriptLanguage::PlutusV3, 11)
-                .unwrap_err();
-        assert!(
-            matches!(err, UplcError::FlatDecode(_)) && format!("{err:?}").contains("33"),
-            "PV11 must reject a constant whose type size is 33: {err:?}"
-        );
-        validate_program_availability(&too_big, &ver(1, 0, 0), ScriptLanguage::PlutusV3, 10)
-            .expect("below PV11 mbHeader is unbounded");
+        for pv in 9..=12 {
+            let err = validate_program_availability(
+                &too_big,
+                &ver(1, 0, 0),
+                ScriptLanguage::PlutusV3,
+                pv,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, UplcError::FlatDecode(_)) && format!("{err:?}").contains("33"),
+                "PV{pv} must reject a constant whose type size is 33: {err:?}"
+            );
+        }
 
         // One level shallower: List(list^14 integer) ⇒ 2 + 29 = 31 ≤ 32.
         let mut ok_elem = T::Integer;
@@ -2479,7 +2465,7 @@ mod tests {
         });
         assert_eq!(uni_size(&too_big_type(&ok)), 31);
         validate_program_availability(&ok, &ver(1, 0, 0), ScriptLanguage::PlutusV3, 11)
-            .expect("a constant type of size 31 is within mbHeader = 32");
+            .expect("a constant type of size 31 is within maxHeaderSize = 32");
     }
 
     /// Helper: the `TypeTag` of a `Term::Const`.
@@ -2508,7 +2494,7 @@ mod tests {
                     .unwrap_or_else(|e| {
                         panic!(
                             "constr tag {tag} at PV{pv} must be accepted — the tag is \
-                                never bounded by maxBoundsByPV; got {e:?}"
+                                never bounded; got {e:?}"
                         )
                     });
             }
@@ -2940,7 +2926,7 @@ mod tests {
     }
 
     /// `scriptCBORDecoder` gates these constants by NOTHING but the
-    /// `defaultUniSize <= mbHeader` bound: every ledger language at every
+    /// `defaultUniSize <= maxHeaderSize` bound: every ledger language at every
     /// protocol version from its introduction accepts them.
     #[test]
     fn array_and_value_constants_are_not_language_or_pv_gated() {
@@ -2972,7 +2958,7 @@ mod tests {
                 }
             }
         }
-        // The size bound still applies from PV11: array^16 integer has size 33.
+        // The size bound still applies: array^16 integer has size 33.
         let mut ty = TT::Integer;
         for _ in 0..15 {
             ty = TT::Array(std::rc::Rc::new(ty));
@@ -2982,12 +2968,15 @@ mod tests {
             elements: vec![].into(),
         });
         assert_eq!(uni_size(&too_big_type(&deep)), 33);
-        assert!(
-            validate_program_availability(&deep, &ver(1, 1, 0), ScriptLanguage::PlutusV3, 11)
-                .is_err()
-        );
-        validate_program_availability(&deep, &ver(1, 1, 0), ScriptLanguage::PlutusV3, 10)
-            .expect("mbHeader is unbounded below PV11");
+        for pv in [10, 11] {
+            assert!(validate_program_availability(
+                &deep,
+                &ver(1, 1, 0),
+                ScriptLanguage::PlutusV3,
+                pv
+            )
+            .is_err());
+        }
     }
 
     proptest::proptest! {

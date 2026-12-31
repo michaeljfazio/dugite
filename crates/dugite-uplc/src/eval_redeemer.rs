@@ -1049,9 +1049,8 @@ struct DecodeCache {
 /// - the programs in use outside the cache: one just decoded that is not counted
 ///   yet or is not kept, and one that was dropped while an evaluation uses it.
 struct ThreadCache {
-    /// Index 0: decoded with no constant-type bound (protocol versions below
-    /// 11); index 1: decoded with `mbHeader = 32` (PV >= 11), which refuses
-    /// some scripts the first accepts, so the two never share an entry.
+    /// Index 0: decoded at a protocol version below 11; index 1: from 11. Both
+    /// decode alike. The split lets the scripts of the old versions go first.
     classes: [DecodeCache; 2],
     /// This cache's part of the count. It is what the entries weigh, and past
     /// the budget also what is left of dropped entries that were heavier than
@@ -1242,10 +1241,9 @@ const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 /// A decode whose constants hold more than this many heap bytes (as
 /// [`crate::retained::retained_bytes`] measures them) is not kept.
 ///
-/// Before PV11 plutus bounds neither the size of a constant's type nor how
-/// deeply its values nest, so a few KiB of script can decode to hundreds of
-/// MiB of constants (`list (pair^d bool)` builds `n * d` nodes from about
-/// `20 d + 2 n` bits). The ledger keeps such a value no longer than the
+/// A script of a transaction's size can decode to tens of MiB of constants
+/// (`list (pair^d bool)` builds `n * (d + 1)` nodes from about `20 d + 2 n`
+/// bits, with `d` at most 7 under the bound on a constant's type). The ledger keeps such a value no longer than the
 /// transaction (`isValidPlutus v = isValidPlutusRunnable .
 /// decodePlutusRunnable v`, memoised only in the per-transaction
 /// `plutusScriptsCache` of `validateScriptsWellFormedTxOuts`); a cache that
@@ -1314,7 +1312,7 @@ const SCRIPT_DECODE_CACHE_SHARE: usize = 6 * 1024 * 1024;
 /// [`SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES`] is returned but not kept,
 /// and the caches of all threads together are bounded (see [`ThreadCache`]).
 fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoError> {
-    let class = usize::from(major_pv >= crate::flat::term::VAN_ROSSEM_PV);
+    let class = usize::from(major_pv >= crate::builtin::semantics::VAN_ROSSEM_PV);
     if let Some(prog) = SCRIPT_DECODE_CACHE.with(|c| c.borrow().get(class, bytes)) {
         return Ok(prog);
     }
@@ -1367,8 +1365,8 @@ fn decode_script_bytes_uncached(
 /// ```
 ///
 /// and `scriptCBORDecoder` (L195-239) runs `checkConstant` (type size
-/// `<= mbHeader`), `checkBuiltin` (`builtinsAvailableIn ll pv`) and
-/// `checkConstr` (`<= mbConstr`) inside the flat decoder, plus `decodeTerm`'s
+/// `<= maxHeaderSize`), `checkBuiltin` (`builtinsAvailableIn ll pv`) and
+/// `checkConstr` (`<= maxConstrFields`) inside the flat decoder, plus `decodeTerm`'s
 /// 1.1.0 gate for `constr`/`case`. All of that is
 /// [`crate::flat::term::validate_program_decoder_rules`].
 ///
@@ -1708,7 +1706,7 @@ mod tests {
     /// A list or array of `unit` is the cheapest shape per bit: one bit per
     /// element, a `Constant` in the vector for each. Only the per-element
     /// weight in `decode_elements` accounts for it, so this pins that a large
-    /// one is not retained (at PV10 and PV11: `list unit` is within `mbHeader`).
+    /// one is not retained (at PV10 and PV11).
     #[test]
     fn decode_cache_does_not_keep_a_large_all_unit_list_or_array() {
         for (what, wrapper) in [("list", [7u8, 5]), ("array", [7u8, 12])] {
@@ -1756,8 +1754,9 @@ mod tests {
     /// phase 1 has accepted the script.
     #[test]
     fn decode_cache_does_not_keep_a_script_that_decodes_to_far_more_than_its_size() {
-        // 21,000 nodes, about 2 MB of constants, from a script of about 600 bytes.
-        let bytes = list_of_bool_pairs(20, 1000);
+        // 24,000 nodes, about 2 MB of constants, from a script of about 770 bytes.
+        // A pair nested 7 deep is the deepest type within the bound of 32.
+        let bytes = list_of_bool_pairs(7, 3000);
         assert!(bytes.len() < 1024, "{} bytes", bytes.len());
         assert!(decode_script_bytes(&bytes, 10).is_ok(), "still decodes");
         assert!(
@@ -1865,11 +1864,19 @@ mod tests {
             tried.send(try_reserve().is_some()).unwrap();
             assert!(!wait_until_free_for(Duration::from_millis(10)), "taken");
             wait_until_free();
-            // Another test may take it again in between.
+            // Another test may take it again in between, also before the reservation.
             while !wait_until_free_for(Duration::MAX) {}
             freed.send(()).unwrap();
-            let again = try_reserve();
-            again.is_some()
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                if try_reserve().is_some() {
+                    return true;
+                }
+                if std::time::Instant::now() > deadline {
+                    return false;
+                }
+                wait_until_free_for(Duration::from_secs(1));
+            }
         });
         let got = result
             .recv_timeout(Duration::from_secs(60))
@@ -2577,7 +2584,8 @@ mod tests {
             term_only_script(15_700),
             term_only_script(3),
             list_of_bool_pairs(2, 50),
-            list_of_bool_pairs(20, 1000), // too large to keep
+            list_of_bool_pairs(7, 3000),  // too large to keep
+            list_of_bool_pairs(20, 1000), // its type is too large
             all_unit_sequence([7, 5], 100),
             vec![0xfe, 0xfe, 0xfe],
         ];
@@ -3551,12 +3559,11 @@ mod tests {
         }
     }
 
-    /// A constant whose type has more than 64 atoms is a well-formed, EVALUABLE
-    /// script below PV11 (`maxBoundsByPV` is `maxBound` there), through the
-    /// phase-2 entry point as well as the phase-1 one. From PV11 `mbHeader = 32`
-    /// refuses it at decode. `list^k integer` has `2k + 1` atoms.
+    /// The bound on a constant's type (`maxHeaderSize = 32`) holds on the phase-2
+    /// entry point at every protocol version. `list^k integer` has `2k + 1`
+    /// atoms: 31 (k = 15) is the largest accepted, 33 the smallest refused.
     #[test]
-    fn gated_evaluation_has_no_constant_type_bound_below_pv11() {
+    fn gated_evaluation_bounds_the_constant_type_at_every_pv() {
         use crate::term::TypeTag;
         let script = |k: usize| {
             let mut elem = TypeTag::Integer;
@@ -3577,31 +3584,22 @@ mod tests {
             plutus_v2: Some(vec![1; 332]),
             ..CostModels::default()
         };
-        for k in [31usize, 32, 100, 500] {
-            let at_pv10 = eval_script_bytes_gated(
-                &script(k),
-                ScriptLanguage::PlutusV2,
-                10,
-                &v2_models,
-                big_budget(),
-            );
-            assert!(at_pv10.is_ok(), "{} atoms at PV10: {at_pv10:?}", 2 * k + 1);
-        }
-        // PV11: 31 atoms (k = 15) is the largest accepted, 33 the smallest refused.
-        for (k, accepted) in [(15usize, true), (16, false), (100, false)] {
-            let at_pv11 = eval_script_bytes_gated(
-                &script(k),
-                ScriptLanguage::PlutusV2,
-                11,
-                &v2_models,
-                big_budget(),
-            );
-            assert_eq!(
-                at_pv11.is_ok(),
-                accepted,
-                "{} atoms at PV11: {at_pv11:?}",
-                2 * k + 1
-            );
+        for pv in [7, 10, 11, 12] {
+            for (k, accepted) in [(15usize, true), (16, false), (100, false), (500, false)] {
+                let outcome = eval_script_bytes_gated(
+                    &script(k),
+                    ScriptLanguage::PlutusV2,
+                    pv,
+                    &v2_models,
+                    big_budget(),
+                );
+                assert_eq!(
+                    outcome.is_ok(),
+                    accepted,
+                    "{} atoms at PV{pv}: {outcome:?}",
+                    2 * k + 1
+                );
+            }
         }
     }
 

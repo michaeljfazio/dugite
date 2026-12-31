@@ -680,11 +680,11 @@ fn the_builtins_of_version_12_are_well_formed_from_version_12() {
     run_cases(cases, 700);
 }
 
-/// `mbHeader`: from PV11 a constant whose type tree exceeds 32 is refused;
-/// before PV11 it is unbounded. `mbConstr`: from PV11 a `constr` with more than
-/// 1024 fields is refused.
+/// `maxHeaderSize`: a constant whose type tree exceeds 32 is refused.
+/// `maxConstrFields`: a `constr` with more than 1024 fields is refused. Both
+/// hold before PV11 too (plutus 1.72.0.0, so cardano-node 12.0.1).
 #[test]
-fn pv11_size_bounds_apply_from_pv11_only() {
+fn size_bounds_apply_before_and_from_pv11() {
     let big_constant = cbor_of((1, 0, 0), validator(constant_of_type_size_33()));
     let wide_constr = cbor_of((1, 1, 0), validator(constr_with_fields(1025)));
     let max_constr = cbor_of((1, 1, 0), validator(constr_with_fields(1024)));
@@ -695,7 +695,7 @@ fn pv11_size_bounds_apply_from_pv11_only() {
                 lang: 3,
                 pv: 10,
                 script: big_constant.clone(),
-                well_formed: true,
+                well_formed: false,
             },
             Case {
                 name: "V3 constant of type size 33 at PV11",
@@ -709,7 +709,7 @@ fn pv11_size_bounds_apply_from_pv11_only() {
                 lang: 3,
                 pv: 10,
                 script: wide_constr.clone(),
-                well_formed: true,
+                well_formed: false,
             },
             Case {
                 name: "V3 constr with 1025 fields at PV11",
@@ -730,37 +730,24 @@ fn pv11_size_bounds_apply_from_pv11_only() {
     );
 }
 
-/// `checkConstant` has no bound below PV11 (`maxBoundsByPV` is `maxBound`
-/// there), so a constant whose type has any number of atoms is well-formed at
-/// PV10 for every language. A fixed decoder cap of 64 atoms used to refuse 65
-/// and above. From PV11 the bound is `defaultUniSize <= 32`; type sizes are
-/// odd, so 31 is the largest accepted and 33 the smallest refused.
+/// `checkConstant` bounds a constant's type at `defaultUniSize <= 32` for every
+/// language at every protocol version; type sizes are odd, so 31 is the largest
+/// accepted and 33 the smallest refused.
 #[test]
-fn constant_type_atom_count_is_unbounded_below_pv11() {
-    let script =
-        |atoms: usize, v: (u64, u64, u64)| cbor_of(v, validator(constant_of_type_atoms(atoms)));
+fn constant_type_atom_count_is_bounded_at_every_pv() {
     let mut cases = Vec::new();
-    for (lang, v) in [(2u8, (1, 0, 0)), (3u8, (1, 0, 0))] {
-        for atoms in [63usize, 65, 201, 1001, 24001] {
+    for (lang, pv) in [(2u8, 10u64), (3, 10), (3, 11)] {
+        for atoms in [31usize, 33, 65, 201, 24001] {
             cases.push(Case {
                 name: Box::leak(
-                    format!("V{lang} {atoms}-atom constant type at PV10").into_boxed_str(),
+                    format!("V{lang} {atoms}-atom constant type at PV{pv}").into_boxed_str(),
                 ),
                 lang,
-                pv: 10,
-                script: script(atoms, v),
-                well_formed: true,
+                pv,
+                script: cbor_of((1, 0, 0), validator(constant_of_type_atoms(atoms))),
+                well_formed: atoms <= 32,
             });
         }
-    }
-    for atoms in [31usize, 33, 65, 201, 24001] {
-        cases.push(Case {
-            name: Box::leak(format!("V3 {atoms}-atom constant type at PV11").into_boxed_str()),
-            lang: 3,
-            pv: 11,
-            script: script(atoms, (1, 0, 0)),
-            well_formed: atoms <= 32,
-        });
     }
     run_cases(cases, 300);
 }
@@ -1193,38 +1180,25 @@ mod witness {
     }
 
     /// An EXECUTED witness script (the redeemer runs it in phase 2 at block
-    /// apply) whose constant type has more than 64 atoms: well-formed at PV10,
-    /// and refused from PV11 where `mbHeader = 32` applies.
+    /// apply): the bound on a constant's type holds before PV11 and from it.
     #[test]
-    fn v2_witness_script_with_a_large_constant_type_is_unbounded_below_pv11() {
+    fn v2_witness_script_with_a_large_constant_type_is_refused_at_every_pv() {
         let script = |atoms: usize| cbor_of((1, 0, 0), validator(constant_of_type_atoms(atoms)));
         let mut f = Vec::new();
-        for (i, atoms) in [63usize, 65, 201].into_iter().enumerate() {
-            f.extend(failures(
-                &format!("V2 witness, {atoms}-atom constant type at PV10"),
-                10,
-                2,
-                &script(atoms),
-                true,
-                10 + i as u64,
-            ));
+        let mut seed = 10;
+        for pv in [10, 11] {
+            for (atoms, accepted) in [(31usize, true), (33, false), (65, false), (201, false)] {
+                f.extend(failures(
+                    &format!("V2 witness, {atoms}-atom constant type at PV{pv}"),
+                    pv,
+                    2,
+                    &script(atoms),
+                    accepted,
+                    seed,
+                ));
+                seed += 1;
+            }
         }
-        f.extend(failures(
-            "V2 witness, 31 atoms at PV11",
-            11,
-            2,
-            &script(31),
-            true,
-            20,
-        ));
-        f.extend(failures(
-            "V2 witness, 65 atoms at PV11",
-            11,
-            2,
-            &script(65),
-            false,
-            21,
-        ));
         assert!(f.is_empty(), "{}", f.join("\n"));
     }
 

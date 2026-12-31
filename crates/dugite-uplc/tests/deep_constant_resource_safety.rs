@@ -1,11 +1,12 @@
 //! Resource safety of constants as deep as a transaction can carry.
 //!
-//! Below protocol version 11 plutus bounds neither the size of a constant's
-//! type nor how deeply list and pair values nest (`maxBoundsByPV`), so a
-//! script that cardano-node accepts can hold a constant tens of thousands of
-//! levels deep. dugite must decode, validate, evaluate, clone, compare, print
-//! and drop it without overflowing a thread's stack and in linear time, on
-//! the smallest stack the node runs script work on.
+//! Plutus refuses a script with a constant type larger than 32 at every
+//! protocol version, so no accepted script holds such a constant. But bytes
+//! with one can be sent to a node, and the plain decoder ([`Program::from_cbor`],
+//! which has no bound) and the machine take them. dugite must refuse them on
+//! the node's paths, and otherwise decode, evaluate, clone, compare, print and
+//! drop them, without overflowing a thread's stack and in linear time, on the
+//! smallest stack the node runs script work on.
 //!
 //! The depths come from the largest script a transaction can carry. The block
 //! body (mainnet `maxBlockBodySize`, 90,112 bytes) bounds what one block can
@@ -20,12 +21,15 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use dugite_uplc::builtin::semantics::{CaserBuiltin, SemanticsVariant};
 use dugite_uplc::cost_models::CostModels;
 use dugite_uplc::eval_redeemer::{eval_script_bytes_gated, validate_script_well_formed};
+use dugite_uplc::machine::cost::BudgetTracker;
+use dugite_uplc::machine::step::evaluate_with_budget;
 use dugite_uplc::machine::ExBudget;
 use dugite_uplc::redeemer_resolve::ScriptLanguage;
 use dugite_uplc::term::{BuiltinId, ConstList, TypeTag};
-use dugite_uplc::{Constant, Program, Term};
+use dugite_uplc::{Constant, Program, Term, UplcError};
 
 /// Mainnet `maxBlockBodySize`: the outer bound on any script (a transaction
 /// is limited further, by `maxTxSize` of 16,384 bytes).
@@ -173,19 +177,39 @@ fn big_budget() -> ExBudget {
     }
 }
 
+/// Decode with no type bound and run the machine as at PV10. The gated entry
+/// points refuse these scripts.
+fn run_without_the_bound(bytes: &[u8]) -> Result<(), UplcError> {
+    let program = Program::from_cbor(bytes).expect("decode");
+    let caser = CaserBuiltin::for_program(10, &program.version);
+    let mut tracker = BudgetTracker::new_counting();
+    evaluate_with_budget(program.term, &mut tracker, None, SemanticsVariant::B, caser).map(|_| ())
+}
+
 /// Everything the node does with a decoded script, in the order it does it:
-/// phase-1 well-formedness at PV10 (accepted) and PV11 (refused: far over the
-/// size bound), a plain decode, clone, compare, bounded print, phase-2
-/// evaluation at PV10, and drops, all within [`HANG_GUARD`].
+/// phase-1 well-formedness and phase 2 at PV10 and PV11 (refused: far over the
+/// size bound), a plain decode, clone, compare, bounded print, a run of the
+/// machine without the bound, and drops, all within [`HANG_GUARD`].
 fn exercise_script(bytes: Vec<u8>, what: &'static str) {
     let elapsed = run_on_stack_within(node_stack(), what, move || {
         let start = Instant::now();
-        validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, 10)
-            .unwrap_or_else(|e| panic!("{what}: phase 1 at PV10 must accept: {e:?}"));
-        assert!(
-            validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, 11).is_err(),
-            "{what}: phase 1 at PV11 must refuse a type this large"
-        );
+        for pv in [10, 11] {
+            assert!(
+                validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, pv).is_err(),
+                "{what}: phase 1 at PV{pv} must refuse a type this large"
+            );
+            assert!(
+                eval_script_bytes_gated(
+                    &bytes,
+                    ScriptLanguage::PlutusV2,
+                    pv,
+                    &v2_models(),
+                    big_budget(),
+                )
+                .is_err(),
+                "{what}: phase 2 at PV{pv} must refuse a type this large"
+            );
+        }
         let program = Program::from_cbor(&bytes).expect("decode");
         let copy = program.clone();
         assert!(
@@ -209,14 +233,8 @@ fn exercise_script(bytes: Vec<u8>, what: &'static str) {
         );
         drop(copy);
         drop(program);
-        let outcome = eval_script_bytes_gated(
-            &bytes,
-            ScriptLanguage::PlutusV2,
-            10,
-            &v2_models(),
-            big_budget(),
-        );
-        assert!(outcome.is_ok(), "{what}: phase 2 at PV10: {outcome:?}");
+        let outcome = run_without_the_bound(&bytes);
+        assert!(outcome.is_ok(), "{what}: the machine: {outcome:?}");
         drop(outcome);
         start.elapsed()
     });
@@ -301,13 +319,7 @@ fn mkcons_on_deep_types_is_safe_and_not_charged_per_depth() {
     // CPU burners.
     let started = Instant::now();
     run_on_stack_within(node_stack(), "300 matching mkCons", move || {
-        let out = eval_script_bytes_gated(
-            &matching,
-            ScriptLanguage::PlutusV2,
-            10,
-            &v2_models(),
-            big_budget(),
-        );
+        let out = run_without_the_bound(&matching);
         assert!(out.is_ok(), "300 matching conses: {out:?}");
     });
     eprintln!(
@@ -329,13 +341,7 @@ fn mkcons_on_deep_types_is_safe_and_not_charged_per_depth() {
         cons(Term::Const(head), Term::Const(list_of()))
     });
     run_on_stack(node_stack(), move || {
-        let out = eval_script_bytes_gated(
-            &mismatching,
-            ScriptLanguage::PlutusV2,
-            10,
-            &v2_models(),
-            big_budget(),
-        );
+        let out = run_without_the_bound(&mismatching);
         let err = format!("{:?}", out.expect_err("the types disagree"));
         assert!(
             err.len() < 100_000,

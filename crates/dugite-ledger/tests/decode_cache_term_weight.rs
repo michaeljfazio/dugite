@@ -151,8 +151,8 @@ fn unit_list_script(n: usize) -> Vec<u8> {
 }
 
 /// `(program 1.0.0 (con (list^16 integer) []))`: a constant whose type has 33
-/// atoms. Well-formed below PV11, malformed from PV11 (plutus
-/// `checkConstant`, `mbHeader = 32`).
+/// atoms, one step over the bound of plutus (`checkConstant`,
+/// `maxHeaderSize = 32`).
 fn type_of_33_atoms_script() -> Vec<u8> {
     let mut w = program_header();
     for _ in 0..16 {
@@ -262,8 +262,8 @@ fn verdict(tx: &Transaction, pv: u64) -> Result<(), Vec<String>> {
 const TERM_ONLY_LEAVES: usize = 15_700;
 
 /// `(program 1.0.0 (con (list^k integer) []))`: one empty list of a type `k`
-/// levels deep, ten bits of script per level. Below PV11 the type is
-/// unbounded; from PV11 it is malformed (more than 32 atoms).
+/// levels deep, ten bits of script per level. The script is
+/// malformed (more than 32 atoms), but the decoder without the bound takes it.
 fn deep_type_script(k: usize) -> Vec<u8> {
     let mut w = program_header();
     for _ in 0..k {
@@ -373,7 +373,7 @@ const SHAPES: [Shape; 9] = [
     }),
 ];
 
-/// Is the script well-formed at `pv`? (The deep type is not from PV11.)
+/// Is the script well-formed at `pv`? (The deep type never is.)
 fn well_formed(script: &[u8], pv: u64) -> bool {
     dugite_uplc::eval_redeemer::validate_script_well_formed(
         script,
@@ -383,7 +383,7 @@ fn well_formed(script: &[u8], pv: u64) -> bool {
     .is_ok()
 }
 
-/// For one script of each shape, at PV10 and PV11: the heap its decoded
+/// For one script of each shape: the heap its decoded
 /// program holds (counting allocator) against the weight the cache charges it
 /// (`retained_bytes`). The weight must not fall short of the heap, and must
 /// not overstate it more than twice (big integer digits are rounded up to a
@@ -391,41 +391,34 @@ fn well_formed(script: &[u8], pv: u64) -> bool {
 #[test]
 fn the_weight_of_each_shape_is_the_heap_it_holds() {
     for (name, make) in SHAPES {
-        for pv in [10u64, 11] {
-            let script = make(0);
-            let len = script.len();
-            assert!(len <= 16_000, "{name}: {len} bytes");
-            let ((live, weight), _) = on_fresh_thread(move || {
-                let before = CURRENT.get();
-                let Ok(program) = Program::from_cbor_for_pv(&script, Some(pv as u32)) else {
-                    return (0, None);
-                };
-                let live = (CURRENT.get() - before) as usize;
-                let weight = retained_bytes(&program.term);
-                (live, Some(weight))
-            });
-            let Some(weight) = weight else {
-                eprintln!("{name} PV{pv}: {len} B of script, refused by the decoder");
-                continue;
-            };
-            let ratio = weight.total() as f64 / live as f64;
-            eprintln!(
-                "{name} PV{pv}: {len} B of script holds {live} B ({}x its size); weighed {} B \
+        let script = make(0);
+        let len = script.len();
+        assert!(len <= 16_000, "{name}: {len} bytes");
+        let ((live, weight), _) = on_fresh_thread(move || {
+            let before = CURRENT.get();
+            // Without the bound, so that the deep type is weighed too.
+            let program = Program::from_cbor(&script).expect("every shape decodes");
+            let live = (CURRENT.get() - before) as usize;
+            let weight = retained_bytes(&program.term);
+            (live, weight)
+        });
+        let ratio = weight.total() as f64 / live as f64;
+        eprintln!(
+            "{name}: {len} B of script holds {live} B ({}x its size); weighed {} B \
                  (terms {}, constants {}); weight/live {ratio:.3}",
-                live / len,
-                weight.total(),
-                weight.term_bytes,
-                weight.constant_bytes
-            );
-            // A few bytes of slack: the first decode on a thread also sets up
-            // that thread's decoder state (tens of bytes).
-            assert!(
-                weight.total() + 1024 >= live,
-                "{name} PV{pv}: weighed {} B but holds {live} B",
-                weight.total()
-            );
-            assert!(ratio <= 2.0, "{name} PV{pv}: weight/live {ratio:.3}");
-        }
+            live / len,
+            weight.total(),
+            weight.term_bytes,
+            weight.constant_bytes
+        );
+        // A few bytes of slack: the first decode on a thread also sets up
+        // that thread's decoder state (tens of bytes).
+        assert!(
+            weight.total() + 1024 >= live,
+            "{name}: weighed {} B but holds {live} B",
+            weight.total()
+        );
+        assert!(ratio <= 2.0, "{name}: weight/live {ratio:.3}");
     }
 }
 
@@ -441,15 +434,11 @@ fn rejected_txs_leave_at_most_one_class_budget(shape: usize) {
         let ((n, decoded, len), live) = on_fresh_thread(move || {
             let first = make(0);
             let len = first.len();
-            let weigh = |pv: u64| {
-                Program::from_cbor_for_pv(&first, Some(pv as u32))
-                    .ok()
-                    .map(|p| retained_bytes(&p.term).total())
-            };
-            // PV11 refuses the deep type; PV10 says what decoding it holds.
-            let held = weigh(pv)
-                .or_else(|| weigh(10))
-                .expect("every shape decodes at PV10");
+            // The deep type is refused; the decoder without the bound says what
+            // it would hold.
+            let held = Program::from_cbor(&first)
+                .map(|p| retained_bytes(&p.term).total())
+                .expect("every shape decodes");
             drop(first);
             // Enough to hold over two class budgets were they all kept.
             let n = (2 * CLASS_BUDGET + CLASS_BUDGET / 4)
@@ -575,13 +564,9 @@ fn the_decode_cache_changes_no_verdict_at_pv_9_to_12() {
         }
         eprintln!("{name}: malformed by PV {by_pv:?}");
         // The verdicts are the ones plutus gives, not merely self-consistent.
-        let expect_malformed = |pv: u64| match name {
-            "not flat" => true,
-            "type of 33 atoms" | "deep type" => pv >= 11,
-            _ => false,
-        };
+        let expect_malformed = matches!(name, "not flat" | "type of 33 atoms" | "deep type");
         for (pv, malformed) in by_pv {
-            assert_eq!(malformed, expect_malformed(pv), "{name} at PV{pv}");
+            assert_eq!(malformed, expect_malformed, "{name} at PV{pv}");
         }
     }
 }

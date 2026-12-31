@@ -1,7 +1,7 @@
 //! The flat decoder's work is linear in the depth of a constant.
 //!
-//! Below protocol version 11 a constant's type and value can nest as deep as a
-//! transaction allows (see `tests/deep_constant_resource_safety.rs`). Decoding one must cost
+//! For the decoder without the bound on types ([`Program::from_cbor`]) a constant's type and
+//! value can nest as deep as a transaction allows (see `tests/deep_constant_resource_safety.rs`). Decoding one must cost
 //! a fixed amount per level. The work is counted, not timed, on the decoding thread, so host
 //! load does not change it. Two tallies are kept:
 //!
