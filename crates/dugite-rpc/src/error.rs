@@ -53,6 +53,11 @@ pub enum RpcError {
     #[error("cancelled")]
     Cancelled,
 
+    /// The node cannot answer now, but may in a moment: its ledger is being moved to another
+    /// chain, or it is stopping.
+    #[error("unavailable: {0}")]
+    Unavailable(String),
+
     /// Catch-all for unexpected node-internal failures. Service code
     /// should NOT construct this for known-rejection scenarios — prefer
     /// a specific variant so clients can react.
@@ -77,6 +82,7 @@ impl From<RpcError> for Status {
                 Status::failed_precondition(msg)
             }
             RpcError::Cancelled => Status::cancelled("client cancelled"),
+            RpcError::Unavailable(msg) => Status::unavailable(msg),
             RpcError::Internal(msg) => Status::internal(msg),
         }
     }
@@ -99,6 +105,7 @@ mod tests {
             ),
             (RpcError::TxRejected("x".into()), Code::FailedPrecondition),
             (RpcError::Cancelled, Code::Cancelled),
+            (RpcError::Unavailable("x".into()), Code::Unavailable),
             (RpcError::Internal("x".into()), Code::Internal),
         ];
         for (err, expected) in cases {

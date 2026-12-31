@@ -1905,7 +1905,7 @@ pub struct Node {
     /// after the switch, and Haskell's mempool never sees that point. A submitter judges
     /// its tx against the ledger as it is on the way, and against the old pool.
     /// Nor does a local client acquire a point on the way (`local_state`).
-    switching_fork: Arc<std::sync::atomic::AtomicBool>,
+    switching_fork: local_state::ForkSwitch,
 
     /// The blocks that came after a gap between the store and the ledger.
     over_the_gap: ledger_ahead::OverTheGap,
@@ -4057,7 +4057,7 @@ impl Node {
         qh.set_max_running_queries(args.config.max_n2c_connections);
         let query_handler = Arc::new(RwLock::new(qh));
         let volatile_wal_sync_at_tip = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let switching_fork = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let switching_fork = local_state::ForkSwitch::default();
 
         // Load block producer credentials if key paths are provided.
         // If ANY block production flag is set, ALL three must be present — a partial
@@ -4337,7 +4337,11 @@ impl Node {
             Arc::new(m)
         };
         let local_states = Arc::new(local_state::LocalStates::new(
-            ledger_state.clone(),
+            local_state::SettledLedger::new(
+                ledger_state.clone(),
+                switching_fork.clone(),
+                ledger_halt.subscribe(),
+            ),
             ledger_seq.clone(),
             era_history.clone(),
             chain_db.clone(),
@@ -4349,8 +4353,6 @@ impl Node {
                 consensus_security_param,
             ),
             volatile_wal_sync_at_tip.clone(),
-            switching_fork.clone(),
-            ledger_halt.subscribe(),
             node_metrics.clone(),
         ));
 
@@ -4663,11 +4665,16 @@ impl Node {
         // genesis only while the ImmutableDB is empty.
     }
 
+    /// The ledger for the readers of the node's other tasks.
+    pub(crate) fn settled_ledger(&self) -> local_state::SettledLedger {
+        let (switching, halt) = (self.switching_fork.clone(), self.ledger_halt.subscribe());
+        local_state::SettledLedger::new(self.ledger_state.clone(), switching, halt)
+    }
+
     /// The part of [`Self::publish_ledger_view`] that the header check reads. Returns whether
     /// it was published.
     pub(crate) fn publish_header_states(&self, ls: &LedgerState) -> bool {
-        let switching = &self.switching_fork;
-        if switching.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.switching_fork.is_under_way() {
             self.header_shadow.hold(ls);
             return false;
         }
@@ -6477,7 +6484,7 @@ impl Node {
         if let Some(rpc_cfg) = self.rpc_config.clone() {
             let adapter = Arc::new(crate::rpc_adapter::NodeRpcAdapter::new(
                 self.chain_db.clone(),
-                self.ledger_state.clone(),
+                self.settled_ledger(),
                 self.mempool.clone(),
                 n2c_tx_validator.clone() as Arc<dyn dugite_network::TxValidator>,
                 n2c_slot_config,
@@ -9696,8 +9703,7 @@ impl Node {
         };
         let mut replay = None;
         // Cleared below: nothing returns from this function in between.
-        self.switching_fork
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.switching_fork.begin();
         let mut outcome = self
             .apply_fork_switch_plan_once(
                 intersection_hash,
@@ -9770,8 +9776,7 @@ impl Node {
         // Before the flag is cleared: while catching up, a state made up to 30 s ago is given
         // to local clients, and one from before the switch is of the abandoned chain.
         self.local_states.forget().await;
-        self.switching_fork
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        self.switching_fork.end();
         if let Some(replay) = replay {
             self.follow_fork_switch(replay).await;
         }

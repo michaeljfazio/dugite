@@ -146,8 +146,8 @@ impl LedgerContext for DemoContext {
             reason: "demo server does not accept submissions".into(),
         }
     }
-    async fn eval_tx(&self, _: u16, _: &[u8]) -> EvalOutcome {
-        EvalOutcome {
+    async fn eval_tx(&self, _: u16, _: &[u8]) -> Result<EvalOutcome, RpcError> {
+        Ok(EvalOutcome {
             fee: 200_000,
             error: None,
             redeemers: vec![dugite_rpc::RedeemerReport {
@@ -157,7 +157,7 @@ impl LedgerContext for DemoContext {
                 logs: vec!["demo trace line".into()],
                 error: None,
             }],
-        }
+        })
     }
     async fn mempool_snapshot(&self) -> Result<Vec<RawTx>, RpcError> {
         Ok(Vec::new())

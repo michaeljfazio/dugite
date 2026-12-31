@@ -279,7 +279,7 @@ updated, or vice versa) are caught by code review against the diff.
 * `WatchTx` is **chain-sourced**, matching the proto's own "stream
   transactions from the chain" comment (`SubmitService.WatchMempool` is
   the pre-confirmation counterpart). It subscribes to the same
-  `TipFeed`/`TipRollback` broadcast `FollowTip` uses: each applied block
+  `TipFeed` that `FollowTip` uses, which follows the validated chain: each applied block
   yields one `apply` `WatchTxResponse` per matching tx (with
   `AnyChainTx.block` populated) or a single `idle` if the block matched
   nothing, and a rolled-back block replays its cached matches as `undo`,

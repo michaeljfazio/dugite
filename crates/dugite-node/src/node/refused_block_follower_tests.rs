@@ -184,7 +184,7 @@ fn rpc_of(node: &super::Node) -> crate::rpc_adapter::NodeRpcAdapter {
     let slots = validator.slot_config;
     crate::rpc_adapter::NodeRpcAdapter::new(
         node.chain_db.clone(),
-        node.ledger_state.clone(),
+        node.settled_ledger(),
         node.mempool.clone(),
         validator,
         slots,

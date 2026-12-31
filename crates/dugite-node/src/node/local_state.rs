@@ -166,10 +166,203 @@ struct Given {
     state: Weak<NodeStateSnapshot>,
 }
 
+/// Whether a fork switch is under way (`Node::switching_fork`), for whoever has to wait for its
+/// end.
+#[derive(Clone, Default)]
+pub(crate) struct ForkSwitch {
+    under_way: Arc<watch::Sender<bool>>,
+    /// Whether the log says that clients wait for this switch.
+    said: Arc<AtomicBool>,
+}
+
+impl ForkSwitch {
+    pub(crate) fn begin(&self) {
+        self.said.store(false, Ordering::SeqCst);
+        self.under_way.send_replace(true);
+    }
+
+    pub(crate) fn end(&self) {
+        self.under_way.send_replace(false);
+    }
+
+    pub(crate) fn is_under_way(&self) -> bool {
+        *self.under_way.borrow()
+    }
+
+    async fn ended(&self) {
+        // The sender is `self`.
+        let _ = self.under_way.subscribe().wait_for(|on| !on).await;
+    }
+
+    /// One line for each switch, however many clients wait.
+    fn say_that_clients_wait(&self, reader: &str) {
+        if !self.said.swap(true, Ordering::SeqCst) {
+            warn!(
+                "{reader}: clients wait for the ledger, which is on its way to another fork. \
+                 Each is refused after {} s",
+                COHERENCE_WAIT.as_secs()
+            );
+        }
+    }
+}
+
+/// The ledger, for whoever reads it from outside the run loop.
+///
+/// cardano-node changes its chain and its ledger in one step, after it has validated the new
+/// chain (`switchTo`), so its readers never find a ledger on its way. They wait here until ours
+/// has arrived.
+#[derive(Clone)]
+pub(crate) struct SettledLedger {
+    ledger: Arc<RwLock<LedgerState>>,
+    switching_fork: ForkSwitch,
+    /// `Node::ledger_halt`: the node is stopping, on a ledger that may be no chain's.
+    halt: watch::Receiver<Option<String>>,
+}
+
+impl SettledLedger {
+    pub(crate) fn new(
+        ledger: Arc<RwLock<LedgerState>>,
+        switching_fork: ForkSwitch,
+        halt: watch::Receiver<Option<String>>,
+    ) -> Self {
+        SettledLedger {
+            ledger,
+            switching_fork,
+            halt,
+        }
+    }
+
+    /// The ledger of a test without a node.
+    #[cfg(test)]
+    pub(crate) fn alone(ledger: Arc<RwLock<LedgerState>>) -> Self {
+        Self::new(ledger, ForkSwitch::default(), watch::channel(None).1)
+    }
+
+    /// The ledger, locked, for `reader`, or why it cannot be had.
+    pub(crate) async fn lock(
+        &self,
+        reader: &'static str,
+    ) -> Result<OwnedRwLockReadGuard<LedgerState>, String> {
+        self.lock_with(reader, Instant::now(), None).await
+    }
+
+    /// The ledger, locked, at a moment where it is at a block of the node's chain.
+    ///
+    /// Not so during a fork switch, and not while the `LedgerSeq` in `window` is at another
+    /// block (see [`COHERENCE_WAIT`]) or, if its second part says so, is short of blocks. The
+    /// lock is released between the looks. A switch is under way before it first locks the
+    /// ledger for writing, so a ledger seen here without one is not on its way.
+    ///
+    /// On a node that halts the ledger may stay between two blocks of the chain for good, so
+    /// the reader is refused at once. A switch that halts does so before it clears the flag:
+    /// hence the order of the two looks.
+    async fn lock_with(
+        &self,
+        reader: &'static str,
+        started: Instant,
+        window: Option<(&RwLock<LedgerSeq>, bool)>,
+    ) -> Result<OwnedRwLockReadGuard<LedgerState>, String> {
+        let mut said = false;
+        loop {
+            if !self.no_switch(reader, started).await {
+                return Err(self.not_at_a_block());
+            }
+            let ledger = Arc::clone(&self.ledger).read_owned().await;
+            let switching = self.switching_fork.is_under_way();
+            if self.halt.borrow().is_some() {
+                return Err("no state to acquire: the node is stopping".to_string());
+            }
+            let at_one_block = !switching
+                && match window {
+                    None => true,
+                    Some((seq, whole)) => {
+                        let seq = seq.read().await;
+                        same_block(&ledger.tip.point, &seq.tip_point())
+                            && !(whole && seq.is_incoherent())
+                    }
+                };
+            if at_one_block {
+                if said {
+                    info!(
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "{reader}: the ledger is at the node's tip again"
+                    );
+                }
+                return Ok(ledger);
+            }
+            drop(ledger);
+            if switching {
+                continue;
+            }
+            // The two are moved one after the other, which takes a moment.
+            let waited = started.elapsed();
+            if waited >= COHERENCE_WAIT {
+                break;
+            }
+            if !said && waited >= Duration::from_secs(1) {
+                said = true;
+                warn!(
+                    "{reader}: a client waits for its state, the ledger is being moved to \
+                     another block"
+                );
+            }
+            tokio::time::sleep(if waited < Duration::from_millis(100) {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(50)
+            })
+            .await;
+        }
+        warn!(
+            waited_s = COHERENCE_WAIT.as_secs(),
+            "{reader}: the ledger did not arrive at a block of the node's chain; refusing to \
+             give a client a state from the way there"
+        );
+        Err(self.not_at_a_block())
+    }
+
+    fn not_at_a_block(&self) -> String {
+        format!(
+            "no state to acquire: the ledger was between two blocks for {} s; try again",
+            COHERENCE_WAIT.as_secs()
+        )
+    }
+
+    /// Wait until no fork switch is under way, or the node halts. False if a client that waits
+    /// since `started` has waited long enough.
+    async fn no_switch(&self, reader: &str, started: Instant) -> bool {
+        if !self.switching_fork.is_under_way() {
+            return true;
+        }
+        let halted = async {
+            // Without a node, in tests, nothing halts it.
+            if self.halt.clone().wait_for(Option::is_some).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        let say = async {
+            // A second. Most switches are shorter.
+            tokio::time::sleep(COHERENCE_WAIT / 30).await;
+            self.switching_fork.say_that_clients_wait(reader);
+            std::future::pending::<std::convert::Infallible>().await
+        };
+        tokio::select! {
+            biased;
+            () = self.switching_fork.ended() => true,
+            () = halted => true,
+            never = say => match never {},
+            () = tokio::time::sleep(COHERENCE_WAIT.saturating_sub(started.elapsed())) => {
+                self.switching_fork.say_that_clients_wait(reader);
+                false
+            }
+        }
+    }
+}
+
 /// Gives local clients the state of a block of the volatile window, mostly the node's tip, and
 /// builds it when there is none.
 pub(crate) struct LocalStates {
-    ledger: Arc<RwLock<LedgerState>>,
+    ledger: SettledLedger,
     ledger_seq: Arc<RwLock<LedgerSeq>>,
     era_history: Arc<RwLock<EraHistory>>,
     /// Asked for the immutable tip.
@@ -178,10 +371,6 @@ pub(crate) struct LocalStates {
     handler: Arc<RwLock<QueryHandler>>,
     constants: QueryConstants,
     at_tip: Arc<AtomicBool>,
-    /// `Node::switching_fork`.
-    switching_fork: Arc<AtomicBool>,
-    /// `Node::ledger_halt`: the node is stopping, on a ledger that may be no chain's.
-    halt: watch::Receiver<Option<String>>,
     metrics: Arc<NodeMetrics>,
     /// Advanced by [`Self::forget`].
     generation: AtomicU64,
@@ -204,15 +393,13 @@ pub(crate) struct LocalStates {
 impl LocalStates {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        ledger: Arc<RwLock<LedgerState>>,
+        ledger: SettledLedger,
         ledger_seq: Arc<RwLock<LedgerSeq>>,
         era_history: Arc<RwLock<EraHistory>>,
         chain_db: Arc<SharedChainDb>,
         handler: Arc<RwLock<QueryHandler>>,
         constants: QueryConstants,
         at_tip: Arc<AtomicBool>,
-        switching_fork: Arc<AtomicBool>,
-        halt: watch::Receiver<Option<String>>,
         metrics: Arc<NodeMetrics>,
     ) -> Self {
         LocalStates {
@@ -223,8 +410,6 @@ impl LocalStates {
             handler,
             constants,
             at_tip,
-            switching_fork,
-            halt,
             metrics,
             generation: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
@@ -406,15 +591,10 @@ impl LocalStates {
             .map_err(|e| failed_query(format!("the ledger state was not built: {e}")))
     }
 
-    /// The node is stopping because of its ledger or its database.
-    fn halted(&self) -> bool {
-        self.halt.borrow().is_some()
-    }
-
     /// Build the state of the ledger as it is now, whatever was built before.
     pub(crate) async fn rebuild(self: &Arc<Self>) {
         let last = Arc::clone(&self.last_build).lock_owned().await;
-        let ledger = Arc::clone(&self.ledger).read_owned().await;
+        let ledger = Arc::clone(&self.ledger.ledger).read_owned().await;
         if let Err(e) = self.build(ledger, last).await {
             if e.is_panic() {
                 std::panic::resume_unwind(e.into_panic());
@@ -422,16 +602,8 @@ impl LocalStates {
         }
     }
 
-    /// The ledger, locked, at a moment where it is at a block of the node's chain.
-    ///
-    /// Not so during a fork switch, and not while the `LedgerSeq` is at another block (see
-    /// [`COHERENCE_WAIT`]): the UTxO view of the acquired point needs both. The lock is
-    /// released between the looks. `switching_fork` is set before the switch first locks the
-    /// ledger for writing, so a ledger seen here with the flag clear is not on its way.
-    ///
-    /// On a node that halts the ledger may stay between two blocks of the chain for good, so
-    /// the client is refused at once. A switch that halts does so before it clears the flag:
-    /// hence the order of the two looks.
+    /// The ledger, locked, at a moment where the `LedgerSeq` is at the same block (see
+    /// [`SettledLedger::lock_with`]): the UTxO view of the acquired point needs both.
     ///
     /// With `window`, the deltas of the `LedgerSeq` must chain as well: an older state is
     /// rebuilt from them. The next re-anchor ends a time where they do not.
@@ -440,56 +612,9 @@ impl LocalStates {
         started: Instant,
         window: bool,
     ) -> Result<OwnedRwLockReadGuard<LedgerState>, String> {
-        let mut said = false;
-        loop {
-            let ledger = Arc::clone(&self.ledger).read_owned().await;
-            let switching = self.switching_fork.load(Ordering::SeqCst);
-            if self.halted() {
-                return Err(refused_query(
-                    "no state to acquire: the node is stopping".to_string(),
-                ));
-            }
-            let at_one_block = !switching && {
-                let seq = self.ledger_seq.read().await;
-                same_block(&ledger.tip.point, &seq.tip_point()) && !(window && seq.is_incoherent())
-            };
-            if at_one_block {
-                if said {
-                    info!(
-                        waited_ms = started.elapsed().as_millis() as u64,
-                        "Local state query: the ledger is at the node's tip again"
-                    );
-                }
-                return Ok(ledger);
-            }
-            drop(ledger);
-            let waited = started.elapsed();
-            if waited >= COHERENCE_WAIT {
-                break;
-            }
-            if !said && waited >= Duration::from_secs(1) {
-                said = true;
-                warn!(
-                    "Local state query: a client waits for its state, the ledger is being \
-                     moved to another block"
-                );
-            }
-            tokio::time::sleep(if waited < Duration::from_millis(100) {
-                Duration::from_millis(2)
-            } else {
-                Duration::from_millis(50)
-            })
-            .await;
-        }
-        warn!(
-            waited_s = COHERENCE_WAIT.as_secs(),
-            "Local state query: the ledger did not arrive at a block of the node's chain; \
-             refusing to give a client a state from the way there"
-        );
-        Err(refused_query(format!(
-            "no state to acquire: the ledger was between two blocks for {} s; try again",
-            COHERENCE_WAIT.as_secs()
-        )))
+        let window = Some((&*self.ledger_seq, window));
+        let ledger = self.ledger.lock_with("Local state query", started, window);
+        ledger.await.map_err(refused_query)
     }
 
     /// Copy the ledger, release it, and build its state on a blocking thread.

@@ -37,8 +37,10 @@ use dugite_rpc::{
 use dugite_serialization::decode::decode_block_minimal;
 use dugite_storage::chain_db::ChainDBError;
 use dugite_storage::{ChainDB, ChainUpdate, SharedChainDb, StoredBlock};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{watch, OwnedRwLockReadGuard, RwLock};
 use tracing::{debug, warn};
+
+use crate::node::local_state::SettledLedger;
 
 /// Convert an `EraHistory` `Bound` (slot/epoch + picoseconds RELATIVE to
 /// system start) into an absolute-wall-clock `EraBoundaryView`, as the
@@ -85,7 +87,7 @@ fn map_redeemer_tag(
 /// Concrete impl of [`LedgerContext`] backed by node internals.
 pub struct NodeRpcAdapter {
     pub(crate) chain_db: Arc<SharedChainDb>,
-    pub(crate) ledger_state: Arc<RwLock<LedgerState>>,
+    ledger: SettledLedger,
     pub(crate) mempool: Arc<Mempool>,
     pub(crate) tx_validator: Arc<dyn TxValidator>,
     pub(crate) slot_config: dugite_ledger::plutus::SlotConfig,
@@ -162,7 +164,7 @@ impl NodeRpcAdapter {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain_db: Arc<SharedChainDb>,
-        ledger_state: Arc<RwLock<LedgerState>>,
+        ledger: SettledLedger,
         mempool: Arc<Mempool>,
         tx_validator: Arc<dyn TxValidator>,
         slot_config: dugite_ledger::plutus::SlotConfig,
@@ -171,7 +173,7 @@ impl NodeRpcAdapter {
     ) -> Self {
         Self {
             chain_db,
-            ledger_state,
+            ledger,
             mempool,
             tx_validator,
             slot_config,
@@ -205,19 +207,27 @@ impl NodeRpcAdapter {
 }
 
 impl NodeRpcAdapter {
+    /// The ledger at a block of the node's chain, never on the way of a fork switch.
+    async fn ledger(&self) -> Result<OwnedRwLockReadGuard<LedgerState>, RpcError> {
+        self.ledger
+            .lock("gRPC")
+            .await
+            .map_err(RpcError::Unavailable)
+    }
+
     /// What each redeemer of `tx` uses, or why its script fails or cannot be run; nothing if there
     /// is no telling them apart, or if `tx` is larger than a transaction may be.
     pub(crate) async fn script_reports(
         &self,
         tx: &dugite_primitives::transaction::Transaction,
-    ) -> Vec<dugite_rpc::RedeemerReport> {
+    ) -> Result<Vec<dugite_rpc::RedeemerReport>, RpcError> {
         // The scripts run without the ledger: it is held only to look up what they need.
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         let params = &ledger.epochs.protocol_params;
         // The byte is that of `isValid`, which the ledger does not count.
         let size = tx.raw_cbor.as_ref().map_or(0, |raw| raw.len() as u64);
         if size > params.max_tx_size.saturating_add(1) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let max_units = (params.max_tx_ex_units.steps, params.max_tx_ex_units.mem);
         let protocol_major = params.protocol_version_major as u32;
@@ -243,9 +253,9 @@ impl NodeRpcAdapter {
             )
         });
         let Some(Ok(reports)) = reports.await else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        reports
+        let reports = reports
             .into_iter()
             .map(|r| dugite_rpc::RedeemerReport {
                 index: r.index,
@@ -254,7 +264,8 @@ impl NodeRpcAdapter {
                 logs: r.logs,
                 error: r.error,
             })
-            .collect()
+            .collect();
+        Ok(reports)
     }
 }
 
@@ -417,7 +428,7 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn utxo_by_ref(&self, refs: &[TransactionInput]) -> Result<Vec<UtxoSnapshot>, RpcError> {
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         let mut out = Vec::with_capacity(refs.len());
         for input in refs {
             if let Some(output) = ledger.utxo.utxo_set.lookup(input) {
@@ -432,7 +443,7 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn utxos_by_address(&self, addr: &Address) -> Result<Vec<UtxoSnapshot>, RpcError> {
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         Ok(ledger
             .utxo
             .utxo_set
@@ -459,7 +470,7 @@ impl LedgerContext for NodeRpcAdapter {
         h28.copy_from_slice(&cred.as_ref()[..28]);
         let h28 = Hash28::from_bytes(h28);
 
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         // Try VerificationKey first (most common), then Script.
         let mut out: Vec<UtxoSnapshot> = Vec::new();
         let cap = 5_000;
@@ -505,7 +516,7 @@ impl LedgerContext for NodeRpcAdapter {
         policy_h.copy_from_slice(&policy.as_ref()[..28]);
         let policy_h = Hash28::from_bytes(policy_h);
 
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         let cap = 5_000;
         Ok(ledger
             .utxo
@@ -521,7 +532,7 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn params_at_tip(&self) -> Result<ParamsView, RpcError> {
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         let params = ledger.epochs.protocol_params.clone();
         let pv = params.protocol_version_major;
         Ok(ParamsView {
@@ -608,7 +619,11 @@ impl LedgerContext for NodeRpcAdapter {
         self.submit_tx_waiting(era, raw_cbor).await
     }
 
-    async fn eval_tx(&self, era: u16, raw_cbor: &[u8]) -> dugite_rpc::EvalOutcome {
+    async fn eval_tx(
+        &self,
+        era: u16,
+        raw_cbor: &[u8],
+    ) -> Result<dugite_rpc::EvalOutcome, RpcError> {
         // 1. Phase-1 + Phase-2 validation via the same LedgerTxValidator
         //    instance N2C uses. Failure messages flow through verbatim
         //    so clients see the structured TxValidationError reason.
@@ -633,15 +648,15 @@ impl LedgerContext for NodeRpcAdapter {
         let mut redeemers = Vec::new();
         if let Ok(tx) = decoded.as_ref() {
             if dugite_ledger::plutus::has_plutus_scripts(tx) {
-                redeemers = self.script_reports(tx).await;
+                redeemers = self.script_reports(tx).await?;
             }
         }
 
-        dugite_rpc::EvalOutcome {
+        Ok(dugite_rpc::EvalOutcome {
             fee,
             error: validation.unwrap_or_else(|| Some("the validation did not end".to_string())),
             redeemers,
-        }
+        })
     }
 
     async fn utxos_filter(
@@ -652,7 +667,7 @@ impl LedgerContext for NodeRpcAdapter {
         // O(N) walk over the in-memory UTxO set. LSM-backed backends
         // delegate to `scan_all` which streams ~256 chunks at a time so
         // peak memory stays bounded; we still cap the returned vector.
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         let mut out: Vec<UtxoSnapshot> = Vec::new();
         let mut full = false;
         ledger.utxo.utxo_set.scan_all(|input, output| {
@@ -681,7 +696,7 @@ impl LedgerContext for NodeRpcAdapter {
         // 1) Scan the in-memory UTxO set for an inline datum matching
         //    the hash. Bounded by the UTxO set size (#403 mitigation:
         //    via `scan_all` chunk streaming).
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         let target = *hash;
         let mut found: Option<Vec<u8>> = None;
         ledger.utxo.utxo_set.scan_all(|_input, output| {
@@ -753,7 +768,7 @@ impl LedgerContext for NodeRpcAdapter {
 
     async fn ledger_state(&self) -> Result<dugite_rpc::LedgerStateView, RpcError> {
         // All of it from the ledger under one lock: the selected chain can end elsewhere.
-        let ledger = self.ledger_state.read().await;
+        let ledger = self.ledger().await?;
         let tip = &ledger.tip;
         let Point::Specific(SlotNo(slot), hash) = tip.point else {
             let why = "ledger_state: the ledger has no block yet".into();
@@ -1058,9 +1073,9 @@ mod admission_stamp_tests {
             Arc::new(dugite_storage::SharedChainDb::new(
                 dugite_storage::ChainDB::open(dir).expect("ChainDB"),
             )),
-            Arc::new(RwLock::new(LedgerState::new(
+            SettledLedger::alone(Arc::new(RwLock::new(LedgerState::new(
                 dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
-            ))),
+            )))),
             mempool,
             validator,
             dugite_ledger::plutus::SlotConfig::preview(),

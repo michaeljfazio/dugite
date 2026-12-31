@@ -130,12 +130,12 @@ impl LedgerContext for WatchMock {
     async fn submit_tx(&self, _: u16, _: &[u8]) -> SubmitOutcome {
         SubmitOutcome::Rejected { reason: "".into() }
     }
-    async fn eval_tx(&self, _: u16, _: &[u8]) -> dugite_rpc::EvalOutcome {
-        dugite_rpc::EvalOutcome {
+    async fn eval_tx(&self, _: u16, _: &[u8]) -> Result<dugite_rpc::EvalOutcome, RpcError> {
+        Ok(dugite_rpc::EvalOutcome {
             fee: 0,
             error: Some("".into()),
             redeemers: Vec::new(),
-        }
+        })
     }
     async fn utxos_filter(
         &self,

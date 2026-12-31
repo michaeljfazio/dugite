@@ -873,7 +873,7 @@ async fn rpc_submission_charges_the_full_measure() {
             .await;
     let adapter = crate::rpc_adapter::NodeRpcAdapter::new(
         h.node.chain_db.clone(),
-        f.validator.ledger.clone(),
+        super::local_state::SettledLedger::alone(f.validator.ledger.clone()),
         f.mempool.clone(),
         Arc::new(LedgerTxValidator {
             ledger: f.validator.ledger.clone(),
@@ -1086,9 +1086,9 @@ async fn a_fast_path_rollback_judges_the_pool_outside_a_fork_switch_only() {
         h.node
             .metrics
             .set_mempool_count(h.node.mempool.len() as u64);
-        h.node
-            .switching_fork
-            .store(switching, std::sync::atomic::Ordering::SeqCst);
+        if switching {
+            h.node.switching_fork.begin();
+        }
         let generation = h.node.mempool.phase2_generation();
 
         assert!(h.node.handle_ledger_rollback(&target).await);
@@ -1775,7 +1775,7 @@ pub(super) async fn env_over(ledger: LedgerState) -> Arc<Env> {
             .await;
     let adapter = crate::rpc_adapter::NodeRpcAdapter::new(
         h.node.chain_db.clone(),
-        f.validator.ledger.clone(),
+        super::local_state::SettledLedger::alone(f.validator.ledger.clone()),
         f.mempool.clone(),
         Arc::new(LedgerTxValidator {
             ledger: f.validator.ledger.clone(),
@@ -1860,7 +1860,8 @@ async fn a_refused_submission_is_counted_once_on_every_path() {
             CONWAY,
             &tx_bytes(1, refused_by_the_ledger, &p),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(evaluated.error.is_some());
         seen.push(rejections(&env.f));
         counted.push((row.name, seen));

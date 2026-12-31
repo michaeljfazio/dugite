@@ -784,6 +784,21 @@ startup, as a missing file already did. The server also takes at most 64 connect
 `MaxConnectionsPerAddress`. See
 [Connection limits](../running/utxo-rpc.md#connection-limits).
 
+**Peers and local clients see a block only after the ledger has validated it**, as with
+cardano-node. ChainSync, BlockFetch, the tip and the gRPC services showed it as soon as it was
+stored. A switch to another fork now appears in one step, and a fork that turns out invalid is
+never seen. For gRPC clients:
+
+- `FollowTip` and `WatchTx` end with an error when a client is too slow for them or the node
+  cannot go on with them. Before, they went on with a gap or stood still. Connect again.
+- Reads of the ledger wait while the node changes to another fork, and can be refused with
+  `UNAVAILABLE`. Ask again.
+
+**A node whose ledger is ahead of its stored blocks no longer stops for want of connections.** It
+logs a warning every five minutes. It stops, with an error as its exit code, when for five minutes
+only blocks from after the gap have come. Restart it, or let your supervisor do so. If it stops
+again for this reason, import the database again.
+
 **Script hashes that dugite-cli printed before this release can be wrong.** Compute them again with
 `dugite-cli hash script`, which now agrees with cardano-cli, before you send anything to an address or
 policy made from one:
@@ -826,10 +841,6 @@ change of epoch, restarts. Try a mainnet upgrade on one relay first.
 
 **For relays**
 
-- **A relay can pass on a block before it has checked the body** (issue #2081). If the body is
-  invalid, cardano-node peers can disconnect from the relay. This was found in the source, not seen
-  on a running node. The header is checked first, so only a pool that leads the slot can make
-  such a block.
 - **While a node syncs the eras before Babbage, it does not check the signatures of headers when
   they arrive** (issue #1924). A peer without keys can mislead it for a time and hold up the sync.
   The blocks themselves are checked in full before the ledger takes them.

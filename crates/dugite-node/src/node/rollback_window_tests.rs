@@ -1882,9 +1882,7 @@ async fn a_rollback_inside_the_window_waits_for_the_submitter_that_is_judging() 
     // The rollback of a fork switch: it runs no pass over the pool (the switch syncs once at
     // its end), so the wait that is seen below is that of the basis's advance alone. Outside a
     // switch the pass's own window waits for the submitter before that.
-    h.node
-        .switching_fork
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    h.node.switching_fork.begin();
     let before = h.node.mempool.phase2_generation();
     // A submitter that has read its stamp and is judging its tx.
     let judging = h.node.mempool.lock_state().await;

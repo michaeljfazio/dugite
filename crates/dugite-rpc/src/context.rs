@@ -350,7 +350,7 @@ pub trait LedgerContext: Send + Sync + 'static {
     /// Non-committing Phase-1 + Phase-2 evaluation. Runs the same
     /// validation pipeline as `submit_tx` but does NOT admit the tx
     /// to the mempool — suitable for `SubmitService.EvalTx` dry-runs.
-    async fn eval_tx(&self, era: u16, raw_cbor: &[u8]) -> EvalOutcome;
+    async fn eval_tx(&self, era: u16, raw_cbor: &[u8]) -> Result<EvalOutcome, RpcError>;
 
     // ── mempool snapshot (live feed lives in MempoolFeed) ────────────────
 
