@@ -2271,6 +2271,14 @@ mod tests {
         }
     }
 
+    /// A database for a test that adds more than k blocks and does not ask what survives a power
+    /// loss: with a disk sync for each block it takes minutes while others use the disk.
+    fn open_for_a_long_chain(dir: &Path) -> ChainDB {
+        let mut db = ChainDB::open(dir).unwrap();
+        db.set_volatile_wal_sync_per_write(false);
+        db
+    }
+
     #[test]
     fn concurrent_open_of_same_db_dir_is_refused() {
         let dir = tempfile::tempdir().unwrap();
@@ -2509,7 +2517,7 @@ mod tests {
         };
         for immutable in [0, 10] {
             let dir = tempfile::tempdir().unwrap();
-            let mut db = ChainDB::open(dir.path()).unwrap();
+            let mut db = open_for_a_long_chain(dir.path());
             // Blocks 1..=k + 10 at slots 10, 20, ...; the first names a block we do
             // not have. A fork leaves at block k + 5 and has 3 blocks of its own.
             let first: Vec<_> = (1..=immutable).map(|i| (i, hash(i, 0))).collect();
@@ -2553,7 +2561,7 @@ mod tests {
     #[test]
     fn test_count_selected_blocks_in_slot_range_spans_the_flush_boundary() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open(dir.path()).unwrap();
+        let mut db = open_for_a_long_chain(dir.path());
         let k = DEFAULT_SECURITY_PARAM_K as u64;
         for i in 1..=(k + 10) {
             let mut hash_bytes = [0u8; 32];
@@ -2692,7 +2700,7 @@ mod tests {
     #[test]
     fn test_volatile_to_immutable_flush() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open(dir.path()).unwrap();
+        let mut db = open_for_a_long_chain(dir.path());
 
         // Add k+10 blocks (enough to finalize 10)
         let total = (DEFAULT_SECURITY_PARAM_K + 10) as u8;
@@ -2744,7 +2752,7 @@ mod tests {
     #[test]
     fn canonical_point_slot_resolves_deep_immutable_blocks() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open(dir.path()).unwrap();
+        let mut db = open_for_a_long_chain(dir.path());
 
         let h = |i: u64| {
             let mut b = [0u8; 32];
@@ -3213,7 +3221,7 @@ mod tests {
     #[test]
     fn test_rollback_only_affects_volatile() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open(dir.path()).unwrap();
+        let mut db = open_for_a_long_chain(dir.path());
 
         // Add blocks and flush some to immutable
         for i in 1..=(DEFAULT_SECURITY_PARAM_K as u64 + 5) {
@@ -3901,7 +3909,7 @@ mod tests {
     #[test]
     fn test_flush_to_immutable_canonical_chain_only_ignores_fork_blocks() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open(dir.path()).unwrap();
+        let mut db = open_for_a_long_chain(dir.path());
 
         // Helper: deterministic hash from an integer seed.
         let h = |seed: u64| -> Hash32 {
