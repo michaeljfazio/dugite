@@ -1477,33 +1477,60 @@ impl StakeSnapshot {
     /// It is a function of the snapshot, so it is not stored; cardano-node keeps it beside the
     /// `set` snapshot because its `set` has neither the size nor the age.
     pub fn leios_committee(&self) -> Vec<LeiosSeat> {
-        if self.leios_committee_size == 0 {
-            return Vec::new();
-        }
-        let total_active_stake = Lovelace(self.pool_stake.values().map(|s| s.0).sum());
-        let committee_epoch = self.epoch.0.saturating_add(1);
-        let mut candidates: Vec<_> = self.pool_distr().collect();
-        candidates.sort_unstable_by_key(|(id, stake, _)| (std::cmp::Reverse(stake.0), **id));
-        candidates.truncate(usize::from(self.leios_committee_size));
+        let total_active_stake = self.total_active_stake();
         let seat = |(id, stake, pool): (&Hash28, Lovelace, &PoolRegistration)| LeiosSeat {
             pool: *id,
             stake,
             total_active_stake,
-            public_key: match &pool.bls_key {
-                Some(RegisteredBlsKey::Active {
-                    public_key,
-                    registered_in,
-                }) if committee_epoch
-                    < registered_in
-                        .0
-                        .saturating_add(u64::from(self.leios_max_key_age)) =>
-                {
-                    Some(public_key.clone())
-                }
-                _ => None,
-            },
+            public_key: self.voting_key(pool).cloned(),
         };
-        candidates.into_iter().map(seat).collect()
+        self.largest_pools().into_iter().map(seat).collect()
+    }
+
+    /// Whether [`Self::leios_committee`] can reach the quorum: its seats with a voting key hold
+    /// at least the share `threshold` of the active stake (`leiosQuorumPossible`,
+    /// ouroboros-consensus 12.0.1 `Shelley/Ledger/Mempool.hs` L897-908).
+    pub fn leios_quorum_possible(&self, threshold: &Rational) -> bool {
+        let voting = self.largest_pools().into_iter();
+        let voting = voting.filter(|(_, _, pool)| self.voting_key(pool).is_some());
+        let stake: u128 = voting.map(|(_, stake, _)| u128::from(stake.0)).sum();
+        // The weight of a seat is its share of the total, which counts as 1 if it is 0.
+        let total = u128::from(self.total_active_stake().0.max(1));
+        stake.saturating_mul(u128::from(threshold.denominator))
+            >= total.saturating_mul(u128::from(threshold.numerator))
+    }
+
+    fn total_active_stake(&self) -> Lovelace {
+        Lovelace(self.pool_stake.values().map(|s| s.0).sum())
+    }
+
+    /// The pools that have a seat in [`Self::leios_committee`], in its order.
+    fn largest_pools(&self) -> Vec<(&Hash28, Lovelace, &PoolRegistration)> {
+        if self.leios_committee_size == 0 {
+            return Vec::new();
+        }
+        let mut candidates: Vec<_> = self.pool_distr().collect();
+        candidates.sort_unstable_by_key(|(id, stake, _)| (std::cmp::Reverse(stake.0), **id));
+        candidates.truncate(usize::from(self.leios_committee_size));
+        candidates
+    }
+
+    /// The BLS key of the pool, if it still counts in the committee's epoch.
+    fn voting_key<'a>(&self, pool: &'a PoolRegistration) -> Option<&'a Vec<u8>> {
+        let committee_epoch = self.epoch.0.saturating_add(1);
+        match &pool.bls_key {
+            Some(RegisteredBlsKey::Active {
+                public_key,
+                registered_in,
+            }) if committee_epoch
+                < registered_in
+                    .0
+                    .saturating_add(u64::from(self.leios_max_key_age)) =>
+            {
+                Some(public_key)
+            }
+            _ => None,
+        }
     }
 }
 

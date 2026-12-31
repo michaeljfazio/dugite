@@ -173,10 +173,10 @@ pub(crate) fn revalidate_pool_after_rollback(
     // before a tx leave them: a vote whose proposal was undone goes, unless the tx that proposed
     // it is in the pool before it (`GovActionsDoNotExist`).
     let mut pass = PoolPass::new(pool, pool_base(ledger, slot));
-    let (capacity_params, capacity_era) = mempool_params(ledger, ledger_era);
-    pool.follow_ledger(slot, &capacity_params, capacity_era);
+    let (capacity_params, capacity_era, endorser_block) = mempool_params(ledger, ledger_era);
+    pool.follow_ledger(slot, &capacity_params, capacity_era, endorser_block);
     let removed = pool.revalidate_atomically(
-        Some((&capacity_params, capacity_era)),
+        Some((&capacity_params, capacity_era, endorser_block)),
         |tx: &Transaction| match reapplied(tx, &mut pass, ledger, slot, slot_config, rerun_phase2) {
             Ok(()) => true,
             Err(refusal) => {
@@ -294,18 +294,33 @@ pub(crate) fn mempool_slot(tip: &dugite_primitives::block::Point) -> SlotNo {
 /// `Mempool/Impl/Common.hs` L338-357, L512). So with the tip in the last slot of an epoch, the
 /// capacity already follows the parameters that the boundary adopts. The era moves only if the
 /// tick itself crosses a hard fork.
+///
+/// The third is the capacity of a Leios endorser block, which the mempool has room for beside
+/// that of a block. It is zero where the ledger has none.
 pub(crate) fn mempool_params(
     ledger: &LedgerState,
     era: dugite_primitives::era::Era,
 ) -> (
     dugite_primitives::protocol_params::ProtocolParameters,
     dugite_primitives::era::Era,
+    dugite_mempool::TxMeasure,
 ) {
     let slot = mempool_slot(&ledger.tip.point).0;
     let due = ledger.era_at_slot_after_tick(slot);
+    let endorser_block = ledger.endorser_block_capacity_at(slot);
+    let endorser_block =
+        endorser_block.map(
+            |(bytes, ex_units, ref_scripts_bytes)| dugite_mempool::TxMeasure {
+                bytes,
+                ex_mem: ex_units.mem,
+                ex_steps: ex_units.steps,
+                ref_scripts_bytes,
+            },
+        );
     (
         ledger.protocol_params_after_tick(slot),
         if due > ledger.era { due } else { era },
+        endorser_block.unwrap_or_default(),
     )
 }
 

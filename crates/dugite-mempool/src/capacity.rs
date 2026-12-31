@@ -4,8 +4,9 @@
 //! `TxMeasure`, not by a transaction count:
 //!
 //! - `Mempool/Capacity.hs` L64-90 `computeMempoolCapacity`: with no override the capacity is
-//!   `stimes 2` of one unit, the ledger's `blockCapacityTxMeasure` (plus a Leios endorser-block
-//!   reservation that is `zero` in every era up to Conway). An override of `x` bytes is
+//!   `stimes 2` of one unit, the ledger's `blockCapacityTxMeasure` plus what a Leios endorser
+//!   block may hold (`mempoolEbReservation`: zero in every era up to Conway, and in Dijkstra
+//!   while no quorum can vote; the ledger's `endorser_block_capacity_at`). An override of `x` bytes is
 //!   reinterpreted as the least number of units, at least 1, whose byte size is no less than
 //!   `x` (`(x + oneUnitBytes - 1) div oneUnitBytes`, at `Word32`; `x div oneUnitBytes` when the
 //!   addition overflows), and EVERY dimension is that many units.
@@ -91,8 +92,7 @@ impl TxMeasure {
 ///
 /// `maxBlockBodySize - 1024` is a `Word32` subtraction in Haskell, which assumes the body size
 /// is the larger; dugite saturates at 0. Dijkstra is measured as Conway (its reference-script
-/// limits read from the protocol parameters); its Leios endorser-block reservation is not
-/// modelled.
+/// limits read from the protocol parameters).
 pub fn block_capacity(pp: &ProtocolParameters, era: Era) -> TxMeasure {
     let unbounded_ex = era < Era::Alonzo;
     TxMeasure {
@@ -113,16 +113,17 @@ pub fn block_capacity(pp: &ProtocolParameters, era: Era) -> TxMeasure {
     }
 }
 
-/// `computeMempoolCapacity`: `unit_count` units of [`block_capacity`], where `unit_count` is 2
+/// `computeMempoolCapacity`: `unit_count` units of `unit`, the [`block_capacity`] plus that of an
+/// endorser block, where `unit_count` is 2
 /// with no override and, with an override of `override_bytes`, the least number of units (at
 /// least 1) holding that many bytes.
-pub fn compute_mempool_capacity(block: TxMeasure, override_bytes: Option<u32>) -> TxMeasure {
+pub fn compute_mempool_capacity(unit: TxMeasure, override_bytes: Option<u32>) -> TxMeasure {
     let unit_count = match override_bytes {
         None => 2,
         Some(x) => {
             // `ByteSize32 oneUnitBytes`: a `Word32`. A zero-byte unit would be a division by
             // zero in Haskell; it is counted as one byte here.
-            let one = u32::try_from(block.bytes).unwrap_or(u32::MAX).max(1);
+            let one = u32::try_from(unit.bytes).unwrap_or(u32::MAX).max(1);
             let units = match x.checked_add(one) {
                 None => x / one,
                 Some(_) => x.div_ceil(one),
@@ -130,7 +131,7 @@ pub fn compute_mempool_capacity(block: TxMeasure, override_bytes: Option<u32>) -
             u64::from(units.max(1))
         }
     };
-    block.times(unit_count)
+    unit.times(unit_count)
 }
 
 /// The per-block reference-script limit, for the eras that measure reference scripts.
@@ -292,6 +293,31 @@ mod tests {
                 ref_scripts_bytes: 2 * 1024 * 1024,
             }
         );
+    }
+
+    /// What cardano-node 12.0.1 reports for blocks of 65 536 bytes and the Leios parameters of
+    /// its Dijkstra genesis: `query tx-mempool info` gives 25 294 848 bytes.
+    #[test]
+    fn a_unit_has_room_for_an_endorser_block_in_every_dimension() {
+        let mut pp = mainnet_like();
+        pp.max_block_body_size = 65_536;
+        let endorser_block = TxMeasure {
+            bytes: 12 * 1024 * 1024,
+            ex_mem: 1,
+            ex_steps: 2,
+            ref_scripts_bytes: 3,
+        };
+        let unit = block_capacity(&pp, Era::Conway).plus(endorser_block);
+        let two = TxMeasure {
+            bytes: 25_294_848,
+            ex_mem: 2 * 62_000_001,
+            ex_steps: 2 * 20_000_000_002,
+            ref_scripts_bytes: 2 * (1024 * 1024 + 3),
+        };
+        assert_eq!(compute_mempool_capacity(unit, None), two);
+        let of = |bytes| compute_mempool_capacity(unit, Some(bytes)).bytes;
+        assert_eq!(of(12_647_424), 12_647_424, "one unit");
+        assert_eq!(of(12_647_425), 25_294_848);
     }
 
     #[test]

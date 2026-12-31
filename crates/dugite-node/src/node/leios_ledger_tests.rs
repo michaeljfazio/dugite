@@ -13,7 +13,7 @@ use super::pulser_wire_tests::{ask, at, DEBUG_NEW_EPOCH_STATE};
 use dugite_ledger::eras::endorser_block::EndorserBlockSource;
 use dugite_ledger::state::LedgerError;
 use dugite_ledger::{BlockValidationMode, LedgerState};
-use dugite_primitives::block::Block;
+use dugite_primitives::block::{Block, Point};
 use dugite_primitives::era::Era;
 use dugite_primitives::genesis::DijkstraGenesis;
 use dugite_primitives::leios::{EndorserBlock, LeiosPoint};
@@ -287,6 +287,42 @@ fn announced() -> (LedgerState, EndorserBlock) {
     let mut ledger = import(SNAPSHOTS[0]);
     apply_up_to(&mut ledger, &chain(), 40, BlockValidationMode::ApplyOnly);
     (ledger, endorsed(CERTIFIED[0].1))
+}
+
+/// The mempool has room for an endorser block beside that for a block, if the committee of the
+/// epoch of the next slot can reach the quorum.
+#[test]
+fn the_mempool_has_room_for_an_endorser_block_if_a_quorum_is_possible() {
+    use dugite_mempool::TxMeasure;
+    let (mut ledger, _) = announced();
+    let room = |ledger: &LedgerState| super::forge_snapshot::mempool_params(ledger, ledger.era).2;
+    let params = dijkstra(&mut ledger).clone();
+    let one = TxMeasure {
+        bytes: u64::from(params.max_endorser_block_txs_size),
+        ex_mem: params.max_endorser_block_ex_units.mem,
+        ex_steps: params.max_endorser_block_ex_units.steps,
+        ref_scripts_bytes: u64::from(params.max_ref_script_size_per_endorser_block),
+    };
+    assert!(one.bytes > 0 && one.ex_mem > 0 && one.ex_steps > 0 && one.ref_scripts_bytes > 0);
+    assert_eq!(room(&ledger), one);
+
+    let mut other = ledger.clone();
+    dijkstra(&mut other).leios_quorum_stake_threshold.numerator = u64::MAX;
+    assert_eq!(room(&other), TxMeasure::default(), "no quorum is possible");
+
+    // From the last slot of an epoch on, `mark` counts: the next slot has it as its `set`.
+    let without = |epochs: fn(&mut dugite_ledger::state::EpochSnapshots)| {
+        let mut ledger = ledger.clone();
+        epochs(&mut ledger.epochs.snapshots);
+        let now = room(&ledger);
+        let next_epoch = (ledger.tip.point.slot().unwrap().0..)
+            .find(|slot| ledger.epoch_of_slot(*slot) > ledger.epoch.0);
+        let hash = *ledger.tip.point.hash().unwrap();
+        ledger.tip.point = Point::Specific(SlotNo(next_epoch.unwrap() - 1), hash);
+        (now, room(&ledger))
+    };
+    assert_eq!(without(|s| s.set = None), (TxMeasure::default(), one));
+    assert_eq!(without(|s| s.mark = None), (one, TxMeasure::default()));
 }
 
 type Change = fn(&mut LedgerState, &mut EndorserBlock);

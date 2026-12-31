@@ -2129,10 +2129,10 @@ impl LedgerTxValidator {
             // The era of this ledger, in which the tx was matched; not the era history read
             // again, which a rollback replay leaves behind the ledger.
             let snapshot_era = ledger_era;
-            let (params, snapshot_era) =
+            let (params, snapshot_era, endorser_block) =
                 super::forge_snapshot::mempool_params(&ledger, snapshot_era);
             let pp = &params;
-            let capacity = mempool.capacity_for(pp, snapshot_era);
+            let capacity = mempool.capacity_for(pp, snapshot_era, endorser_block);
             let reject_measure = |errors: Vec<dugite_ledger::validation::ValidationError>| {
                 dugite_tx_admission::rejection_from_validation_errors(
                     errors, &tx, &utxo_view, pv_major,

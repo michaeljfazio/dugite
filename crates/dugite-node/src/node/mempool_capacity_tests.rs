@@ -304,7 +304,11 @@ pub(super) struct Fixture {
 /// parameters the way the node sets it.
 pub(super) fn fixture(ledger: LedgerState) -> Fixture {
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
-    mempool.update_capacity_from_params(&ledger.epochs.protocol_params, Era::Conway);
+    mempool.update_capacity_from_params(
+        &ledger.epochs.protocol_params,
+        Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
     let metrics = Arc::new(crate::metrics::NodeMetrics::new());
     let validator = LedgerTxValidator {
         ledger: Arc::new(RwLock::new(ledger)),
