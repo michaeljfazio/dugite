@@ -3,13 +3,14 @@ use std::time::Duration;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::SlotNo;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::client::NotificationHandler;
 use super::server::NotificationSource;
 use super::*;
 use crate::error::ProtocolError;
+use crate::mux::channel::MuxChannel;
 use crate::protocol::leios::joined;
 
 struct Queue(mpsc::UnboundedReceiver<Notification>);
@@ -26,6 +27,8 @@ impl NotificationSource for Queue {
 struct Forward(mpsc::UnboundedSender<Notification>);
 
 impl NotificationHandler for Forward {
+    async fn may_ask(&self) {}
+
     async fn notified(&mut self, notification: Notification) -> Result<(), ProtocolError> {
         self.0.send(notification).unwrap();
         Ok(())
@@ -59,6 +62,84 @@ async fn client_and_server_agree_until_the_client_quits() {
     stop.cancel();
     client.await.unwrap().unwrap();
     server.await.unwrap().unwrap();
+}
+
+/// Asks only while the gate is open.
+struct Gated(mpsc::UnboundedSender<Notification>, watch::Receiver<bool>);
+
+impl NotificationHandler for Gated {
+    async fn may_ask(&self) {
+        let _ = self.1.clone().wait_for(|open| *open).await;
+    }
+
+    async fn notified(&mut self, notification: Notification) -> Result<(), ProtocolError> {
+        self.0.send(notification).unwrap();
+        Ok(())
+    }
+}
+
+/// How many requests come within a second.
+async fn requests(server: &mut MuxChannel) -> usize {
+    let mut requests = 0;
+    let second = Duration::from_secs(1);
+    while let Ok(request) = tokio::time::timeout(second, server.recv()).await {
+        assert_eq!(request.unwrap(), [0x81, 3]);
+        requests += 1;
+    }
+    requests
+}
+
+/// Our chain can fall behind at any time, and what comes for the open requests is still taken.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_asked_for_while_the_client_may_not_ask() {
+    let (mut client, mut server) = joined();
+    let (seen, mut arrived) = mpsc::unbounded_channel();
+    let (gate, open) = watch::channel(false);
+    let stop = CancellationToken::new();
+    let stopped = stop.clone();
+    let mut handler = Gated(seen, open);
+    let client =
+        tokio::spawn(async move { client::run(&mut client, &mut handler, &stopped).await });
+    assert_eq!(requests(&mut server).await, 0);
+    gate.send_replace(true);
+    assert_eq!(requests(&mut server).await, MAX_OPEN_REQUESTS);
+    gate.send_replace(false);
+    for slot in 0..3 {
+        let offer = encode_message(&LeiosNotifyMessage::Notify(offer(slot)));
+        // One comes in two parts.
+        let (one, two) = offer.split_at(9);
+        server.send(one.to_vec()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        server.send(two.to_vec()).await.unwrap();
+        assert!(arrived.recv().await.is_some());
+    }
+    assert_eq!(requests(&mut server).await, 0);
+    gate.send_replace(true);
+    assert_eq!(requests(&mut server).await, 3);
+    stop.cancel();
+    assert_eq!(server.recv().await.unwrap(), [0x81, 1]);
+    server
+        .send([0x81, 2].repeat(MAX_OPEN_REQUESTS))
+        .await
+        .unwrap();
+    server.send(vec![0x81, 0]).await.unwrap();
+    client.await.unwrap().unwrap();
+}
+
+/// It waits to ask, and the connection ends.
+#[tokio::test]
+async fn a_client_that_may_not_ask_ends_with_the_connection() {
+    let ((out, wire), (_from_server, inn)) = (mpsc::channel(8), mpsc::channel(8));
+    let direction = crate::Direction::InitiatorDir;
+    let mut client = MuxChannel::new(0, direction, out, inn, 1 << 20, Default::default());
+    let (seen, _arrived) = mpsc::unbounded_channel();
+    let (_gate, open) = watch::channel(false);
+    let mut handler = Gated(seen, open);
+    drop(wire);
+    let stop = CancellationToken::new();
+    let ended = client::run(&mut client, &mut handler, &stop);
+    let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+    assert!(ended.expect("it ends").is_err());
 }
 
 /// A client that is stopped before it has begun only quits.

@@ -239,6 +239,10 @@ impl Notified {
 }
 
 impl NotificationHandler for Notified {
+    async fn may_ask(&self) {
+        self.peer.net.reaches_the_present().await;
+    }
+
     async fn notified(&mut self, notification: Notification) -> Result<(), ProtocolError> {
         match notification {
             Notification::Announcement(header) => self.announcement(&header).await,

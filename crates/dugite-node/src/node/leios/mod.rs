@@ -260,12 +260,6 @@ impl LeiosPeer {
         channel: &mut dugite_network::MuxChannel,
         stop: &CancellationToken,
     ) -> Result<(), ProtocolError> {
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => {}
-            () = channel.closed() => {}
-            () = self.net.reaches_the_present() => {}
-        }
         let mut handler = notified::Notified::new(Arc::clone(self));
         leios_notify::client::run(channel, &mut handler, stop).await
     }

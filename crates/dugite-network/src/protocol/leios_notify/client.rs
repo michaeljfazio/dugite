@@ -20,6 +20,11 @@ const PROTOCOL: &str = "LeiosNotify";
 const QUIT_TIME_LIMIT: Duration = Duration::from_secs(60);
 
 pub trait NotificationHandler: Send {
+    /// Returns when a request may be sent. It is asked before every request, and dropped when a
+    /// notification comes meanwhile (`awaitImmTipCanForecastNow`, ouroboros-consensus 12.0.1
+    /// `MiniProtocol/LeiosNotify/Client.hs`).
+    fn may_ask(&self) -> impl Future<Output = ()> + Send;
+
     /// Judges and takes a notification. An error ends the connection. While this waits, no
     /// further notification is read.
     fn notified(
@@ -36,33 +41,47 @@ pub async fn run(
     stop: &CancellationToken,
 ) -> Result<(), ProtocolError> {
     let request = encode_message(&LeiosNotifyMessage::RequestNext);
-    if !stop.is_cancelled() {
-        channel.send(request.repeat(MAX_OPEN_REQUESTS)).await?;
-        loop {
-            let message = tokio::select! {
-                biased;
-                () = stop.cancelled() => break,
-                message = next(channel) => message?,
-            };
-            let LeiosNotifyMessage::Notify(notification) = message else {
-                // Only MsgCanceled is left in StBusy.
-                return Err(ProtocolError::StateViolation {
-                    protocol: PROTOCOL,
-                    expected: "a notification".into(),
-                    actual: "MsgCanceled before MsgQuit".into(),
-                });
-            };
-            tokio::select! {
-                biased;
-                // The reply to that request is taken, so one fewer is open.
-                () = stop.cancelled() => return quit(channel, MAX_OPEN_REQUESTS - 1).await,
-                judged = handler.notified(notification) => judged?,
-            }
-            channel.send(request.clone()).await?;
+    let mut open = 0;
+    loop {
+        let message = tokio::select! {
+            biased;
+            () = stop.cancelled() => return quit(channel, open).await,
+            () = handler.may_ask(), if open < MAX_OPEN_REQUESTS => None,
+            message = next_of(channel, open) => Some(message?),
+        };
+        let Some(message) = message else {
+            let more = MAX_OPEN_REQUESTS - open;
+            channel.send(request.repeat(more)).await?;
+            open += more;
+            continue;
+        };
+        let LeiosNotifyMessage::Notify(notification) = message else {
+            // Only MsgCanceled is left in StBusy.
+            return Err(ProtocolError::StateViolation {
+                protocol: PROTOCOL,
+                expected: "a notification".into(),
+                actual: "MsgCanceled before MsgQuit".into(),
+            });
+        };
+        open -= 1;
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => return quit(channel, open).await,
+            judged = handler.notified(notification) => judged?,
         }
-        return quit(channel, MAX_OPEN_REQUESTS).await;
     }
-    quit(channel, 0).await
+}
+
+/// Without an open request nothing can come, except the end of the connection.
+async fn next_of(
+    channel: &mut MuxChannel,
+    open: usize,
+) -> Result<LeiosNotifyMessage, ProtocolError> {
+    if open == 0 {
+        channel.closed().await;
+        return Err(crate::error::MuxError::BearerClosed.into());
+    }
+    next(channel).await
 }
 
 async fn next(channel: &mut MuxChannel) -> Result<LeiosNotifyMessage, ProtocolError> {
