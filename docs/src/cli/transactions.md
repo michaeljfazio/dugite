@@ -284,6 +284,11 @@ write type `Tx DijkstraEra`, the file that cardano-cli 12 writes. The era has no
 | `--account-balance-interval` | The balance of an account that the transaction needs |
 | `--starting-account-balance-interval` | The same, for the balance before the transaction and its sub-transactions |
 
+A sub-transaction can give more than it takes, and then the transaction around it has to pay for the
+rest. `build` does that without being asked, as cardano-cli does, but it prints on stderr which
+sub-transactions these are and how much each lacks. With `--fee`, and in `build-raw`, it does not know
+the inputs, so look at the outputs yourself: `transaction view` prints every sub-transaction.
+
 Refused by name so far: PlutusV4 scripts, scripts as guards, and script witnesses in a
 sub-transaction. `sign`, `witness`, `assemble`, `txid`, `calculate-min-fee` and `submit` take the era
 from the file, with or without `dijkstra` in front.
@@ -326,13 +331,16 @@ The node validates the transaction (Phase-1 and Phase-2 for Plutus transactions)
 dugite-cli transaction view --tx-file tx.signed
 ```
 
-Output includes:
-- Transaction type
-- CBOR size
-- Transaction hash
-- Number of inputs and outputs
-- Fee
-- TTL (if set)
+It prints the type, the size and the hash of the transaction, and then every field of its body: the inputs, the outputs with their whole addresses, tokens, datums and reference scripts, the fee, the certificates, the withdrawals, the votes and so on. Of a Dijkstra transaction also the direct deposits, the guards, the conditions for account balances, and the body of each sub-transaction in the same way. A field that this version does not know is printed as `Unknown field`, with its CBOR. So read the output before you sign a transaction that you have from someone else.
+
+`debug transaction view` prints what cardano-cli 12 prints of a transaction, in JSON or with
+`--output-yaml` in YAML. cardano-cli leaves out the network, the auxiliary data hash and the script data
+hash, which `transaction view` has. With `--tx-body-file` instead of `--tx-file` it leaves out the
+signatures:
+
+```bash
+dugite-cli debug transaction view --tx-file tx.signed
+```
 
 `debug transaction view` shows everything in a Conway transaction, as cardano-cli 11.7 does, in JSON or
 with `--output-yaml` in YAML. With `--tx-body-file` instead of `--tx-file` it leaves out the

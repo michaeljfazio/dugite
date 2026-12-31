@@ -263,7 +263,9 @@ impl Setup {
         assert_eq!(decoder.array().unwrap(), Some(4));
         decoder.skip().unwrap();
         let body = hex::encode(&tx[1..decoder.position()]);
-        Ok((body, String::from_utf8(stdout).unwrap()))
+        // The fee is on stderr, as in cardano-cli 12.
+        assert!(stdout.is_empty(), "{args:?}");
+        Ok((body, String::from_utf8(stderr).unwrap()))
     }
 }
 
@@ -521,7 +523,7 @@ fn the_balanced_dijkstra_transaction_is_that_of_cardano_cli() {
     });
     let cases = setup.recorded["cases"].as_array().unwrap().iter();
     let cases: Vec<_> = cases.filter(|case| case["args"][0] == "build").collect();
-    assert_eq!(cases.len(), 9);
+    assert_eq!(cases.len(), 10);
     for case in cases {
         let out = setup.dir.path().join("out");
         let _ = std::fs::remove_file(&out);
@@ -539,8 +541,31 @@ fn the_balanced_dijkstra_transaction_is_that_of_cardano_cli() {
             assert!(error.contains("is spent twice"), "{error}");
         } else {
             assert!(output.status.success(), "{}: {error}", case["name"]);
-            let file: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
-            assert_eq!(file, case["file"], "{}", case["name"]);
+            // The keys in this order, with four spaces: every byte of cardano-cli's file.
+            let part = |key: &str| format!("    \"{key}\": {}", case["file"][key]);
+            let parts = ["type", "description", "cborHex"].map(part).join(",\n");
+            let file = std::fs::read_to_string(&out).unwrap();
+            assert_eq!(file, format!("{{\n{parts}\n}}\n"), "{}", case["name"]);
+            // As in cardano-cli nothing is on stdout.
+            assert!(output.stdout.is_empty(), "{}", case["name"]);
+            // Of the two sub-transactions only the one that lacks 12000000 lovelace is named.
+            let warnings: Vec<_> = error.lines().filter(|l| l.contains("pays for")).collect();
+            if case["name"] == "build_short" {
+                let [warning] = warnings[..] else {
+                    panic!("{error}");
+                };
+                let sub = setup.recorded["files"]["sub3"]["cborHex"].as_str().unwrap();
+                let sub = hex::decode(sub).unwrap();
+                let mut d = minicbor::Decoder::new(&sub);
+                d.array().unwrap();
+                let start = d.position();
+                d.skip().unwrap();
+                let id = dugite_primitives::hash::blake2b_256(&sub[start..d.position()]);
+                assert!(warning.contains(&id.to_hex()), "{warning}");
+                assert!(warning.ends_with(": 7000000 Lovelace"), "{warning}");
+            } else {
+                assert!(warnings.is_empty(), "{}: {error}", case["name"]);
+            }
         }
     }
     // The era of the command is that of the transaction, and the node must be in it.

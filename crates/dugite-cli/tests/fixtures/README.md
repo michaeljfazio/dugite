@@ -1,6 +1,6 @@
 # Answers recorded from cardano-cli
 
-These files hold what the real cardano-cli 11.7.0.0 of cardano-node 11.2.4 answered, and `n2c_pool_state_12.json`, `cardano_node_12`, `dijkstra_transaction` and `ledger_state` what cardano-cli 12.0.0.0 of cardano-node 12.0.1 did. Each names the version and git rev in its `cardano_cli` field, except `n2c_gov_replies.json`, which is a bare list. No dugite code took part in making them.
+These files hold what the real cardano-cli 11.7.0.0 of cardano-node 11.2.4 answered, and `n2c_pool_state_12.json`, `cardano_node_12`, `dijkstra_transaction`, `tx_view` and `ledger_state` what cardano-cli 12.0.0.0 of cardano-node 12.0.1 did. Each names the version and git rev in its `cardano_cli` field, except `n2c_gov_replies.json`, which is a bare list. No dugite code took part in making them.
 
 | File | Test |
 |---|---|
@@ -30,8 +30,8 @@ These files hold what the real cardano-cli 11.7.0.0 of cardano-node 11.2.4 answe
 | `tx_files/cardano-cli-11.7.json` | `tx_files.rs` |
 | `balance/cardano-cli-11.7.json` | `balance.rs` |
 | `param_update/cardano-cli-11.7.json` | `param_update.rs` |
-| `tx_view/cardano-cli-11.7.json` | `tx_view.rs` |
 | `dijkstra_transaction/cardano-cli-12.json` | `dijkstra_transaction.rs`, `balance.rs` |
+| `tx_view/cardano-cli-12.json` | `tx_view.rs` |
 | `cost_models/cardano-cli-11.7.json` | `cost_models.rs` |
 | `byron_keys/cardano-cli-11.7.json` | `byron_keys.rs` |
 | `hash_strings/anchors-cardano-cli-11.7.json` | `hash_strings.rs` |

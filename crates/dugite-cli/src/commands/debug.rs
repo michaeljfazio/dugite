@@ -6,19 +6,17 @@
 //!
 //! # `debug transaction view`
 //!
-//! A Conway transaction is shown as cardano-cli 11.7 shows it (`tx_view.rs`), decoded by the decoder
-//! of the node. The file is read by the reader of all `transaction` commands (`tx_file.rs`), which
-//! also takes the body files of earlier versions. As cardano-cli 11.7 it also shows Dijkstra
-//! transactions, in a form of its own and only as JSON, and none of an era before Conway.
+//! A transaction is shown as cardano-cli 12.0.0.0 shows it (`tx_view.rs`), decoded by the decoder of
+//! the node. The file is read by the reader of all `transaction` commands (`tx_file.rs`), which also
+//! takes the body files of earlier versions. As in cardano-cli, none of an era before Conway is shown.
 
 use super::friendly::json_yaml;
 use super::ledger_json;
-use super::min_fee::elements;
 use super::terminal::{printable, printable_json};
 use super::tx_file::Envelope;
 use super::tx_metadata::with_nesting_stack;
 use super::tx_view;
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
 use dugite_serialization::byron_genesis::byron_genesis_hash;
@@ -240,9 +238,6 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// The id of the era as `decode_transaction` takes it
-const DIJKSTRA: u16 = 7;
-
 fn cmd_view(
     output_yaml: bool,
     out_file: Option<&std::path::Path>,
@@ -256,17 +251,6 @@ fn cmd_view(
     };
     let file = Envelope::read(&path)?;
     let shown = match file.kind.as_str() {
-        "Tx DijkstraEra" => {
-            if output_yaml {
-                bail!("--output-yaml is not supported for a Dijkstra transaction");
-            }
-            // Also that nothing follows it, which the decoder does not say.
-            elements(&file.cbor)
-                .with_context(|| format!("no transaction in {}", path.display()))?;
-            let tx = dugite_serialization::decode::decode_transaction(DIJKSTRA, &file.cbor)
-                .map_err(|e| anyhow::anyhow!("failed to decode {}: {e}", path.display()))?;
-            serde_json::to_string_pretty(&tx)? + "\n"
-        }
         // cardano-cli reads these files and then refuses to show them.
         "TxSignedShelley" | "Tx AllegraEra" | "Tx MaryEra" | "Tx AlonzoEra" | "Tx BabbageEra" => {
             bail!(
@@ -280,7 +264,7 @@ fn cmd_view(
             let cbor = if file.is_body() { tx.cbor() } else { file.cbor };
             // Data and scripts can be nested as deep as they like.
             with_nesting_stack(|| {
-                let json = tx_view::conway(&cbor, unsigned)?;
+                let json = tx_view::view(tx.era, &cbor, unsigned)?;
                 Ok(match output_yaml {
                     true => json_yaml(&json),
                     false => ledger_json::pretty(&json),

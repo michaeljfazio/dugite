@@ -48,6 +48,7 @@ pub mod transaction;
 pub(crate) mod tx_file;
 pub mod tx_metadata;
 mod tx_outs;
+mod tx_text;
 mod tx_view;
 mod utxo_output;
 pub(crate) mod utxo_reply;

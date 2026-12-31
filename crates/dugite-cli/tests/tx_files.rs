@@ -370,7 +370,7 @@ fn view_prints_what_is_in_the_transaction() {
         "Type: Tx ConwayEra".to_owned(),
         format!("Transaction hash: {}", txid.trim_end()),
         format!("Inputs (1):\n  {}#0", "33".repeat(32)),
-        "Outputs (1):\n  [0] 1000000 lovelace (1.000000 ADA)\n      addr: 60".to_owned(),
+        "Outputs (1):\n  [0] 1000000 lovelace (1.000000 ADA)\n      addr: addr_test1".to_owned(),
         "Fee: 5 lovelace".to_owned(),
         format!("Collateral inputs (1):\n  {}#0", "44".repeat(32)),
     ] {
@@ -418,18 +418,17 @@ fn debug_view_shows_conway_and_dijkstra_only() {
     };
     let three = format!("83{body}a0f6");
     let four = format!("84{body}a0f5f6");
-    let conway = json!("5 Lovelace");
-    for (kind, cbor, era, fee, expected) in [
-        ("Tx ConwayEra", &four, "Conway", "/fee", &conway),
-        ("Tx ConwayEra", &three, "Conway", "/fee", &conway),
-        ("Tx DijkstraEra", &three, "Dijkstra", "/body/fee", &json!(5)),
+    for (kind, cbor, era) in [
+        ("Tx ConwayEra", &four, "Conway"),
+        ("Tx ConwayEra", &three, "Conway"),
+        ("Tx DijkstraEra", &three, "Dijkstra"),
     ] {
         let output = view(kind, cbor);
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{kind}: {error}");
         let tx: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(tx["era"], era);
-        assert_eq!(tx.pointer(fee), Some(expected), "{kind}");
+        assert_eq!(tx["fee"], "5 Lovelace", "{kind}");
         for cbor in [&format!("{cbor}00"), &body] {
             assert!(!view(kind, cbor).status.success(), "{kind}: {cbor}");
         }
