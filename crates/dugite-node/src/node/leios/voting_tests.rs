@@ -50,11 +50,11 @@ impl Voting {
     }
 
     fn start(&mut self) {
-        let ledger = Arc::clone(&self.h.node.ledger_state);
+        let ledgers = self.h.node.visible_chain.ledgers();
         let tip = self.h.node.visible_chain.our_tip();
         let voter = Voter::new(
             Arc::clone(&self.net),
-            ledger,
+            ledgers,
             tip,
             Arc::clone(&self.forging),
         );
@@ -112,6 +112,8 @@ impl Voting {
         let ls = self.h.node.ledger_state.read().await;
         self.h.node.publish_header_states(&ls);
         self.h.node.visible_chain.show_tip(OurTip::of(&ls));
+        drop(ls);
+        self.h.node.copy_ledger_for_forger().await;
     }
 
     /// A fork switch begins, as far as others see it.
@@ -197,9 +199,9 @@ impl Voting {
     async fn ready(&self, slot: SlotNo, header: Hash32, of: Announced) -> Result<(), NotVoted> {
         let hash = of.announcement().hash;
         let announcing = (LeiosPoint { slot, hash }, header);
-        let ledger = Arc::clone(&self.h.node.ledger_state);
+        let ledgers = self.h.node.visible_chain.ledgers();
         let from = self.onset(slot).await + TimeDelta::seconds(3);
-        make_ready(Arc::clone(&self.net), ledger, announcing, 1_000, from).await
+        make_ready(Arc::clone(&self.net), ledgers, announcing, 1_000, from).await
     }
 }
 
@@ -348,6 +350,7 @@ async fn what_rules_a_vote_out() {
     let mut ls = v.h.node.ledger_state.write().await;
     let output = ls.utxo.utxo_set.remove(&funds()).expect("control");
     drop(ls);
+    v.h.node.copy_ledger_for_forger().await;
     let invalid = v.ready(slot, HEADER, of).await;
     assert!(
         matches!(&invalid, Err(NotVoted::Invalid(why)) if why.contains("BadInputsUTxO")),
@@ -356,6 +359,7 @@ async fn what_rules_a_vote_out() {
     let mut ls = v.h.node.ledger_state.write().await;
     ls.utxo.utxo_set.insert(funds(), output);
     drop(ls);
+    v.h.node.copy_ledger_for_forger().await;
     assert_eq!(v.ready(slot, HEADER, of).await, Ok(()));
     let ls = v.h.node.ledger_state.read().await;
     assert!(ls.utxo.utxo_set.contains(&funds()), "nothing is applied");
@@ -431,6 +435,23 @@ async fn the_ledger_on_its_way_in_a_switch_is_not_our_tip() {
     assert_eq!(v.wait_for_votes(1).await[0].announcing_block, HEADER);
     v.running().await;
     assert_eq!(v.votes().await.len(), 1);
+}
+
+/// While a fork switch has rolled the ledger back, peers still see our tip, and what it
+/// announces is voted on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_that_was_rolled_back_does_not_hold_a_vote_up() {
+    let mut v = Voting::new(VOTER).await;
+    let slot = v.slot_ago(1).await;
+    let of = Announced::Payments;
+    let before = v.h.node.ledger_state.read().await.tip.clone();
+    v.tip(slot, HEADER, of).await;
+    v.switch_begins();
+    v.h.node.ledger_state.write().await.tip = before;
+    v.start();
+    v.stored(slot, of);
+    v.accepted(slot, HEADER, of, IN_TIME).await;
+    assert_eq!(v.wait_for_votes(1).await[0].announcing_block, HEADER);
 }
 
 /// The end of a switch wakes the voter: nothing else comes for what the new tip announces.

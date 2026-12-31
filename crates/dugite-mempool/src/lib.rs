@@ -2138,7 +2138,7 @@ impl Mempool {
             max_block_ex_mem,
             max_block_ex_steps,
             u64::MAX,
-            None,
+            &|| false,
             |tx| {
                 // TTL guard at forge-slot. Haskell `inInterval`
                 // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
@@ -2188,7 +2188,7 @@ impl Mempool {
     /// the caller has the ledger state to measure them in; the running total is bounded by
     /// `max_block_ref_scripts` like every other dimension of the block (#1889).
     ///
-    /// No candidate is judged after `until`: the block takes what was accepted by then.
+    /// No candidate is judged once `is_over`: the block takes what was accepted by then.
     #[allow(clippy::too_many_arguments)]
     pub fn get_txs_for_block_filtered(
         &self,
@@ -2197,7 +2197,7 @@ impl Mempool {
         max_block_ex_mem: u64,
         max_block_ex_steps: u64,
         max_block_ref_scripts: u64,
-        until: Option<std::time::Instant>,
+        is_over: &dyn Fn() -> bool,
         mut accept: impl FnMut(&Arc<Transaction>) -> Option<u64>,
     ) -> Vec<Transaction> {
         // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
@@ -2236,7 +2236,7 @@ impl Mempool {
             if !seen.insert(*tx_hash) {
                 continue;
             }
-            if until.is_some_and(|until| std::time::Instant::now() >= until) {
+            if is_over() {
                 break;
             }
             // Clone the entry out so the map shard is not held across `accept`.
@@ -4742,7 +4742,7 @@ mod tests {
             u64::MAX,
             u64::MAX,
             u64::MAX,
-            None,
+            &|| false,
             |_| Some(0),
         );
         let hashes: Vec<_> = picked.iter().map(|tx| tx.hash).collect();
@@ -5934,7 +5934,7 @@ mod tests {
             let accept = |tx: &Arc<Transaction>| (tx.hash != refused).then_some(0);
             let max = u64::MAX;
             let txs =
-                pool().get_txs_for_block_filtered(10, usize::MAX, max, max, max, None, accept);
+                pool().get_txs_for_block_filtered(10, usize::MAX, max, max, max, &|| false, accept);
             txs.iter().map(|tx| tx.hash).collect::<Vec<_>>()
         };
         assert_eq!(selected(invalid), [root, valid, child]);

@@ -15,7 +15,7 @@ use super::connection_lifecycle::tests::{
     candidate_of, has_candidate, header_at, in_genesis_state, lifecycle_of, lifecycle_on,
     metrics_of, set_active_slots_and_csj, spawn_chainsync,
 };
-use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
+use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::empty_topology_tests::{counted_clock, with_hang_guard};
 use super::era_tag_tests::Harness;
 use super::forge_clock_tests::{capture_logs, one_log_test_at_a_time};
@@ -940,7 +940,7 @@ struct Side {
     h: Harness,
     lc: ConnectionLifecycleManager,
     failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
-    fetched: mpsc::Receiver<FetchedBlock>,
+    fetched: mpsc::Receiver<super::forge_task::ToApply>,
     pm: NodePeerManager,
 }
 
@@ -994,7 +994,7 @@ impl Side {
 
     async fn apply_what_was_fetched(&mut self) {
         while let Ok(fetched) = self.fetched.try_recv() {
-            self.h.node.apply_fetched_block(fetched).await;
+            self.h.node.apply_fetched_block(fetched.fetched()).await;
         }
     }
 

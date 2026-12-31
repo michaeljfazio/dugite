@@ -240,10 +240,10 @@ async fn a_forged_block_the_ledger_cannot_judge_is_withdrawn() {
     assert_eq!(count(&m.forge_failures), 1);
 }
 
-/// The selected chain is a block ahead of the ledger. A block on the ledger's tip would lose to
-/// it, so none is made; the slots count as missed, and forging goes on once the two agree.
+/// The selected chain is a block ahead of the validated one. Our block is made where the
+/// validated one ends, as cardano-node's is: the current chain there is validated to its end.
 #[tokio::test(flavor = "multi_thread")]
-async fn no_block_is_made_while_the_ledger_is_behind_the_selected_chain() {
+async fn a_block_is_made_on_the_validated_chain() {
     let (mut h, parent, ahead) = node_and_next().await;
     h.enable_forging().await;
     {
@@ -257,17 +257,20 @@ async fn no_block_is_made_while_the_ledger_is_behind_the_selected_chain() {
     assert_ne!(chain, parent);
     let m = h.node.metrics.clone();
     let from = ahead.slot().0 + 1;
-    let missed = count(&m.forge_slots_missed_total);
-    assert_eq!(h.forge_first_block_in(from, from + 12).await, None);
-    assert_eq!(count(&m.forge_slots_missed_total), missed + 12);
-    assert_eq!(count(&m.leader_checks_total), 0);
-    assert_eq!(h.chain_db_tip_point().await, chain);
-
-    let mut db = h.node.chain_db.write().await;
-    db.rollback_to_point(&parent).expect("cut");
-    drop(db);
-    let forged = h.forge_first_block_in(from + 12, EPOCH_LENGTH - 1).await;
-    assert!(forged.is_some(), "forging goes on");
+    h.node.copy_ledger_for_forger().await;
+    let forging = h.node.forging.clone();
+    let session = forging.begin().await.expect("credentials");
+    let mut ours = None;
+    for slot in from..EPOCH_LENGTH - 1 {
+        ours = h.node.forger().forge(&session, SlotNo(slot)).await;
+        if ours.is_some() {
+            break;
+        }
+    }
+    let ours = ours.expect("a slot to lead");
+    assert_eq!(Some(ours.prev_hash()), parent.hash());
+    assert_eq!(ours.block_number(), ahead.block_number());
+    assert_eq!(count(&m.forge_slots_missed_total), 0);
 }
 
 /// What is wrong here is not the block its hash names: nothing is stored and the hash is not

@@ -4,7 +4,7 @@
 use super::connection_lifecycle::tests::{
     candidates_of, lifecycle_on, metrics_of, set_fetched_blocks_tx, Candidates,
 };
-use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
+use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
 use crate::genesis_peer_state::PeerStateRegistry;
@@ -167,7 +167,7 @@ pub(super) struct Net {
     _db: tempfile::TempDir,
     pub(super) addr: SocketAddr,
     registry: Arc<PeerStateRegistry>,
-    pub(super) fetched: mpsc::Receiver<FetchedBlock>,
+    pub(super) fetched: mpsc::Receiver<super::forge_task::ToApply>,
     chainsync: MuxChannel,
     blockfetch: MuxChannel,
     pub(super) ours: Vec<TestBlock>,

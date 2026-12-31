@@ -176,7 +176,7 @@ struct Net {
     registry: Arc<PeerStateRegistry>,
     chain_db: Arc<dugite_storage::SharedChainDb>,
     selection: ChainSelHandle,
-    fetched: mpsc::Receiver<FetchedBlock>,
+    fetched: mpsc::Receiver<super::forge_task::ToApply>,
     chainsync: MuxChannel,
     blockfetch: MuxChannel,
     ours: Vec<TestBlock>,
@@ -357,7 +357,8 @@ impl Net {
             let got = tokio::time::timeout(SOON, self.fetched.recv())
                 .await
                 .expect("the block arrives")
-                .unwrap();
+                .unwrap()
+                .fetched();
             assert_eq!(*got.block.hash(), b.hash());
             arrived.push(got);
         }

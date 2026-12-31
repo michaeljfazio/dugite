@@ -662,13 +662,14 @@ fn the_selection_ends_when_its_time_is_up() {
     let mempool = Mempool::new(MempoolConfig::default());
     let ids = admit_chain(&mempool, 5, 4, 300).expect("chain admitted");
     let take = |limit: Duration, each: Duration| {
-        let until = Some(Instant::now() + limit);
+        let until = Instant::now() + limit;
+        let is_over = || Instant::now() >= until;
         let max = u64::MAX;
         let accept = |_: &std::sync::Arc<Transaction>| {
             std::thread::sleep(each);
             Some(0)
         };
-        let txs = mempool.get_txs_for_block_filtered(9, 1 << 20, max, max, max, until, accept);
+        let txs = mempool.get_txs_for_block_filtered(9, 1 << 20, max, max, max, &is_over, accept);
         txs.iter().map(|tx| tx.hash).collect::<Vec<_>>()
     };
     assert_eq!(take(Duration::ZERO, Duration::ZERO), []);

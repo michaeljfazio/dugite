@@ -207,6 +207,7 @@ async fn a_peers_failing_transaction_pays_its_collateral_in_our_block() {
         Some(&basis),
         500,
         &Default::default(),
+        &|| false,
     );
     let flags: Vec<_> = forged.iter().map(|tx| (tx.hash, tx.is_valid)).collect();
     assert_eq!(flags, [(id(&fails), false), (id(&passes), true)]);
@@ -283,6 +284,7 @@ async fn a_peers_failing_dijkstra_transaction_is_marked_in_our_block_only() {
         Some(&basis),
         500,
         &none,
+        &|| false,
     );
     let mut block = block_on(&ls, slot, forged);
     let body =

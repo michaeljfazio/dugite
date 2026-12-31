@@ -1542,6 +1542,7 @@ async fn a_fetched_block_names_its_connection() {
         .await
         .expect("the block is delivered")
         .unwrap();
+    let delivered = delivered.fetched();
     assert_eq!(delivered.block.hash(), block.hash());
     assert_eq!(delivered.connection, number);
     let scores = {

@@ -484,7 +484,7 @@ async fn after_a_reload_blocks_carry_the_new_certificate_and_kes_key() {
 
 /// A demotion that arrives while a leadership check is in progress: the check
 /// is dropped before the leader election, and the demotion is not acknowledged
-/// until it has ended. The check is held at its first step by the ledger lock.
+/// until it has ended. The check is held at its first step by the ChainDB's lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_demotion_drops_a_leadership_check_in_progress() {
     let (mut h, tip, paths) = node_with_files(false).await;
@@ -492,14 +492,16 @@ async fn a_demotion_drops_a_leadership_check_in_progress() {
     hide(&paths.kes);
     let reloader = h.node.forging_reloader();
     let before = h.ledger_tip_point().await;
-    let ledger = h.node.ledger_state.clone().write_owned().await;
+    h.node.copy_ledger_for_forger().await;
+    let chain_db = h.node.chain_db.clone();
+    let db = chain_db.write().await;
     let started = h.node.forging.replacements_started();
 
     let forging = h.node.forging.clone();
 
-    let forge = h.node.try_forge_block_at(SlotNo(slot));
+    let forge = h.node.forge_on_copies_at(SlotNo(slot));
     let demote = async {
-        // The forge is polled first and waits for the ledger.
+        // The forge is polled first and waits for the ChainDB.
         let mut reload = tokio::spawn(async move { reloader.reload().await });
         until("the replacement starts", || {
             forging.replacements_started() == started + 1
@@ -509,7 +511,7 @@ async fn a_demotion_drops_a_leadership_check_in_progress() {
             tokio::time::timeout(SETTLE, &mut reload).await.is_err(),
             "acknowledged while a leadership check was in progress"
         );
-        drop(ledger);
+        drop(db);
         reload.await.expect("reload")
     };
     let ((), update) = tokio::join!(biased; forge, demote);
@@ -517,7 +519,11 @@ async fn a_demotion_drops_a_leadership_check_in_progress() {
     assert_eq!(update, ForgingUpdate::Disabled);
     assert_eq!(leader_checks(&h), 0, "no election ran");
     assert_eq!(h.ledger_tip_point().await, before, "nothing was forged");
-    assert_eq!(h.node.leadership.last_slot, None, "the slot is not spent");
+    assert_eq!(
+        h.node.forger().leadership.last_slot,
+        None,
+        "the slot is not spent"
+    );
 }
 
 /// A demotion that arrives once the block is signed and on its way into the
@@ -597,7 +603,7 @@ async fn one_reload_rotates_the_kes_key_without_stopping_forging() {
 
 /// A forge that won its election and is superseded before signing gives its
 /// slot back, and the new credentials forge in that same slot. The forge is held
-/// between the election and the signature by the ledger lock.
+/// between the election and the signature by the lock of the era history.
 #[tokio::test(flavor = "multi_thread")]
 async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
     let (mut h, tip, _paths) = node_with_files(false).await;
@@ -607,18 +613,11 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
     let forging = h.node.forging.clone();
     let started = forging.replacements_started();
     let metrics = h.node.metrics.clone();
-    let ledger = h.node.ledger_state.clone();
-    let chain_db = h.node.chain_db.clone();
-    let db = chain_db.write().await;
+    let eras = h.node.era_history.clone().write_owned().await;
     write_credentials(h.dir.path(), 1, 0x44);
 
     let forge = h.node.try_forge_block_at(SlotNo(slot));
     let rotate = async {
-        // The forge has read the ledger and waits for the ChainDB, without the ledger's
-        // lock. It asks for the ledger again after the election.
-        let held = ledger.clone().try_write_owned();
-        let held = held.expect("the check waits without the ledger");
-        drop(db);
         until("the leader election", || {
             metrics.leader_checks_total.load(Ordering::Relaxed) == 1
         })
@@ -628,7 +627,7 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
             forging.replacements_started() == started + 1
         })
         .await;
-        drop(held);
+        drop(eras);
         reload.await.expect("reload")
     };
     let ((), update) = tokio::join!(biased; forge, rotate);
@@ -636,7 +635,11 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
     assert_eq!(update, ForgingUpdate::Enabled);
     assert_eq!(leader_checks(&h), 1, "the first election ran");
     assert_eq!(h.ledger_tip_point().await, before, "nothing was signed");
-    assert_eq!(h.node.leadership.last_slot, None, "the slot is given back");
+    assert_eq!(
+        h.node.forger().leadership.last_slot,
+        None,
+        "the slot is given back"
+    );
 
     h.node.try_forge_block_at(SlotNo(slot)).await;
     assert_eq!(h.ledger_tip_point().await.slot(), Some(SlotNo(slot)));
@@ -720,6 +723,7 @@ fn sighup_starts_and_stops_a_running_producer() {
         // A clock that moves only when the test says so: no reload, however
         // slow, takes it past the forecast window of a node that forges nothing.
         let (now, slot_now) = stepped_clock(&h, tip + 1).await;
+        h.node.wall_clock_slot_for_test = Some(tip + 1);
         h.node.slot_clock_now_for_test = Some(now);
         let metrics = h.node.metrics.clone();
         let forging = h.node.forging.clone();

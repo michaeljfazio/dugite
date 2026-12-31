@@ -9,7 +9,7 @@
 //! (`HardFork/Combinator/Block.hs` L62-71), and both end the connection.
 
 use super::connection_lifecycle::tests::lifecycle_of;
-use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
+use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::fetch_test_net::{dial, SOON};
 use super::header_check_tests::wins;
@@ -165,7 +165,7 @@ struct Us {
     lc: ConnectionLifecycleManager,
     /// Nobody reads the reports; the channel stays open.
     _failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
-    fetched: mpsc::Receiver<FetchedBlock>,
+    fetched: mpsc::Receiver<super::forge_task::ToApply>,
     pm: NodePeerManager,
     /// Where the peers' chain leaves ours.
     fork: Wire,
@@ -271,7 +271,7 @@ impl Us {
         while self.tips().await != [tip.clone(), tip.clone()] {
             assert!(start.elapsed() < SOON, "{case}: at {:?}", self.tips().await);
             while let Ok(fetched) = self.fetched.try_recv() {
-                self.h.node.apply_fetched_block(fetched).await;
+                self.h.node.apply_fetched_block(fetched.fetched()).await;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

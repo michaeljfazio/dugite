@@ -2862,8 +2862,14 @@ impl LedgerState {
     /// credentials, are left out: no rule for a transaction reads them.
     pub fn clone_for_mempool(&self) -> Self {
         let c = &self.certs;
+        // Without `mark`, which also stands in for `set`, the stake of the live delegations elects
+        // leaders ([`Self::pool_distribution_for_slot`]).
+        let stake_distribution = match self.epochs.snapshots.mark {
+            Some(_) => StakeDistributionState::default(),
+            None => c.stake_distribution.clone(),
+        };
         let certs = CertSubState {
-            stake_distribution: StakeDistributionState::default(),
+            stake_distribution,
             script_stake_credentials: Default::default(),
             delegations: c.delegations.clone(),
             pool_params: Arc::clone(&c.pool_params),

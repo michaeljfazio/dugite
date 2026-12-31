@@ -31,6 +31,7 @@ mod fetched_hashes;
 pub(crate) mod forge_check;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
+mod forge_task;
 pub(crate) mod forge_watch;
 pub(crate) mod forging_control;
 #[cfg(unix)]
@@ -97,7 +98,6 @@ use crate::node::peer_connection::{ConnectionNumber, PeerConnection, PeerConnect
 use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
-use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_network::accept::shortened;
@@ -106,7 +106,6 @@ use dugite_network::{Governor, GovernorConfig, PeerTargets};
 
 use crate::node::n2c_query::QueryHandler;
 
-use crate::node::forge_check::ForgeMode;
 use crate::node::networking::{DiffusionMode, NextDial, NodePeerManager, PeerManagerConfig};
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -1600,7 +1599,7 @@ pub struct Node {
     /// Runs the decision loop that assigns fetch ranges to per-peer workers.
     /// Receiver for blocks fetched by per-peer BlockFetch workers.
     /// The main run loop consumes these and applies them to the ledger.
-    fetched_blocks_rx: Option<mpsc::Receiver<FetchedBlock>>,
+    fetched_blocks_rx: Option<mpsc::Receiver<forge_task::ToApply>>,
     /// Cross-block Phase-2 (Plutus) pooling window for bulk-sync CPU saturation
     /// (`DUGITE_DEFER_PHASE2_WINDOW`, default 0 = OFF). When > 0, during catch-up
     /// (`!at_tip`) `apply_fetched_block` applies each block's STATE inline but
@@ -1900,8 +1899,8 @@ pub struct Node {
     /// timestamp is unused.
     last_volatile_wal_sync: Instant,
 
-    /// What the leadership checks remember from one slot to the next.
-    leadership: forge_check::LeadershipChecks,
+    /// Makes this node's blocks. `run` gives it to its task.
+    forger: Option<forge_task::Forger>,
 
     /// Block ingestion back-pressure flag set by the disk monitor.
     ///
@@ -4601,7 +4600,7 @@ impl Node {
             switching_fork,
             over_the_gap: Default::default(),
             last_volatile_wal_sync: Instant::now(),
-            leadership: Default::default(),
+            forger: None,
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip,
             // Snapshot worker (issue #695): channel + handle are set
@@ -6818,7 +6817,8 @@ impl Node {
             .filter(|&n| n > 0)
             .unwrap_or(FETCHED_BLOCKS_CHANNEL_CAP);
         let (fetched_blocks_tx, fetched_blocks_rx) =
-            mpsc::channel::<FetchedBlock>(fetched_blocks_cap);
+            mpsc::channel::<forge_task::ToApply>(fetched_blocks_cap);
+        let own_blocks_tx = fetched_blocks_tx.clone();
         let (peer_failure_tx, peer_failure_rx) = mpsc::channel::<(SocketAddr, PeerFailureKind)>(64);
         let (keepalive_rtt_tx, keepalive_rtt_rx) = mpsc::channel::<(SocketAddr, f64)>(256);
         let candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>> =
@@ -6930,7 +6930,7 @@ impl Node {
             );
             let voter = leios::voting::Voter::new(
                 Arc::clone(&leios),
-                Arc::clone(&self.ledger_state),
+                self.visible_chain.ledgers(),
                 self.visible_chain.our_tip(),
                 Arc::clone(&self.forging),
             );
@@ -7212,12 +7212,23 @@ impl Node {
             .expect("keepalive_rtt_rx was just set");
 
         // Slot clock — wakes at each slot boundary (era-aware, exact). Runs on
-        // every node, as Haskell's `hardForkBlockchainTime` does; a block
-        // producer also checks for a leadership opportunity at each wake.
+        // every node, as Haskell's `hardForkBlockchainTime` does. The forger's
+        // task follows it too.
         let mut clock_fatal: Option<forge_clock::ClockStop> = None;
         // It is its own task (see `forge_clock::spawn_slot_clock`), so nothing
         // this loop does can delay it.
         let mut slot_clock = forge_clock::spawn_slot_clock(self.slot_clock());
+
+        // It has the last slot that was checked, so there is only ever this one. If it
+        // panics, the node stops, as cardano-node does with its linked thread.
+        let forger = self.forger.take().unwrap_or_else(|| self.new_forger());
+        let forging = forge_task::ForgeTask {
+            forger,
+            clock: slot_clock.slot_rx.clone(),
+            blocks: own_blocks_tx,
+            shutdown: shutdown_rx.clone(),
+        };
+        tasks.spawn_may_end("forging", forging.run());
 
         // A SIGHUP that replaced the forging credentials.
         let mut forging_rx = self.forging.subscribe();
@@ -7345,11 +7356,9 @@ impl Node {
                 // once per CHANGE, with the latest value. A fatal
                 // `SystemClockMovedBack` arrives on the same channel and the node
                 // stops in order (Phase-2 flush, then the snapshot).
-                // Runs on EVERY node; only the leadership check it drives is
-                // producer-only. Second in this `biased` select: an arm placed
-                // after the fetched-block arm is never polled while that queue
-                // always has a block, so a block-apply burst delays the check by
-                // at most the one arm body in progress.
+                // The leadership check is not here but in the forger's task
+                // (`forge_task`). An arm placed after the fetched-block arm is
+                // never polled while that queue always has a block.
                 changed = slot_clock.slot_rx.changed() => {
                     if let Some(stop) = self.on_slot_clock_change(changed, &mut slot_clock).await {
                         clock_fatal = Some(stop);
@@ -7358,14 +7367,9 @@ impl Node {
                 }
 
                 // ── Forging reconfigured by a SIGHUP ────────────────────
-                // Haskell forks a new forging thread, whose `knownSlotWatcher`
-                // runs for the current slot at once. A slot already checked is
-                // not checked again (`LeadershipChecks::last_slot`).
+                // The forger waits for a copy of the ledger, if it had none.
                 Ok(()) = forging_rx.changed() => {
-                    let wake = slot_clock.slot_rx.borrow().as_wake();
-                    if let Some(Ok(slot)) = wake {
-                        self.on_clock_wake(Ok(slot)).await;
-                    }
+                    self.show_applied_chain(visible_chain::Step::Tick).await;
                 }
 
                 // ── An endorser block is complete ───────────────────────
@@ -7416,7 +7420,7 @@ impl Node {
                 // This matches Haskell `ChainDB.addBlock`: every block
                 // reaches ChainDB unconditionally; chain selection owns
                 // all routing decisions.
-                Some(fetched) = fetched_blocks_rx.recv(), if open.blocks => {
+                Some(block) = fetched_blocks_rx.recv(), if open.blocks => {
                     // Issue #742 Fix 2 — ChainSelStarvation edge recording
                     // (Haskell ChainDB `getChainSelMessage`): the dequeue that
                     // ends a starvation period stamps EndedAt(now) (CAS from
@@ -7425,7 +7429,12 @@ impl Node {
                     if let Some(ref lc) = self.connection_lifecycle {
                         lc.chainsel_dequeued();
                     }
-                    self.apply_fetched_block(fetched).await;
+                    match block {
+                        forge_task::ToApply::Fetched(fetched) => {
+                            self.apply_fetched_block(fetched).await;
+                        }
+                        forge_task::ToApply::Own(own) => self.apply_own_block(own).await,
+                    }
                     // Cross-block Phase-2 pooling flush: drain the deferred window
                     // when its REDEEMER count reaches the memory-safety cap
                     // (`defer_phase2_max_items` — the primary trigger, since a
@@ -8232,9 +8241,6 @@ impl Node {
             return Some(forge_clock::ClockStop::TaskDied);
         }
         let signal = slot_clock.slot_rx.borrow_and_update().clone();
-        if let forge_clock::SlotSignal::Slot(slot, began) = &signal {
-            self.leadership.times.slot_began(*slot, *began);
-        }
         let wake = signal.as_wake()?;
         self.on_clock_wake(wake)
             .await
@@ -8243,8 +8249,8 @@ impl Node {
 
     /// What the run loop does with one result of the slot clock.
     ///
-    /// A slot: a block producer runs its leadership check for it; any other
-    /// node does nothing more (the clock still ran, so a rewind is seen).
+    /// A slot: blocks that waited for it, and a reselection that is due. The leadership check is
+    /// the forger's (`forge_task`).
     /// `SystemClockMovedBack`: Haskell throws it from the blockchain-time
     /// thread (`HardFork.hs` L150-151) and the rethrow policy shuts the node
     /// down (`RethrowPolicy.hs` L83-84), for every node, producer or not.
@@ -8261,22 +8267,13 @@ impl Node {
     ) -> Option<forge_clock::SystemClockMovedBack> {
         if wake.is_ok() {
             self.release_early_blocks().await;
-            // A pending reselection first: a block forged on the selection it is
-            // about to replace would be forged on the losing chain. With nothing
-            // better stored, the pass costs one look at the fork tips.
+            // With nothing better stored, the pass costs one look at the fork tips.
             if self.reselect.take() {
                 self.reprocess_stored_blocks().await;
             }
         }
         match wake {
-            Ok(Some(slot)) => {
-                self.try_forge_block_at(slot).await;
-                None
-            }
-            Ok(None) => {
-                self.try_forge_block().await;
-                None
-            }
+            Ok(_) => None,
             Err(fatal) => {
                 error!(
                     error = %fatal,
@@ -10407,6 +10404,14 @@ impl Node {
         // the last block's list would miss is refused as already spent, and its pooled
         // children leave with it.
         self.pool_sync.ledger_moved(&confirmed).await;
+    }
+
+    /// Store and apply a block of ours. The forger waits until this is over.
+    async fn apply_own_block(&mut self, own: forge_task::OwnBlock) {
+        let forge_task::OwnBlock { block, processed } = own;
+        let outcome = self.store_and_apply_block(&block, BlockOrigin::Own).await;
+        self.settle_forged_block(&block, outcome).await;
+        drop(processed);
     }
 
     /// Store and apply a block that a peer served, see [`Self::store_and_apply_block`].
@@ -14057,20 +14062,6 @@ pub(crate) fn load_configured_dijkstra_genesis(
 }
 
 impl Node {
-    // ─── try_forge_block() ───────────────────────────────────────────────────
-
-    /// Attempt to forge a block if we are in block producer mode and are the slot leader.
-    ///
-    /// Called every slot when the node is caught up to the chain tip.
-    /// Convenience wrapper that reads the wall-clock slot and calls
-    /// `try_forge_block_at`.  Used by code paths where the slot hasn't
-    /// already been sampled (e.g. after catching up to tip).
-    pub(crate) async fn try_forge_block(&mut self) {
-        if let Some(wc) = self.current_wall_clock_slot().await {
-            self.try_forge_block_at(wc).await;
-        }
-    }
-
     /// Haskell `getIsInvalidBlock` for a forged block: chain selection put it
     /// in the invalid set.
     async fn forged_block_marked_invalid(&self, block: &dugite_primitives::block::Block) -> bool {
@@ -14338,280 +14329,60 @@ impl Node {
         }
     }
 
-    fn forge_context(&self) -> forge_check::ForgeContext {
-        forge_check::ForgeContext::new(
-            self.ledger_state.clone(),
+    fn new_forger(&self) -> forge_task::Forger {
+        let context = forge_check::ForgeContext::new(
+            self.visible_chain.ledgers(),
             self.ledger_seq.clone(),
-            self.chain_fragment.clone(),
             self.chain_db.clone(),
             self.metrics.clone(),
             &self.consensus,
+        );
+        forge_task::Forger::new(
+            self.forging.clone(),
+            context,
+            self.mempool.clone(),
+            self.pool_sync.clone(),
+            self.era_history.clone(),
+            self.ledger_halt.subscribe(),
+            self.config.node_protocol_version(),
         )
     }
+}
 
-    /// Try to forge a block at the given wall-clock slot.
-    ///
-    /// The slot is passed from the caller (sync loop forge ticker) to avoid
-    /// a TOCTOU race: the sync loop reads the wall clock once and passes the
-    /// same value here, preventing a double-forge if the clock advances
-    /// between the guard check and the actual forge attempt.
-    ///
-    /// The check sequence mirrors Haskell's
-    /// `Ouroboros.Consensus.NodeKernel.forkBlockForging` exactly:
-    /// 1. TraceStartLeadershipCheck
-    /// 2. TraceSlotIsImmutable (the chain ends with the immutable tip, which is not before
-    ///    current_slot; a chain without a block is not one of these, in slot 0 either)
-    /// 3. TraceBlockFromFuture (tip_slot > current_slot, strict)
-    ///    3b. TraceSlotBattle (tip_slot == current_slot — peer forged at our slot first)
-    /// 4. TraceBlockContext / TraceNoLedgerState (ledger state for prev-point)
-    /// 5. TraceLedgerState
-    /// 6. TraceNoLedgerView / TraceLedgerView (stability-window gate)
-    /// 7. TraceNodeCannotForge (PraosCannotForgeKeyNotUsableYet:
-    ///    wall-clock KES period < opcert start period)
-    /// 8. VRF leader election: TraceNodeNotLeader / TraceNodeIsLeader.
-    ///    Post-IsLeader: increment `dugite_forge_slot_battles_total` if
-    ///    forge_mode is SlotBattle (Haskell has no equivalent metric —
-    ///    operators infer slot battles from logs).
-    /// 9. TraceForgeTickedLedgerState / TraceForgingMempoolSnapshot
-    /// 10. TraceForgedBlock / TraceAdoptedBlock / TraceDidntAdoptBlock /
-    ///     TraceForgedInvalidBlock
-    pub(crate) async fn try_forge_block_at(
-        &mut self,
-        wall_clock_slot: dugite_primitives::time::SlotNo,
-    ) {
-        // Held until this function returns, so a SIGHUP that disables forging
-        // is not acknowledged while this check or its block is in progress.
-        let forging = self.forging.clone();
-        let Some(session) = forging.begin().await else {
-            self.leadership.times.not_due();
-            self.leadership.no_forging_key(&self.metrics);
-            return; // forging disabled, or relay-only mode
-        };
-        let creds = session.credentials();
-        // A halted ledger is on a tip the chain has left: forging on it
-        // would extend a dead fork.
-        if self.ledger_halted().is_some() {
-            self.leadership.times.not_due();
-            return;
+#[cfg(test)]
+impl Node {
+    /// The forger, for a test that does not `run` the node.
+    pub(crate) fn forger(&mut self) -> &mut forge_task::Forger {
+        if self.forger.is_none() {
+            self.forger = Some(self.new_forger());
         }
+        self.forger.as_mut().unwrap()
+    }
 
-        let ctx = self.forge_context();
-        // cardano-node elects and builds on the ledger state AT the point it chose
-        // (`withReadOnlyForkerAtPoint bcPrevPoint`, NodeKernel/Forge.hs L91-92,
-        // ouroboros-consensus 5.5.0.0), also if the chain has grown since. The state read
-        // here is the tip's: if a block was applied since the check, the same slot is
-        // checked again on the new tip.
-        let mut checked_again = false;
-        let (elected, live) = loop {
-            let Some(mut elected) = self.leadership.check(&ctx, &session, wall_clock_slot).await
-            else {
-                return;
-            };
-            if elected.battle_parent.is_none()
-                && matches!(elected.mode, ForgeMode::SlotBattle { .. })
-            {
-                // Before the ledger lock is taken: only the LedgerSeq's is held for the rebuild.
-                elected.battle_parent = ctx
-                    .slot_battle_parent(elected.slot, &elected.prev_hash)
-                    .await;
-            }
-            let live = self.ledger_state.read().await;
-            if live.tip.point == elected.tip {
-                break (elected, live);
-            }
-            let (from, to) = (&elected.tip, &live.tip.point);
-            if checked_again {
-                error!(
-                    target: "forge",
-                    slot = elected.slot.0,
-                    %from,
-                    %to,
-                    "TraceNoLedgerState: the ledger moved again during the forge — skipping forge",
-                );
-                return;
-            }
-            info!(
-                target: "forge",
-                slot = elected.slot.0,
-                %from,
-                %to,
-                "The ledger moved during the leadership check — checking the slot again",
-            );
-            checked_again = true;
-            // Nothing was signed for this slot, so it is not spent.
-            self.leadership.last_slot = elected.previous_slot;
+    /// The copy that the forger reads becomes that of the ledger as it is, whose tip is no
+    /// block that was shown if the test has put it there.
+    pub(crate) async fn copy_ledger_for_forger(&self) {
+        let copy = self.ledger_state.read().await.clone_for_mempool();
+        let db = self.chain_db.read().await;
+        self.visible_chain.publish(&db, copy);
+    }
+
+    /// What the forger's task and then the run loop do in a slot, one after the other.
+    pub(crate) async fn try_forge_block_at(&mut self, slot: dugite_primitives::time::SlotNo) {
+        self.copy_ledger_for_forger().await;
+        self.forge_on_copies_at(slot).await;
+    }
+
+    /// The same, on the copies as they are.
+    pub(crate) async fn forge_on_copies_at(&mut self, slot: dugite_primitives::time::SlotNo) {
+        let control = self.forging.clone();
+        let Some(session) = control.begin().await else {
+            return self.forger().does_not_forge();
         };
-        let forge_check::Elected {
-            slot: next_slot,
-            mode: forge_mode,
-            block_number,
-            prev_hash,
-            epoch_nonce,
-            battle_parent,
-            previous_slot,
-            tip: _,
-        } = elected;
-        if battle_parent.is_none() && matches!(forge_mode, ForgeMode::SlotBattle { .. }) {
-            return;
-        }
-
-        // ── Step 8: applyChainTick + mempool snapshot ─────────────────────────
-        // Haskell: applyChainTick → TraceForgeTickedLedgerState (Debug).
-        //          getSnapshotFor → TraceForgingMempoolSnapshot (Debug).
-        debug!(
-            target: "forge",
-            slot = next_slot.0,
-            "TraceForgeTickedLedgerState",
-        );
-
-        // Collect transactions from mempool using protocol params limits.
-        // Enforce byte-size AND execution-unit budgets so the forged block
-        // stays within maxBlockBodySize and maxBlockExecutionUnits.
-        //
-        // Both the era the block is stamped with and the capacity it is filled
-        // to are those of the ledger TICKED to the forging slot (#1240): the
-        // era a due hard fork enacts at this slot's epoch boundary, and the
-        // limits that boundary adopts. Haskell ticks first (`applyChainTick`
-        // in `getTickedLedgerState`) and forges in the ticked era; the
-        // untouched `ls.era` is the PREVIOUS era on the first block after a
-        // due fork, and the node's own `check_block_era` rejects that tag.
-        let base = match &battle_parent {
-            None => LedgerView::tip(&live),
-            Some(parent) => match LedgerView::parent(&live, parent) {
-                Some(view) => view,
-                None => {
-                    error!(
-                        target: "forge",
-                        slot = next_slot.0,
-                        ledger_tip = %live.tip.point,
-                        "TraceNoLedgerState: the ledger moved during the forge — skipping forge",
-                    );
-                    return;
-                }
-            },
-        };
-        let ls = base.state();
-        let (max_block_body_size, _, _) = ls.block_capacity_after_tick(next_slot.0);
-        let current_era = ls.era_at_slot_after_tick(next_slot.0);
-        // The highest version this software supports, NOT the on-chain ledger version, as
-        // cardano-node's `cardanoProtocolVersion`.
-        let protocol_version = self.config.node_protocol_version();
-        let oldest_header_major = ls.oldest_header_major_after_tick(next_slot.0);
-        // Every node would refuse the block, this one too: mainnet's Conway blocks may name
-        // one version above the chain's and no more.
-        if let Some(newest) = ls.newest_header_major_after_tick(next_slot.0) {
-            if protocol_version.major > newest {
-                self.count_forge_failure();
-                error!(
-                    target: "forge",
-                    slot = next_slot.0,
-                    node_version = protocol_version.major,
-                    highest_allowed = newest,
-                    "Not forging: the protocol version this node names in its blocks is more \
-                     than one above the chain's, and mainnet refuses such a block",
-                );
-                return;
-            }
-        }
-        // The pool as `implGetSnapshotFor` hands it to the forger: revalidated against the
-        // ledger ticked to the forging slot (#1623). The ledger read lock is held across the
-        // revalidation (as the post-block sweep holds it) and released before forging. The
-        // verdict runs at `next_slot`, so a tx whose TTL has expired there is left out, and so
-        // is every tx spending its outputs (an expired tx in a forged block was the proximate
-        // cause of forged block c777daed... being rejected by preview on 2026-04-27).
-        let slot_config = {
-            let mut sc = ls.slot_config;
-            let eh = self.era_history.read().await;
-            // Keyed on the tip of the state built on, as the post-block sweep keys it on the
-            // block it applied.
-            let tip =
-                dugite_primitives::time::SlotNo(ls.tip.point.slot().map(|s| s.0).unwrap_or(0));
-            if let Some(h) = eh.safe_zone_horizon_slot(tip) {
-                sc.safe_zone_horizon_slot = Some(h);
-            }
-            sc
-        };
-        let (recorded_basis, leaving) = self.pool_sync.for_a_block();
-        let transactions = forge_snapshot::forge_snapshot(
-            &self.mempool,
-            &base,
-            &slot_config,
-            next_slot,
-            recorded_basis.as_ref(),
-            // No limit on the count: the greatest prefix that the measure of a
-            // block allows (`getTransactionsToForge`, ouroboros-consensus 5.5.0.0
-            // `NodeKernel/Forge.hs`).
-            usize::MAX,
-            &leaving,
-        );
-        drop(live);
-        debug!(
-            target: "forge",
-            slot = next_slot.0,
-            mempool_size = transactions.len(),
-            "TraceForgingMempoolSnapshot",
-        );
-        let config = crate::forge::BlockProducerConfig {
-            protocol_version,
-            oldest_header_major,
-            max_block_body_size,
-            era: current_era,
-            slots_per_kes_period: self.consensus.slots_per_kes_period,
-            // Genesis-sourced policy bound (issue #1054) — must match the
-            // exact value `dugite_consensus::praos::validate_kes_period` uses
-            // on the receiving side, so forge-side rejects at the same
-            // boundary a peer (dugite or Haskell) would.
-            max_kes_evolutions: self.consensus.max_kes_evolutions,
-        };
-
-        // The last point before a signature exists. Nothing was signed for this
-        // slot, so it is not spent: replacement credentials may still check it.
-        if session.superseded() {
-            info!(
-                target: "forge",
-                slot = next_slot.0,
-                "Forging credentials are being replaced — dropping this forge before signing",
-            );
-            self.leadership.last_slot = previous_slot;
-            return;
-        }
-
-        // ── Step 9: Block.forgeBlock — TraceForgedBlock ───────────────────────
-        match crate::forge::forge_block(
-            creds,
-            &config,
-            next_slot,
-            block_number,
-            prev_hash,
-            &epoch_nonce,
-            transactions,
-        ) {
-            Ok((block, _)) => {
-                // Haskell: TraceForgedBlock (Info) — block has been constructed and signed.
-                info!(
-                    target: "forge",
-                    slot = next_slot.0,
-                    block_no = block_number.0,
-                    block_hash = %block.header.header_hash.to_hex(),
-                    txs = block.transactions.len(),
-                    "TraceForgedBlock",
-                );
-
-                // No exemption from the Limit on Eagerness: in Genesis mode a forged
-                // block the LoE does not reach is stored and not selected.
-                let outcome = self.store_and_apply_block(&block, BlockOrigin::Own).await;
-                self.settle_forged_block(&block, outcome).await;
-            }
-            Err(e) => {
-                self.count_forge_failure();
-                // Haskell: TraceForgeStateUpdateError (Critical) for KES key errors,
-                // or general forge failure.
-                error!(
-                    target: "forge",
-                    slot = next_slot.0,
-                    "TraceForgeStateUpdateError: block forging failed: {e}",
-                );
-            }
+        if let Some(block) = self.forger().forge(&session, slot).await {
+            let (processed, _) = tokio::sync::oneshot::channel();
+            self.apply_own_block(forge_task::OwnBlock { block, processed })
+                .await;
         }
     }
 }
@@ -15238,6 +15009,8 @@ mod forge_origin_tests;
 mod forge_sequence_tests;
 #[cfg(test)]
 mod forge_slot_battle_tests;
+#[cfg(test)]
+mod forge_task_tests;
 #[cfg(test)]
 mod forging_reload_tests;
 #[cfg(test)]

@@ -38,6 +38,12 @@ async fn the_key_follows_the_period_and_is_erased_at_its_end() {
         let before = h.ledger_tip_point().await;
         h.node.try_forge_block_at(SlotNo(slot)).await;
         let period = (slot / PERIOD) as u32;
+        // Looking ahead leaves the key where it is.
+        let forging = h.node.forging.clone();
+        let session = forging.begin().await.expect("forging is enabled");
+        let forger = h.node.forger();
+        forger.prepare(&session, SlotNo(slot + 1), &|| false).await;
+        drop(session);
         // Elected or not.
         assert_eq!(held_period(&h).await, Some(period), "slot {slot}");
         let now = h.ledger_tip_point().await;

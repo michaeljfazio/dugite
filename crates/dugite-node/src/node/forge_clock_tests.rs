@@ -571,7 +571,8 @@ async fn a_forward_excursion_jumps_and_its_correction_is_a_rewind() {
     assert!(bounded_wake(&mut sc).await.is_err());
 }
 
-/// Before the system start the clock waits for it, then reports its first slot.
+/// Before the system start the clock waits for it, then reports its first slot, and that it has
+/// waited for it: the forger makes no block in a slot in which the clock finds itself.
 #[tokio::test(start_paused = true)]
 async fn the_clock_waits_for_the_system_start() {
     let _serial = one_log_test_at_a_time().await;
@@ -579,6 +580,11 @@ async fn the_clock_waits_for_the_system_start() {
     let before = tokio::time::Instant::now();
     assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(0))));
     assert!(before.elapsed() >= Duration::from_secs(5));
+    assert!(sc.slot_began().is_some());
+
+    let (mut sc, _step) = steppable_forge_clock(at(&system_start(), 0.5));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(0))));
+    assert_eq!(sc.slot_began(), None);
 }
 
 /// What the run loop does with the slot clock: the clock is its own task

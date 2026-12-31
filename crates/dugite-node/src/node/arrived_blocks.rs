@@ -10,6 +10,7 @@
 //! next request once the queue is empty.
 
 use super::connection_lifecycle::FetchedBlock;
+use super::forge_task::ToApply;
 use std::future::Future;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -28,12 +29,12 @@ pub(super) enum Interrupted {
 pub(super) struct ArrivedBlocks {
     waiting: mpsc::UnboundedReceiver<FetchedBlock>,
     next: Option<FetchedBlock>,
-    to_node: mpsc::Sender<FetchedBlock>,
+    to_node: mpsc::Sender<ToApply>,
 }
 
 impl ArrivedBlocks {
     pub(super) fn new(
-        to_node: mpsc::Sender<FetchedBlock>,
+        to_node: mpsc::Sender<ToApply>,
     ) -> (mpsc::UnboundedSender<FetchedBlock>, Self) {
         let (arrived, waiting) = mpsc::unbounded_channel();
         let next = None;
@@ -58,7 +59,7 @@ impl ArrivedBlocks {
         let room = self.to_node.reserve().await;
         let room = room.map_err(|_| Interrupted::RunLoopEnded)?;
         if let Some(block) = self.next.take() {
-            room.send(block);
+            room.send(ToApply::Fetched(block));
         }
         Ok(())
     }
@@ -119,7 +120,7 @@ impl Drop for ArrivedBlocks {
                 return;
             };
             if let Some(block) = self.next.take() {
-                room.send(block);
+                room.send(ToApply::Fetched(block));
             }
         }
     }
@@ -149,9 +150,9 @@ mod tests {
             .collect()
     }
 
-    fn slots(node: &mut mpsc::Receiver<FetchedBlock>) -> Vec<u64> {
+    fn slots(node: &mut mpsc::Receiver<ToApply>) -> Vec<u64> {
         std::iter::from_fn(|| node.try_recv().ok())
-            .map(|fetched| fetched.block.slot().0)
+            .map(|fetched| fetched.fetched().block.slot().0)
             .collect()
     }
 

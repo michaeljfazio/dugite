@@ -2,29 +2,28 @@
 //!
 //! Haskell's forging thread (`forkBlockForging`, ouroboros-consensus 5.5.0.0
 //! `NodeKernel/Forge.hs`) checks the slot against the selected chain and its ledger without
-//! stopping whoever changes them. The check here needs no `&mut Node` for the same end. Of the
-//! ledger it needs only [`ForgeFacts`]. It is still the run loop that calls it, in line with
-//! block apply.
+//! stopping whoever changes them. So does the check here: it reads the copy of the ledger at the
+//! tip of the visible chain ([`super::visible_chain::TipLedgers`]).
 
 use std::sync::Arc;
 
-use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::OuroborosPraos;
 use dugite_ledger::ledger_seq::LedgerSeq;
 use dugite_ledger::state::header_state::HeaderClock;
-use dugite_ledger::state::ledger_view::ParentState;
+use dugite_ledger::state::ledger_view::{LedgerView, ParentState};
 use dugite_ledger::LedgerState;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_storage::chain_db::SharedChainDb;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 use tracing::{debug, error, info, warn};
 
 use super::forge_clock::CheckTimes;
 use super::forge_watch::{CannotLead, KesNotice, KesWatch, LeadChange, LeadWatch};
 use super::forging_control::ForgingSession;
+use super::visible_chain::{TipLedger, TipLedgers};
 use super::{is_new_leadership_slot, next_forged_block_number, should_skip_forge_for_catch_up};
 use crate::metrics::{KesPeriods, NodeMetrics};
 
@@ -37,8 +36,6 @@ pub(crate) struct ForgeFacts {
     pub(crate) block_number: BlockNo,
     pub(crate) era: Era,
     pub(crate) epoch: u64,
-    /// Without a stake snapshot (`mark` or `set`) the stake is that of the live delegations.
-    pub(crate) has_stake_snapshot: bool,
     /// The pool is in the ledger's pool registry. Read for the log only: the election asks
     /// the stake distribution, where a pool that has retired can still have stake.
     pub(crate) pool_registered: bool,
@@ -70,13 +67,11 @@ impl ForgeFacts {
                 total_active_stake,
             }
         };
-        let snapshots = &ls.epochs.snapshots;
         ForgeFacts {
             tip: ls.tip.point.clone(),
             block_number: ls.current_block_number(),
             era: ls.era,
             epoch: ls.epoch.0,
-            has_stake_snapshot: snapshots.set.is_some() || snapshots.mark.is_some(),
             pool_registered: ls.certs.pool_params.contains_key(pool_id),
             clock: HeaderClock::of(ls),
             forks: ls.known_forks(),
@@ -114,34 +109,57 @@ impl ForgeFacts {
 
 /// The genesis constants the check reads.
 #[derive(Debug, Clone, Copy)]
-struct ForgeParams {
+pub(super) struct ForgeParams {
     security_param: u64,
     active_slot_coeff_rational: (u64, u64),
-    slots_per_kes_period: u64,
-    max_kes_evolutions: u64,
+    pub(super) slots_per_kes_period: u64,
+    pub(super) max_kes_evolutions: u64,
 }
 
 /// What the check reads of the node. All of it is shared: it borrows nothing of the `Node`.
 pub(crate) struct ForgeContext {
-    ledger_state: Arc<RwLock<LedgerState>>,
+    pub(super) ledgers: watch::Receiver<TipLedgers>,
     ledger_seq: Arc<RwLock<LedgerSeq>>,
-    chain_fragment: Arc<RwLock<ChainFragment>>,
     chain_db: Arc<SharedChainDb>,
-    metrics: Arc<NodeMetrics>,
-    params: ForgeParams,
+    pub(super) metrics: Arc<NodeMetrics>,
+    pub(super) params: ForgeParams,
+}
+
+/// The ledger that a block is made on.
+pub(super) enum BuiltOn {
+    /// A tip of the visible chain, the one now or the one before it.
+    Tip(Arc<TipLedger>),
+    /// The state before that tip, which no copy was made of.
+    Rebuilt(Arc<TipLedger>, Box<ParentState>),
+}
+
+impl BuiltOn {
+    /// Everything but the UTxO.
+    pub(super) fn state(&self) -> &LedgerState {
+        match self {
+            Self::Tip(at) => &at.state,
+            Self::Rebuilt(_, parent) => parent.state(),
+        }
+    }
+
+    /// `None` if the state was not rebuilt from the tip's.
+    pub(super) fn view(&self) -> Option<LedgerView<'_>> {
+        match self {
+            Self::Tip(at) => Some(LedgerView::tip(&at.state)),
+            Self::Rebuilt(tip, parent) => LedgerView::parent(&tip.state, parent),
+        }
+    }
 }
 
 /// The pool leads the slot: what its block is made on.
 pub(crate) struct Elected {
-    /// The ledger's tip that the check was made on.
-    pub(crate) tip: Point,
     pub(crate) slot: SlotNo,
     pub(crate) mode: ForgeMode,
     pub(crate) block_number: BlockNo,
     pub(crate) prev_hash: Hash32,
     pub(crate) epoch_nonce: Hash32,
-    /// The parent's state in a slot battle, if the check needed it.
-    pub(crate) battle_parent: Option<ParentState>,
+    /// The ledger at the block's predecessor.
+    pub(super) on: BuiltOn,
     /// [`LeadershipChecks::last_slot`] before this check, to give the slot back with.
     pub(crate) previous_slot: Option<u64>,
 }
@@ -183,6 +201,8 @@ pub(crate) struct LeadershipChecks {
     pub(crate) last_slot: Option<u64>,
     /// How late the checks are. Measured, never read for a decision.
     pub(crate) times: CheckTimes,
+    /// There was no copy of a ledger to check the last slot with, so it was not checked.
+    pub(super) lacks_ledger: bool,
     /// Whether the forge has said that our chain is too far behind the clock for a
     /// ledger view. Cleared once our tip is back in range.
     pub(crate) no_ledger_view_reported: bool,
@@ -303,7 +323,7 @@ impl LeadershipChecks {
         }
     }
 
-    /// Steps 1 to 8 of `Node::try_forge_block_at` for `wall_clock_slot`. `None`: no block is
+    /// Steps 1 to 8 of [`super::forge_task::Forger::forge`] for `wall_clock_slot`. `None`: no block is
     /// to be made in it. The log and the metrics say why.
     pub(crate) async fn check(
         &mut self,
@@ -328,24 +348,25 @@ impl LeadershipChecks {
             ctx.params.security_param,
             ctx.params.active_slot_coeff_rational,
         );
-        // One look at the ledger answers everything below: its lock is not held on. The walk
-        // over the pools for the facts is only made in range.
-        let (own_tip_slot, facts) = {
-            let ls = ctx.ledger_state.read().await;
-            // The credentials are being replaced: this forger is the one Haskell
-            // cancels. The run loop checks the slot with the new ones, if any.
-            if session.superseded() {
-                return None;
-            }
-            let own_tip_slot = ls.tip.point.slot().map(|s| s.0);
-            let behind =
-                should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window);
-            let facts = (!behind).then(|| ForgeFacts::of(&ls, &creds.pool_id));
-            (own_tip_slot, facts)
+        // One look, at the ChainDB and the copy that belongs to its visible tip.
+        let (immutable_tip, visible_tip, ledgers) = {
+            let db = ctx.chain_db.read().await;
+            let ledgers = ctx.ledgers.borrow().clone();
+            (db.get_immutable_tip(), db.visible_tip(), ledgers)
         };
+        // The credentials are being replaced: this forger is the one Haskell
+        // cancels. The slot is checked with the new ones, if any.
+        if session.superseded() {
+            return None;
+        }
+        let newest = ledgers.newest.as_ref();
+        let own_tip = newest.map_or(&visible_tip, |at| &at.state.tip.point);
+        let own_tip_slot = own_tip.slot().map(|s| s.0);
+        let behind = should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window);
+        self.lacks_ledger = newest.is_none();
         // For the log only: the origin is not a block in slot 0.
         let tip_slot = own_tip_slot.unwrap_or(0);
-        let Some(facts) = facts else {
+        if behind {
             self.times.not_due();
             if !std::mem::replace(&mut self.no_ledger_view_reported, true) {
                 error!(
@@ -361,6 +382,15 @@ impl LeadershipChecks {
             return None;
         };
         self.no_ledger_view_reported = false;
+        let Some(tip_ledger) = newest else {
+            // Forging has just begun, or we have only now come this near to the clock: the
+            // copy is about to be made.
+            self.times.not_due();
+            debug!(target: "forge", current_slot, "No copy of the ledger yet");
+            return None;
+        };
+        // The walk over the pools for the facts is only made in range.
+        let facts = ForgeFacts::of(&tip_ledger.state, &creds.pool_id);
 
         // ── Once per slot ────────────────────────────────────────────────────
         // Every forge entry passes here. Haskell runs the forge once per slot
@@ -457,11 +487,7 @@ impl LeadershipChecks {
         //
         // The fragment is empty when the chain ends with the immutable tip, whether or not the
         // VolatileDB still has a copy of that block.
-        let (immutable_tip, chain_tip, visible_tip) = {
-            let db = ctx.chain_db.read().await;
-            (db.get_immutable_tip(), db.get_tip(), db.visible_tip())
-        };
-        let ends_immutable = chain_tip.point == immutable_tip.point && facts.tip == chain_tip.point;
+        let ends_immutable = facts.tip == immutable_tip.point;
         if ends_immutable && own_tip_slot.is_some_and(|slot| slot >= current_slot) {
             error!(
                 target: "forge",
@@ -507,19 +533,13 @@ impl LeadershipChecks {
                 return None;
             }
             std::cmp::Ordering::Equal => {
-                // Slot battle: read the tip header to extract its parent's
-                // hash and the tip's own block_no. The competing block we
-                // are about to forge will reuse those values verbatim.
-                let tip_header = ctx.chain_fragment.read().await.headers().back().cloned();
-                let Some(tip_header) =
-                    tip_header.filter(|h| facts.tip.hash() == Some(&h.header_hash))
+                let (Some(tip_hash), Some(prev_hash)) = (facts.tip.hash(), tip_ledger.prev_hash)
                 else {
                     error!(
                         target: "forge",
                         current_slot,
-                        chain_tip = %chain_tip.point,
-                        ledger_tip = %facts.tip,
-                        "TraceNoLedgerState: the ledger is not at the block to compete with — \
+                        tip = %facts.tip,
+                        "TraceNoLedgerState: the block to compete with is not stored — \
                          skipping forge",
                     );
                     return None;
@@ -538,15 +558,15 @@ impl LeadershipChecks {
                     target: "forge",
                     current_slot,
                     tip_slot,
-                    competing_with = %tip_header.header_hash.to_hex(),
-                    block_no = tip_header.block_number.0,
-                    parent_hash = %tip_header.prev_hash.to_hex(),
+                    competing_with = %tip_hash.to_hex(),
+                    block_no = facts.block_number.0,
+                    parent_hash = %prev_hash.to_hex(),
                     "TraceSlotBattle: forging competing block — same slot, same \
                      block_no, same parent as existing tip",
                 );
                 ForgeMode::SlotBattle {
-                    block_number: tip_header.block_number,
-                    prev_hash: tip_header.prev_hash,
+                    block_number: facts.block_number,
+                    prev_hash,
                 }
             }
             std::cmp::Ordering::Less => ForgeMode::ExtendTip,
@@ -556,35 +576,26 @@ impl LeadershipChecks {
         // ── Step 4: TraceBlockContext / TraceNoLedgerState ───────────────────
         // Haskell: `ChainDB.withReadOnlyForkerAtPoint bcPrevPoint`:
         // if prev-point is no longer on the selected chain → TraceNoLedgerState (Error) + exitEarly.
-        // cardano-node builds on the tip of the SELECTED chain (`mkCurrentBlockContext`,
-        // NodeKernel/Forge.hs L212-258, ouroboros-consensus 5.5.0.0). Our state is the ledger's,
-        // which follows the selection inside the run loop, so the two agree here unless a
-        // selected block could not be applied. A block on the ledger's tip would then lose to
-        // the chain we have.
+        // cardano-node builds on the tip of its current chain, which is validated to its end
+        // (`mkCurrentBlockContext`, NodeKernel/Forge.hs L212-258, ouroboros-consensus 5.5.0.0).
+        // Ours is the visible one, and the copy of the ledger is changed with it. Only when the
+        // visible chain is cut back, to where the scripts have been run or below a refused
+        // block, is there no copy for its tip. The maintenance tick sees to it that this ends
+        // (`check_visible_chain`).
         //
-        // Haskell's current chain is validated to its end, and so is our visible one. A ledger
-        // that is not at its tip is ahead of the store, has scripts still to run, or is on a
-        // chain that a selection is about to leave. The maintenance tick sees to it that this
-        // ends (`check_visible_chain`).
-        //
-        // Unless the ledger has moved since the facts were read: then they are old, not the
-        // ledger. As in Haskell the election goes on at the point it was begun at, and the
-        // caller, which compares that point with the ledger, checks the slot again.
-        let ahead = chain_tip.point != facts.tip && chain_tip.block_number >= facts.block_number;
-        if (ahead || visible_tip != facts.tip)
-            && ctx.ledger_state.read().await.tip.point == facts.tip
-        {
+        // While a block is being applied, however long that takes, the visible chain still ends
+        // at its predecessor, and a block of ours is made there, as in cardano-node.
+        if visible_tip != facts.tip {
             ctx.metrics
                 .forge_slots_missed_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             error!(
                 target: "forge",
                 current_slot,
-                chain_tip = %chain_tip.point,
                 %visible_tip,
                 ledger_tip = %facts.tip,
-                "TraceNoLedgerState: the ledger is not at the tip of the selected and validated \
-                 chain — skipping forge",
+                "TraceNoLedgerState: there is no ledger state for the tip of the validated chain — \
+                 skipping forge",
             );
             return None;
         }
@@ -744,30 +755,22 @@ impl LeadershipChecks {
             at
         };
         // In a slot battle all of this belongs to the state of the PARENT, as Haskell reads it
-        // from a forker at `bcPrevPoint` (NodeKernel/Forge.hs L81-115). Rebuilding that state
-        // takes longer than the check itself, and most checks end in "not leader", so it waits
-        // until the pool leads wherever the tip gives the same answer.
-        let tip_decides = match forge_mode {
-            ForgeMode::ExtendTip => true,
-            ForgeMode::SlotBattle { .. } => ctx
-                .ledger_seq
-                .read()
-                .await
-                .newest_block_keeps_leadership(&facts.tip, facts.has_stake_snapshot),
+        // from a forker at `bcPrevPoint` (NodeKernel/Forge.hs L81-115).
+        let (on, leads_by) = match forge_mode {
+            ForgeMode::ExtendTip => (BuiltOn::Tip(tip_ledger.clone()), leadership(&facts)),
+            ForgeMode::SlotBattle { .. } => {
+                let on = ctx
+                    .slot_battle_parent(next_slot, &prev_hash, &ledgers)
+                    .await?;
+                let leads_by = leadership(&ForgeFacts::of(on.state(), &creds.pool_id));
+                (on, leads_by)
+            }
         };
-        let mut battle_parent = None;
         let LeadershipFacts {
             epoch_nonce,
             pool_stake,
             total_active_stake,
-        } = if tip_decides {
-            leadership(&facts)
-        } else {
-            let parent = ctx.slot_battle_parent(next_slot, &prev_hash).await?;
-            let from_parent = leadership(&ForgeFacts::of(parent.state(), &creds.pool_id));
-            battle_parent = Some(parent);
-            from_parent
-        };
+        } = leads_by;
 
         // cardano-node traces `TraceNodeNotLeader` in every such slot and gives no reason.
         let cannot_lead = CannotLead::of(pool_stake, total_active_stake, facts.pool_registered);
@@ -851,31 +854,28 @@ impl LeadershipChecks {
         }
 
         Some(Elected {
-            tip: facts.tip,
             slot: next_slot,
             mode: forge_mode,
             block_number,
             prev_hash,
             epoch_nonce,
-            battle_parent,
+            on,
             previous_slot: previous_leadership_slot,
         })
     }
 }
 
 impl ForgeContext {
-    pub(crate) fn new(
-        ledger_state: Arc<RwLock<LedgerState>>,
+    pub(super) fn new(
+        ledgers: watch::Receiver<TipLedgers>,
         ledger_seq: Arc<RwLock<LedgerSeq>>,
-        chain_fragment: Arc<RwLock<ChainFragment>>,
         chain_db: Arc<SharedChainDb>,
         metrics: Arc<NodeMetrics>,
         consensus: &OuroborosPraos,
     ) -> Self {
         ForgeContext {
-            ledger_state,
+            ledgers,
             ledger_seq,
-            chain_fragment,
             chain_db,
             metrics,
             params: ForgeParams {
@@ -887,45 +887,43 @@ impl ForgeContext {
         }
     }
 
-    /// The state before the ledger's newest block, for a block that competes with it: Haskell's
-    /// forker at `bcPrevPoint` (NodeKernel/Forge.hs L81-115). `None`, with
+    /// The state before the newest tip, for a block that competes with it: Haskell's forker at
+    /// `bcPrevPoint` (NodeKernel/Forge.hs L81-115). It is that of the tip before, or after a fork
+    /// switch or a start the one that undoing the newest block gives. `None`, with
     /// `TraceNoLedgerState`, when the LedgerSeq cannot give the state of `prev_hash`.
     pub(super) async fn slot_battle_parent(
         &self,
         slot: SlotNo,
         prev_hash: &Hash32,
-    ) -> Option<ParentState> {
+        ledgers: &TipLedgers,
+    ) -> Option<BuiltOn> {
+        let is_parent = |at: &&Arc<TipLedger>| at.state.tip.point.hash() == Some(prev_hash);
+        if let Some(before) = ledgers.before.as_ref().filter(is_parent) {
+            return Some(BuiltOn::Tip(Arc::clone(before)));
+        }
+        let tip = ledgers.newest.as_ref()?;
         let started = std::time::Instant::now();
-        let (parent, incoherent) = {
+        let parent = {
             let seq = self.ledger_seq.read().await;
-            let parent = tokio::task::block_in_place(|| ParentState::rebuild(&seq));
-            (parent, seq.is_incoherent())
+            tokio::task::block_in_place(|| ParentState::rebuild(&seq))
         };
-        if parent.is_none() && !incoherent {
+        let on = parent.map(|parent| BuiltOn::Rebuilt(Arc::clone(tip), Box::new(parent)));
+        // The LedgerSeq goes with the live ledger, which may have moved on.
+        let on = on.filter(|on| {
+            let at = &on.state().tip.point;
+            // The first block of a chain names no block, or the genesis hash.
+            let is_parent = at.denotes_origin() || at.hash() == Some(prev_hash);
+            is_parent && on.view().is_some()
+        });
+        if on.is_none() {
             // Expected for a while after a restart, a re-anchor or catching up.
             warn!(
                 target: "forge",
                 current_slot = slot.0,
                 parent_hash = %prev_hash.to_hex(),
-                "TraceNoLedgerState: the state before the newest block is not at hand yet — \
+                "TraceNoLedgerState: no ledger state for the parent of the competing block — \
                  skipping this slot battle",
             );
-            return None;
-        }
-        let parent = parent.filter(|parent| {
-            let at = &parent.state().tip.point;
-            // The first block of a chain names no block, or the genesis hash.
-            at.denotes_origin() || at.hash() == Some(prev_hash)
-        });
-        if parent.is_none() {
-            error!(
-                target: "forge",
-                current_slot = slot.0,
-                parent_hash = %prev_hash.to_hex(),
-                "TraceNoLedgerState: no ledger state for the parent of the competing block — \
-                 skipping forge",
-            );
-            return None;
         }
         debug!(
             target: "forge",
@@ -933,6 +931,34 @@ impl ForgeContext {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "Rebuilt the ledger state of the competing block's parent",
         );
-        parent
+        on
+    }
+
+    /// Whether the pool will lead `slot`, by the newest tip as it is now, and the ledger there.
+    /// Nothing is counted or logged, and nothing is decided by it: the slot is checked when it
+    /// begins.
+    pub(super) fn leads_ahead(
+        &self,
+        creds: &crate::forge::BlockProducerCredentials,
+        slot: SlotNo,
+    ) -> Option<Arc<TipLedger>> {
+        let on = self.ledgers.borrow().newest.clone()?;
+        let facts = ForgeFacts::of(&on.state, &creds.pool_id);
+        if facts.tip.slot().is_some_and(|tip| tip >= slot)
+            || facts.era_at_slot(slot.0) < Era::Babbage
+        {
+            return None;
+        }
+        let at = facts.leadership_at(slot.0);
+        let leads = at.pool_stake > 0
+            && crate::forge::check_slot_leadership(
+                creds,
+                slot,
+                &at.epoch_nonce,
+                at.pool_stake,
+                at.total_active_stake,
+                self.params.active_slot_coeff_rational,
+            );
+        leads.then_some(on)
     }
 }

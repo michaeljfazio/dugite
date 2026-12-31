@@ -5,7 +5,7 @@
 use super::connection_lifecycle::tests::{candidates_of, metrics_of};
 use super::connection_lifecycle::tests::{has_headers, ingestion_of, lifecycle_on, set_max_range};
 use super::connection_lifecycle::tests::{set_fetched_blocks_tx, spawn_blockfetch};
-use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
+use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::era_tag_tests::Harness;
 use super::fetch_test_net::{chain, TestBlock, US};
 use super::forge_clock_tests::{capture_logs, one_log_test_at_a_time};
@@ -152,7 +152,7 @@ async fn blocks_dropped_for_lack_of_disk_space_arrive_once_there_is_space() {
         for _ in &blocks {
             let rx = h.node.fetched_blocks_rx.as_mut().unwrap();
             let block = tokio::time::timeout(SOON, rx.recv()).await;
-            let block = block.expect("the block arrives").unwrap();
+            let block = block.expect("the block arrives").unwrap().fetched();
             h.node.apply_fetched_block(block).await;
         }
         if !has_space {
@@ -178,7 +178,7 @@ struct Worker {
     _failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     _dir: tempfile::TempDir,
     remote: Remote,
-    fetched: mpsc::Receiver<FetchedBlock>,
+    fetched: mpsc::Receiver<super::forge_task::ToApply>,
     full: Arc<AtomicBool>,
 }
 
@@ -225,7 +225,7 @@ impl Worker {
     /// a second.
     async fn next_slot(&mut self) -> Option<u64> {
         let next = tokio::time::timeout(QUIET, self.fetched.recv()).await;
-        next.ok()?.map(|fetched| fetched.block.slot().0)
+        next.ok()?.map(|block| block.fetched().block.slot().0)
     }
 
     /// How often in a row the peer has failed.
@@ -411,7 +411,8 @@ async fn the_rest_of_a_batch_waits_for_disk_space() {
     worker.full.store(true, Ordering::Relaxed);
     for b in &blocks[..2] {
         worker.remote.serve(&[&b.cbor]).await;
-        worker.fetched.recv().await.unwrap().on_its_way.put_off();
+        let block = worker.fetched.recv().await.unwrap().fetched();
+        block.on_its_way.put_off();
     }
     let long = Duration::from_secs(600);
     assert_eq!(worker.remote.asked_for(long).await, None);

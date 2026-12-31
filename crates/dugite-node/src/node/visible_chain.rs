@@ -5,12 +5,14 @@
 //! wakes their followers, so nothing else announces a block or a roll back.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use dugite_ledger::LedgerState;
 use dugite_primitives::block::Point;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::leios::LeiosPoint;
-use dugite_storage::Shown;
+use dugite_primitives::time::SlotNo;
+use dugite_storage::{ChainDB, Shown};
 use parking_lot::Mutex;
 use tokio::sync::watch;
 use tracing::{error, trace, warn};
@@ -61,11 +63,33 @@ impl OurTip {
     }
 }
 
+/// The ledger at a tip of the visible chain: a copy, so that whoever forges or votes on it waits
+/// for no block that is being applied, and no rollback takes it away.
+///
+/// Like every copy it holds on to the files that the UTxO store had then
+/// ([`LedgerState::clone_for_mempool`]).
+#[derive(Debug)]
+pub(super) struct TipLedger {
+    pub(super) state: LedgerState,
+    /// The predecessor of the tip. `None` if the tip is no block of the VolatileDB.
+    pub(super) prev_hash: Option<Hash32>,
+}
+
+/// The ledgers at the last two tips. The one before is the state of the predecessor, unless a
+/// fork switch lies between them: a block of ours that competes with the tip is made on it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TipLedgers {
+    pub(super) newest: Option<Arc<TipLedger>>,
+    pub(super) before: Option<Arc<TipLedger>>,
+}
+
 /// What was logged last, so that a state that lasts is logged once, and what others wait for.
 #[derive(Debug, Default)]
 pub(super) struct Watched {
     /// The tip of the visible chain, as of the last time the ledger was there.
     tip: watch::Sender<OurTip>,
+    /// The ledger there, while somebody forges and the chain is not far behind the clock.
+    ledgers: watch::Sender<TipLedgers>,
     last: Mutex<Option<&'static str>>,
     /// Ledger and visible chain, as a tick found them apart and asked for a selection.
     apart: Mutex<Option<(Point, Point)>>,
@@ -81,6 +105,43 @@ impl Watched {
     /// The tip of the visible chain. A fork switch changes it once, when it has settled.
     pub(super) fn our_tip(&self) -> watch::Receiver<OurTip> {
         self.tip.subscribe()
+    }
+
+    pub(super) fn ledgers(&self) -> watch::Receiver<TipLedgers> {
+        self.ledgers.subscribe()
+    }
+
+    /// Whether the copy at `tip` is still to be made.
+    fn lacks_ledger(&self, tip: &Point) -> bool {
+        let ledgers = self.ledgers.borrow();
+        ledgers.newest.as_ref().map(|at| &at.state.tip.point) != Some(tip)
+    }
+
+    /// `state` is the ledger at the tip of the visible chain of `db`, which stays locked
+    /// meanwhile, so that the two are never seen apart. Returns the copy that is not needed any
+    /// more, for the caller to drop without that lock.
+    pub(super) fn publish(&self, db: &ChainDB, state: LedgerState) -> Option<Arc<TipLedger>> {
+        let hash = state.tip.point.hash();
+        let link = hash.and_then(|hash| db.get_volatile_block_link(hash));
+        let prev_hash = link.map(|(_, _, prev_hash)| prev_hash);
+        let new = Arc::new(TipLedger { state, prev_hash });
+        let mut dropped = None;
+        self.ledgers.send_modify(|ledgers| {
+            let same = |old: &Arc<TipLedger>| old.state.tip.point == new.state.tip.point;
+            let old = ledgers.newest.replace(Arc::clone(&new));
+            dropped = match old {
+                Some(old) if !same(&old) => ledgers.before.replace(old),
+                old => old,
+            };
+        });
+        dropped
+    }
+
+    /// Nobody needs the copies now.
+    fn drop_ledgers(&self) {
+        if self.ledgers.borrow().newest.is_some() {
+            drop(self.ledgers.send_replace(TipLedgers::default()));
+        }
     }
 
     pub(super) fn show_tip(&self, new: OurTip) {
@@ -141,6 +202,26 @@ impl Drop for Watched {
 }
 
 impl Node {
+    /// Whether the ledger at `tip` is to be copied for the forger and the voter: only if we
+    /// forge, and only while a slot of now can be forecast from it.
+    async fn needs_tip_ledger(&self) -> impl Fn(&Point) -> bool {
+        let now = match self.forging.is_enabled() {
+            true => self.current_wall_clock_slot().await,
+            false => None,
+        };
+        let window = dugite_consensus::stability_window_slots(
+            self.consensus.security_param,
+            self.consensus.active_slot_coeff_rational,
+        );
+        move |tip| {
+            let behind = |now: SlotNo| {
+                let tip = tip.slot().map(|slot| slot.0);
+                super::should_skip_forge_for_catch_up(tip, now.0, window)
+            };
+            now.is_some_and(|now| !behind(now))
+        }
+    }
+
     /// Let the visible chain follow the ledger, whose tip is validated. Called wherever the
     /// ledger has got to a new tip and the selection has settled on it, before anyone is told.
     ///
@@ -152,27 +233,42 @@ impl Node {
         }
         // The Plutus scripts of the blocks from here on are still to be run.
         let unconfirmed = self.pending_phase2_anchor.as_ref();
-        let (ledger, tip) = match unconfirmed.filter(|_| !self.pending_phase2.is_empty()) {
-            Some(anchor) => (anchor.clone(), None),
+        let is_needed = self.needs_tip_ledger().await;
+        let (ledger, tip, copy) = match unconfirmed.filter(|_| !self.pending_phase2.is_empty()) {
+            Some(anchor) => (anchor.clone(), None, None),
             None => {
-                let tip = OurTip::of(&*self.ledger_state.read().await);
-                (tip.point.clone(), Some(tip))
+                let ledger = self.ledger_state.read().await;
+                let tip = OurTip::of(&ledger);
+                let is_needed = is_needed(&tip.point);
+                if !is_needed {
+                    self.visible_chain.drop_ledgers();
+                }
+                let copy = is_needed && self.visible_chain.lacks_ledger(&tip.point);
+                let copy = copy.then(|| ledger.clone_for_mempool());
+                (tip.point.clone(), Some(tip), copy)
             }
         };
         // The usual tick, four times a second, waits for no reader.
         if step == Step::Tick {
             let db = self.chain_db.read().await;
             if db.visible_tip() == ledger && db.get_tip().point == ledger {
+                let old = copy.and_then(|copy| self.visible_chain.publish(&db, copy));
+                drop(db);
+                drop(old);
                 self.visible_chain.is_new(None);
                 self.visible_chain.apart.lock().take();
                 return;
             }
         }
-        let (shown, visible, selected) = {
+        let (shown, visible, selected, old) = {
             let mut db = self.chain_db.write().await;
             let shown = db.show_chain_to(&ledger);
-            (shown, db.visible_tip(), db.get_tip().point)
+            let visible = db.visible_tip();
+            let copy = copy.filter(|_| visible == ledger);
+            let old = copy.and_then(|copy| self.visible_chain.publish(&db, copy));
+            (shown, visible, db.get_tip().point, old)
         };
+        drop(old);
         if let Some(tip) = tip.filter(|tip| tip.point == visible) {
             self.visible_chain.show_tip(tip);
         }

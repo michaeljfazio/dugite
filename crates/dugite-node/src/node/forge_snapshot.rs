@@ -578,6 +578,10 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
 /// before it made is read from that tx. The scripts run again as `recorded_basis` says.
 ///
 /// Txs in `leaving` are not taken.
+///
+/// It ends when `is_over` says so, which is asked before each tx. What it has by then goes into
+/// the block.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn forge_snapshot(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
@@ -586,6 +590,7 @@ pub(crate) fn forge_snapshot(
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
     leaving: &HashSet<TransactionHash>,
+    is_over: &dyn Fn() -> bool,
 ) -> Vec<Transaction> {
     if mempool.is_empty() {
         return Vec::new();
@@ -609,18 +614,26 @@ pub(crate) fn forge_snapshot(
         recorded_basis,
         max_count,
         leaving,
+        is_over,
     )
 }
 
-/// How long the forger looks for transactions (`unpreparedTimeLimit`, ouroboros-consensus 12.0.1
-/// `NodeKernel/Forge.hs`). What it has by then goes into the block. An unoptimized build may take
-/// longer in the tests that count what a block takes.
+/// How long the forger looks for transactions in the slot itself (`unpreparedTimeLimit`,
+/// ouroboros-consensus 12.0.1 `NodeKernel/Forge.hs`). An unoptimized build may take longer in the
+/// tests that count what a block takes.
 const SELECT_FOR: Duration = match cfg!(all(test, debug_assertions)) {
     true => Duration::from_secs(30),
     false => Duration::from_millis(100),
 };
 
+/// The time that the forger has from now on, if it has not prepared its block.
+pub(super) fn select_time() -> impl Fn() -> bool {
+    let until = Instant::now() + SELECT_FOR;
+    move || Instant::now() >= until
+}
+
 /// [`forge_snapshot`] without the rule for the first block of an epoch.
+#[allow(clippy::too_many_arguments)]
 fn snapshot_at(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
@@ -629,6 +642,7 @@ fn snapshot_at(
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
     leaving: &HashSet<TransactionHash>,
+    is_over: &dyn Fn() -> bool,
 ) -> Vec<Transaction> {
     let ls = base.state();
     let ticked = ls.protocol_params_after_tick(forge_slot.0);
@@ -641,6 +655,7 @@ fn snapshot_at(
         forge_slot,
         recorded_basis,
         max_count,
+        is_over,
         |tx, view, params, rerun| {
             if leaving.contains(&tx.hash) {
                 return Err(PooledTxRefusal::Leaving);
@@ -691,6 +706,7 @@ fn forge_snapshot_by(
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
+    is_over: &dyn Fn() -> bool,
     verdict: impl FnMut(
         &Transaction,
         &KeptSoFarView<'_, LedgerView<'_>>,
@@ -711,7 +727,7 @@ fn forge_snapshot_by(
         max_count,
         capacity,
         base,
-        started + SELECT_FOR,
+        is_over,
         verdict,
     );
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -753,7 +769,7 @@ fn select(
     max_count: usize,
     capacity: TxMeasure,
     base: &LedgerView<'_>,
-    until: Instant,
+    is_over: &dyn Fn() -> bool,
     mut verdict: impl FnMut(
         &Transaction,
         &KeptSoFarView<'_, LedgerView<'_>>,
@@ -806,7 +822,7 @@ fn select(
         capacity.ex_mem,
         capacity.ex_steps,
         capacity.ref_scripts_bytes,
-        Some(until),
+        is_over,
         accept,
     );
     (txs, dropped)
@@ -959,6 +975,7 @@ pub(super) mod tests {
             Some(&basis),
             500,
             &Default::default(),
+            &|| false,
         )
         .iter()
         .map(|t| t.hash)
@@ -1148,6 +1165,7 @@ pub(super) mod tests {
             Some(&basis),
             500,
             &Default::default(),
+            &|| false,
         );
         let hashes = forged.iter().map(|t| t.hash).collect();
         let verdict = ls.clone().apply_block(
@@ -2351,6 +2369,7 @@ pub(super) mod tests {
             Some(&basis),
             500,
             &Default::default(),
+            &|| false,
         );
         let forged_hashes: Vec<Hash32> = forged.iter().map(|t| t.hash).collect();
 
@@ -2452,20 +2471,21 @@ pub(super) mod tests {
     /// pool (a `Node` cannot be built in a unit test, so the call site is pinned at the source).
     #[test]
     fn the_forge_path_selects_through_the_ticked_snapshot() {
-        let src = include_str!("mod.rs");
+        let src = include_str!("forge_task.rs");
         let forge = src
-            .find("TraceForgeTickedLedgerState")
+            .find("\"TraceForgeTickedLedgerState\"")
             .expect("the forge step exists");
         let tail = &src[forge..];
+        assert_eq!(src.matches(" forge_snapshot(\n").count(), 1, "in `choose`");
         let snapshot = tail
-            .find("forge_snapshot::forge_snapshot(")
+            .find("self.choose(")
             .expect("the forger selects through the ticked snapshot");
         let forge_block = tail
             .find("crate::forge::forge_block(")
             .expect("and then forges");
         assert!(snapshot < forge_block);
         assert!(
-            !tail[..forge_block].contains("get_txs_for_block_with_ex_units_at("),
+            !src.contains("get_txs_for_block"),
             "no unfiltered pool selection between the tick and the forge"
         );
     }
@@ -2498,6 +2518,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 Some(&basis),
                 500,
+                &|| false,
                 |_, _, _, rerun| {
                     seen.push(rerun);
                     Ok(0)
@@ -2534,6 +2555,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 recorded,
                 500,
+                &|| false,
                 |_, _, params, rerun| {
                     calls.push((params.protocol_version_major, rerun));
                     Ok(0)
@@ -2653,6 +2675,7 @@ pub(super) mod tests {
             SlotNo(ls.first_slot_of_epoch(4) + 10),
             Some(&basis),
             500,
+            &|| false,
             |_, _, _, _| Ok(0),
         )
         .iter()
@@ -2790,6 +2813,7 @@ pub(super) mod tests {
                 recorded,
                 500,
                 &Default::default(),
+                &|| false,
             )
             .iter()
             .map(|t| t.hash)

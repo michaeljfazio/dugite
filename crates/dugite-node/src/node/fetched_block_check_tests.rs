@@ -52,7 +52,7 @@ async fn received(net: &mut Net, count: usize) -> Vec<dugite_primitives::hash::H
             .await
             .expect("the block arrives")
             .unwrap();
-        out.push(*fetched.block.hash());
+        out.push(*fetched.fetched().block.hash());
     }
     out
 }
@@ -84,7 +84,7 @@ async fn refused(
     }
     // They are on their way before the connection ends.
     let handed_on: Vec<_> = std::iter::from_fn(|| net.fetched.try_recv().ok())
-        .map(|fetched| *fetched.block.hash())
+        .map(|fetched| *fetched.fetched().block.hash())
         .collect();
     assert_eq!(handed_on, hashes(&blocks[1..=good]));
     (net, blocks)

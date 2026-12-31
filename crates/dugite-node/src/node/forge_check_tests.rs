@@ -33,6 +33,14 @@ fn compare(ls: &LedgerState, pool: &Hash28) -> (Vec<Era>, usize, usize) {
         nonces.push(nonce);
         stakes.push(stake);
     }
+    // The forger reads a copy.
+    let copied = ForgeFacts::of(&ls.clone_for_mempool(), pool);
+    for slot in [0, EPOCH_LENGTH] {
+        let (at, in_copy) = (facts.leadership_at(slot), copied.leadership_at(slot));
+        assert_eq!(in_copy.epoch_nonce, at.epoch_nonce);
+        assert_eq!(in_copy.pool_stake, at.pool_stake);
+        assert_eq!(in_copy.total_active_stake, at.total_active_stake);
+    }
     eras.dedup();
     nonces.dedup();
     stakes.dedup();
@@ -67,6 +75,12 @@ async fn the_facts_are_the_ledgers_answers_around_a_boundary() {
     let set = ls.epochs.snapshots.set.take();
     assert_eq!(compare(&ls, &pool).2, 1);
     ls.epochs.snapshots.mark = None;
+    let delegator = Hash32::from_bytes([0x77; 32]);
+    ls.certs.delegations.insert(delegator, pool);
+    ls.certs.pool_params = set.as_ref().expect("a set").pool_params.clone();
+    let stakes = &mut ls.certs.stake_distribution.stake_map;
+    stakes.insert(delegator, Lovelace(1_000));
+    assert!(ls.pool_distribution_for_slot(0, &pool).0 > 0, "control");
     assert_eq!(compare(&ls, &pool).2, 1);
     ls.epochs.snapshots.set = set;
     compare(&ls, &pool);
@@ -89,9 +103,9 @@ async fn the_facts_are_the_ledgers_answers_around_a_hard_fork() {
     assert_eq!(compare(&ls, &pool).0, vec![Era::Babbage, Era::Conway]);
 }
 
-/// A block is applied while the check waits for the ChainDB, after it has taken its facts. The
-/// slot is checked again, and the block is built on the new tip. With the parent and number of
-/// the first check and the state of the new tip it would be a block that nobody adopts.
+/// A block becomes visible while the check waits for the ChainDB: the check takes the tip and
+/// the ledger there in one look, so it is built on. With the parent of one tip and the state of
+/// another it would be a block that nobody adopts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_block_applied_during_the_check_is_built_on() {
     let mut h = Harness::new(10).await;
@@ -108,8 +122,12 @@ async fn a_block_applied_during_the_check_is_built_on() {
     let seq = h.node.ledger_seq.clone();
     let fragment = h.node.chain_fragment.clone();
     let chain_db = h.node.chain_db.clone();
+    h.node.copy_ledger_for_forger().await;
+    let mut forger = h.node.new_forger();
+    let forging = h.node.forging.clone();
+    let session = forging.begin().await.expect("credentials");
     let mut db = chain_db.write().await;
-    let mut forge = Box::pin(h.node.try_forge_block_at(SlotNo(slot)));
+    let mut forge = Box::pin(forger.forge(&session, SlotNo(slot)));
     let waits = tokio::time::timeout(Duration::from_millis(500), &mut forge).await;
     assert!(waits.is_err(), "the check waits for the ChainDB");
     let delta = ledger
@@ -129,22 +147,24 @@ async fn a_block_applied_during_the_check_is_built_on() {
     assert!(selected.expect("stored"), "it is the tip");
     let at = Point::Specific(between.slot(), *between.hash());
     assert_eq!(db.show_chain_to(&at), dugite_storage::Shown::Moved);
+    h.node
+        .visible_chain
+        .publish(&db, ledger.read().await.clone_for_mempool());
     drop(db);
-    forge.await;
-
-    let Point::Specific(tip_slot, hash) = h.ledger_tip_point().await else {
-        panic!("a block tip");
-    };
-    assert_eq!(tip_slot, SlotNo(slot), "our block is adopted");
-    let stored = chain_db.read().await.get_block(&hash);
-    let ours = h.decode(&stored.expect("ChainDB read").expect("stored"));
-    let ours = ours.expect("decodes");
+    let ours = forge.await.expect("a block of ours");
     assert_eq!(ours.prev_hash(), between.hash());
     assert_eq!(ours.block_number().0, between.block_number().0 + 1);
     let metrics = &h.node.metrics;
-    assert_eq!(metrics.leader_checks_total.load(Ordering::Relaxed), 2);
-    assert_eq!(metrics.blocks_forged.load(Ordering::Relaxed), 1);
-    assert_eq!(h.node.leadership.last_slot, Some(slot));
+    assert_eq!(metrics.leader_checks_total.load(Ordering::Relaxed), 1);
+    assert_eq!(forger.leadership.last_slot, Some(slot));
+    let (processed, _) = tokio::sync::oneshot::channel();
+    let own = super::forge_task::OwnBlock {
+        block: ours.clone(),
+        processed,
+    };
+    h.node.apply_own_block(own).await;
+    let tip = h.ledger_tip_point().await;
+    assert_eq!(tip.hash(), Some(ours.hash()), "our block is adopted");
 }
 
 /// The harness's genesis and credentials: a certificate from KES period 0 with 62 evolutions.
@@ -166,7 +186,7 @@ async fn the_kes_periods_are_shown_and_the_last_ones_are_noticed() {
         (kes.current, kes.start, kes.expiry, kes.remaining),
         (0, 0, 62, 62)
     );
-    assert_eq!(h.node.leadership.kes_notice(), None);
+    assert_eq!(h.node.forger().leadership.kes_notice(), None);
 
     for (period, remaining, notice) in [
         (54, 8, None),
@@ -180,7 +200,11 @@ async fn the_kes_periods_are_shown_and_the_last_ones_are_noticed() {
         h.node.try_forge_block_at(SlotNo(slot)).await;
         let kes = h.node.metrics.kes.get().expect("a producer shows them");
         assert_eq!((kes.current, kes.remaining), (period, remaining));
-        assert_eq!(h.node.leadership.kes_notice(), notice, "period {period}");
+        assert_eq!(
+            h.node.forger().leadership.kes_notice(),
+            notice,
+            "period {period}"
+        );
     }
 
     // The files are gone and a SIGHUP was sent: a relay.
@@ -193,7 +217,7 @@ async fn the_kes_periods_are_shown_and_the_last_ones_are_noticed() {
         None,
         "a node without keys shows none"
     );
-    assert_eq!(h.node.leadership.kes_notice(), None);
+    assert_eq!(h.node.forger().leadership.kes_notice(), None);
 }
 
 /// Each reason for which the pool cannot lead is the one the check gives, and a pool with
@@ -208,7 +232,7 @@ async fn a_pool_that_cannot_lead_has_its_reason() {
 
     h.node.try_forge_block_at(SlotNo(tip + 1)).await;
     assert_eq!(
-        h.node.leadership.cannot_lead(),
+        h.node.forger().leadership.cannot_lead(),
         None,
         "control: it has stake"
     );
@@ -232,7 +256,10 @@ async fn a_pool_that_cannot_lead_has_its_reason() {
         }
     }
     h.node.try_forge_block_at(SlotNo(tip + 2)).await;
-    assert_eq!(h.node.leadership.cannot_lead(), Some(CannotLead::NoStake));
+    assert_eq!(
+        h.node.forger().leadership.cannot_lead(),
+        Some(CannotLead::NoStake)
+    );
 
     // Not in the registry either: never registered, or retired.
     {
@@ -242,7 +269,7 @@ async fn a_pool_that_cannot_lead_has_its_reason() {
     }
     h.node.try_forge_block_at(SlotNo(tip + 3)).await;
     assert_eq!(
-        h.node.leadership.cannot_lead(),
+        h.node.forger().leadership.cannot_lead(),
         Some(CannotLead::NotRegistered)
     );
     let checks = h.node.metrics.leader_checks_total.load(Ordering::Relaxed);
@@ -261,7 +288,7 @@ async fn a_pool_that_cannot_lead_has_its_reason() {
     }
     h.node.try_forge_block_at(SlotNo(tip + 4)).await;
     assert_eq!(
-        h.node.leadership.cannot_lead(),
+        h.node.forger().leadership.cannot_lead(),
         Some(CannotLead::NoStakeDistribution)
     );
 
@@ -277,5 +304,5 @@ async fn a_pool_that_cannot_lead_has_its_reason() {
         }
     }
     h.node.try_forge_block_at(SlotNo(tip + 5)).await;
-    assert_eq!(h.node.leadership.cannot_lead(), None);
+    assert_eq!(h.node.forger().leadership.cannot_lead(), None);
 }

@@ -173,7 +173,7 @@ pub(super) fn install_test_subscriber() {
 pub(super) struct Harness {
     pub(super) node: Node,
     pub(super) creds: BlockProducerCredentials,
-    pub(super) tx: mpsc::Sender<FetchedBlock>,
+    pub(super) tx: mpsc::Sender<super::forge_task::ToApply>,
     pub(super) peer_rx: mpsc::Receiver<(std::net::SocketAddr, PeerFailureKind)>,
     pub(super) dir: tempfile::TempDir,
 }
@@ -759,6 +759,7 @@ impl Harness {
             tip_block_number: block.block_number().0,
             on_its_way: Default::default(),
         };
+        let fetched = super::forge_task::ToApply::Fetched(fetched);
         self.tx.send(fetched).await.expect("channel open");
         let received = self
             .node
@@ -767,7 +768,8 @@ impl Harness {
             .expect("rx")
             .recv()
             .await
-            .expect("block on channel");
+            .expect("block on channel")
+            .fetched();
         self.node.apply_fetched_block(received).await;
         block
     }

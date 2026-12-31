@@ -712,9 +712,9 @@ async fn held_and_rolled_back_blocks_stay_stored() {
     assert_eq!(still_stored(&h, &[x.1]).await, 1);
 }
 
-/// A producer whose slot comes while a reselection is pending forges on its result.
+/// A pending reselection is served when a slot begins, and the forger builds on its result.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_pending_reselection_is_served_before_the_leadership_check() {
+async fn a_pending_reselection_is_served_when_a_slot_begins() {
     let (mut h, a) = harness().await;
     h.enable_forging().await;
     // The switch goes back to `a`: the stake of the forging pool must be there too.
@@ -728,9 +728,13 @@ async fn a_pending_reselection_is_served_before_the_leadership_check() {
 
     let wake = Ok(Some(dugite_primitives::time::SlotNo(slot)));
     assert!(h.node.on_clock_wake(wake).await.is_none());
+    assert_tip(&h, best, "the better fork is selected").await;
+    h.node
+        .forge_on_copies_at(dugite_primitives::time::SlotNo(slot))
+        .await;
 
     let db = h.node.chain_db.read().await;
-    assert!(db.is_on_chain(&best.1), "the better fork is selected");
+    assert!(db.is_on_chain(&best.1));
     let tip = db.get_tip().point;
     assert_eq!(
         tip.slot(),

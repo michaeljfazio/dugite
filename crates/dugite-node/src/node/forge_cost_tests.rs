@@ -421,6 +421,7 @@ fn selection_cost_on_a_mainnet_sized_ledger() {
                     Some(&basis),
                     count,
                     &Default::default(),
+                    &|| false,
                 );
                 times.push(start.elapsed());
             }
@@ -873,6 +874,7 @@ fn revalidation_cost_of_a_dijkstra_sized_pool() {
             Some(&basis),
             usize::MAX,
             &Default::default(),
+            &|| false,
         );
         println!(
             "COST selection of {} txs {:>8.0} ms",

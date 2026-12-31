@@ -122,7 +122,9 @@ async fn deliver_block(h: &mut Harness, block: Block) {
         on_its_way: Default::default(),
         block,
     };
-    h.tx.send(fetched).await.expect("channel open");
+    h.tx.send(super::forge_task::ToApply::Fetched(fetched))
+        .await
+        .expect("channel open");
     let received = h
         .node
         .fetched_blocks_rx
@@ -131,7 +133,7 @@ async fn deliver_block(h: &mut Harness, block: Block) {
         .recv()
         .await
         .expect("block");
-    h.node.apply_fetched_block(received).await;
+    h.node.apply_fetched_block(received.fetched()).await;
 }
 
 pub(super) fn point(p: (u64, Hash32)) -> Point {

@@ -612,7 +612,7 @@ pub struct NodeMetrics {
     pub forge_check_delay_ms: Histogram,
     pub forge_check_delay: LastAndMax,
     /// Slots between two leadership checks that had none, though one was due, and slots given up
-    /// because the ledger was not on the tip of the selected chain.
+    /// because there was no ledger state for the tip of the validated chain.
     pub forge_slots_missed_total: AtomicU64,
     pub forge_failures: AtomicU64,
     /// Blocks of our own that our own header or ledger rules refused
