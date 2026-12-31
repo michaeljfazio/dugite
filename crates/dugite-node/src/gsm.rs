@@ -895,7 +895,7 @@ impl Governor {
             std::collections::HashMap::new();
         let frags: Vec<(SocketAddr, CandidateFragment)> = {
             let selection: Vec<FragEntry> = db
-                .volatile_selected_points()
+                .visible_volatile_points()
                 .into_iter()
                 .filter_map(|(slot, hash)| {
                     db.get_volatile_block_meta(&Hash32::from_bytes(hash))
@@ -1905,6 +1905,7 @@ mod tests {
             )
             .expect("add a block");
         }
+        db.shown();
         let chain_db = Arc::new(dugite_storage::SharedChainDb::new(db));
         let params = dugite_consensus::EraParams {
             epoch_size: 1_000,

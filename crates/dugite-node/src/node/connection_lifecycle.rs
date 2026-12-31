@@ -1709,9 +1709,6 @@ pub struct ConnectionLifecycleManager {
     /// BlockFetch asks for none meanwhile. The disk monitor sets it.
     ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
 
-    /// Fires on every change of our own chain. Each ChainSync client has a receiver.
-    ledger_tip_slot_tx: tokio::sync::watch::Sender<Option<dugite_primitives::time::SlotNo>>,
-
     /// The parameters of the header check and the checkpoints, for every ChainSync
     /// client. Never written.
     consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
@@ -2024,7 +2021,6 @@ impl ConnectionLifecycleManager {
         chain_db: Arc<SharedChainDb>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
         ingestion_paused: Arc<std::sync::atomic::AtomicBool>,
-        ledger_tip_slot_tx: tokio::sync::watch::Sender<Option<dugite_primitives::time::SlotNo>>,
         consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
         header_shadow: Arc<super::header_shadow::HeaderShadow>,
         byron_epoch_length: u64,
@@ -2056,7 +2052,6 @@ impl ConnectionLifecycleManager {
             chain_db,
             ledger_can_reach_origin,
             ingestion_paused,
-            ledger_tip_slot_tx,
             consensus_seed,
             header_shadow,
             byron_epoch_length,
@@ -3363,7 +3358,7 @@ impl ConnectionLifecycleManager {
         };
         let (tip, immutable_tip) = {
             let db = self.chain_db.read().await;
-            (db.get_tip().point, db.get_immutable_tip_point())
+            (db.visible_tip(), db.get_immutable_tip_point())
         };
         error!(
             sessions,
@@ -4091,7 +4086,6 @@ impl ConnectionLifecycleManager {
         let candidate_chains = self.candidate_chains.clone();
         let peer_manager = self.peer_manager_for_servers.clone();
         let chain_db = self.chain_db.clone();
-        let ledger_tip_rx = self.ledger_tip_slot_tx.subscribe();
         let consensus_seed = self.consensus_seed.clone();
         let header_shadow = self.header_shadow.clone();
         let at_the_end = self.header_shadow.clone();
@@ -4139,7 +4133,6 @@ impl ConnectionLifecycleManager {
                         addr,
                         candidate_chains.clone(),
                         chain_db,
-                        ledger_tip_rx,
                         consensus_seed,
                         header_shadow,
                         byron_epoch_length,
@@ -4647,7 +4640,7 @@ impl ConnectionLifecycleManager {
                                         // window), never on the hot per-tick path.
                                         let chain_tip_slot = {
                                             let cdb = chain_db.read().await;
-                                            cdb.get_tip().point.slot().map(|s| s.0).unwrap_or(0)
+                                            cdb.visible_tip().slot().map_or(0, |s| s.0)
                                         };
                                         let fragment_head = cs.fragment_head_slot(&addr);
                                         let rotate = should_rotate_unproductive_dynamo(
@@ -6078,7 +6071,6 @@ impl ConnectionLifecycleManager {
             chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
-        let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(None);
         // The headers of these tests are not signed.
         let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
         let header_shadow = Arc::new(header_shadow.without_signatures());
@@ -6100,7 +6092,6 @@ impl ConnectionLifecycleManager {
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
             header_shadow,
             432_000,
@@ -6160,7 +6151,6 @@ impl ConnectionLifecycleManager {
             chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
-        let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(None);
         // The headers of these tests are not signed.
         let header_shadow = super::header_shadow::HeaderShadow::new(Arc::new(NodeMetrics::new()));
         let header_shadow = Arc::new(header_shadow.without_signatures());
@@ -6180,7 +6170,6 @@ impl ConnectionLifecycleManager {
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
             header_shadow,
             432_000,
@@ -9165,6 +9154,7 @@ pub(crate) mod tests {
                 db.add_block(fork_test_hash(0, n), SlotNo(n), BlockNo(n), prev, vec![0])
                     .unwrap();
             }
+            db.shown();
         }
 
         let peer_has = move |p: &CP| match p {
@@ -9400,7 +9390,7 @@ pub(crate) mod tests {
             .map(|(slot, hash)| tip(slot.0, *hash.as_bytes(), immutable.block_number.0))
             .into_iter()
             .collect();
-        for (slot, hash) in db.volatile_selected_points() {
+        for (slot, hash) in db.visible_volatile_points() {
             let meta = db.get_volatile_block_meta(&Hash32::from_bytes(hash));
             blocks.push(tip(slot, hash, meta.expect("it is stored").1 .0));
         }
@@ -9534,8 +9524,6 @@ pub(crate) mod tests {
     /// The ledger has a new tip: our own chain up to `slot`, or that and a peer's.
     pub(crate) fn ledger_moved_to(lc: &ConnectionLifecycleManager, slot: u64) {
         lc.header_shadow.show_chain(&applied_up_to(lc, Some(slot)));
-        lc.ledger_tip_slot_tx
-            .send_replace(Some(dugite_primitives::time::SlotNo(slot)));
     }
 
     /// Put the clients in genesis mode, in `state`, with a Limit on Patience of
@@ -9613,7 +9601,6 @@ pub(crate) mod tests {
         lc.block_provider = Arc::new(super::super::serve::ChainDBBlockProvider {
             chain_db: node.chain_db.clone(),
         });
-        lc.ledger_tip_slot_tx = node.ledger_tip_slot_tx.clone();
         lc.consensus_seed = Arc::new(node.consensus.clone());
         lc.header_shadow = node.header_shadow.clone();
         // As `Node::run` does before it connects to anyone.
@@ -9796,6 +9783,7 @@ pub(crate) mod tests {
                     .unwrap();
                 prev = hash;
             }
+            db.shown();
             *lc.chain_db.write().await = db;
             lc.peer_manager_for_servers
                 .write()
@@ -11431,7 +11419,6 @@ mod byron_intake_tests {
         let _ = state.set(super::forecast_horizon_intake_tests::registered(lc, addr).await);
         let server = tokio::spawn(serve(egress_rx, ingress_tx, headers));
         let chains = lc.candidate_chains.clone();
-        let tip_tx = lc.ledger_tip_slot_tx.clone();
         let mut ledger = genesis_ledger("preprod", PREPROD_MAGIC);
         let mut blocks = preprod_byron_era()
             .iter()
@@ -11457,7 +11444,6 @@ mod byron_intake_tests {
                         .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
                         .expect("a real block applies");
                     lc.header_shadow.publish(&ledger);
-                    tip_tx.send_replace(Some(block.slot()));
                 }
             }
             if slots.len() >= want || task.is_finished() {

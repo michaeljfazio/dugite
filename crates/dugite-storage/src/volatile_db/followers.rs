@@ -112,6 +112,11 @@ impl Followers {
         }
     }
 
+    /// Fires on every change of the visible chain.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.0.changed.subscribe()
+    }
+
     /// Wake the followers that wait at the end of the chain.
     pub(super) fn wake(&self) {
         self.0.changed.send_replace(());

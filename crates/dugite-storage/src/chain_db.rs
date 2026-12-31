@@ -1891,84 +1891,6 @@ impl ChainDB {
         points
     }
 
-    /// The points of the current selection that a ChainSync intersection may
-    /// land on: newest first, from the selected tip (offset 0) down to offset
-    /// `l = min(k, fragment length)`, where the fragment is the volatile
-    /// selected chain anchored at the ImmutableDB tip (or Origin). The last
-    /// element is therefore the oldest rollback point — the anchor when the
-    /// fragment has at most `k` blocks, otherwise the block `k` back.
-    ///
-    /// This is the list `ps` of Haskell's `selectPointsSpec`
-    /// (`(blockPoint <$> toNewestFirst c) <> [anchorPoint c]`) cut at `l`, the
-    /// largest offset `mkOffsets` can produce. Feed it to
-    /// [`select_intersection_points`] to get the `MsgFindIntersect` offer.
-    ///
-    /// Reads at most `k + 1` volatile block metadata entries; no block is
-    /// loaded or decoded.
-    pub fn intersection_window(&self, k: u64) -> Vec<Point> {
-        let max = usize::try_from(k).unwrap_or(usize::MAX).saturating_add(1);
-        let (blocks, reached_anchor) = self.volatile.selected_chain_newest_first(max);
-        let mut window: Vec<Point> = blocks
-            .iter()
-            .map(|(hash, slot, _prev)| Point::Specific(SlotNo(*slot), *hash))
-            .collect();
-        if reached_anchor {
-            window.push(self.fragment_anchor(blocks.last().map(|(_, _, prev)| *prev)));
-        }
-        // `l = min(k, length)`: with more than `k` blocks the walk stopped at
-        // `k + 1` blocks, so the window is exactly offsets `0..=k`.
-        let l = usize::try_from(k).unwrap_or(usize::MAX);
-        window.truncate(l.saturating_add(1));
-        window
-    }
-
-    /// The last point of [`Self::intersection_window`], without the others: the block
-    /// before our last `k`, where Haskell's current chain is anchored
-    /// (`getCurrentChain`, `takeVolatileSuffix`). It reads one block's metadata.
-    pub fn oldest_rollback_point(&self, k: u64) -> Point {
-        let blocks = self.volatile.selected_chain_len();
-        match usize::try_from(k) {
-            Ok(k) if blocks > k => match self.volatile.selected_chain_nth_back(k) {
-                Some((hash, slot, _)) => Point::Specific(SlotNo(slot), hash),
-                None => self.fragment_anchor(None),
-            },
-            _ => {
-                let oldest = blocks.checked_sub(1);
-                let oldest = oldest.and_then(|i| self.volatile.selected_chain_nth_back(i));
-                self.fragment_anchor(oldest.map(|(_, _, prev)| prev))
-            }
-        }
-    }
-
-    /// Anchor of the volatile selected fragment: the point below its oldest
-    /// block (`oldest_prev`), or the ImmutableDB tip when the fragment is
-    /// empty (Haskell's current chain is anchored at the immutable tip).
-    fn fragment_anchor(&self, oldest_prev: Option<Hash32>) -> Point {
-        let immutable_or_origin = || {
-            self.immutable_tip
-                .map(|(slot, hash, _)| Point::Specific(slot, hash))
-                .unwrap_or(Point::Origin)
-        };
-        let Some(prev) = oldest_prev else {
-            return immutable_or_origin();
-        };
-        if prev == Hash32::ZERO {
-            return Point::Origin;
-        }
-        if let Some((slot, hash, _)) = self.immutable_tip {
-            if hash == prev {
-                return Point::Specific(slot, hash);
-            }
-        }
-        match self.immutable.slot_of(&prev) {
-            Ok(Some(slot)) => Point::Specific(SlotNo(slot), prev),
-            // The predecessor is in neither store: the oldest known rollback
-            // point is the immutable tip. The same if its index cannot be read:
-            // the ImmutableDB has noted that failure, which stops the node.
-            Ok(None) | Err(_) => immutable_or_origin(),
-        }
-    }
-
     // -- The visible chain ----------------------------------------------------
 
     /// Move the visible chain to `tip`, which the ledger has validated: the one way it goes
@@ -1990,9 +1912,13 @@ impl ChainDB {
         }
     }
 
-    /// For tests without a ledger: show the selected chain, as if it had been validated.
+    /// For tests without a ledger: show the selected chain, as if it had been validated, also
+    /// when its blocks do not decode and so cannot be better than those that it replaces.
     #[doc(hidden)]
     pub fn shown(&mut self) -> &mut Self {
+        let blocks = self.volatile.visible_blocks().copied();
+        let left: Vec<_> = blocks.filter(|at| !self.is_on_chain(at)).collect();
+        self.hide_blocks(&left);
         self.show_chain_to(&self.get_tip().point);
         self
     }
@@ -4042,6 +3968,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
         build_chain(&mut db, 100);
+        db.shown();
         let window = db.intersection_window(40);
         assert_eq!(window.len(), 41, "offsets 0..=k");
         assert_eq!(db.oldest_rollback_point(40), window[40]);
@@ -4065,6 +3992,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
         build_chain(&mut db, 20);
+        db.shown();
         let window = db.intersection_window(40);
         assert_eq!(window.len(), 21);
         assert_eq!(window[20], Point::Origin, "offset = length is the anchor");
@@ -4073,6 +4001,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
         build_chain(&mut db, 40);
+        db.shown();
         let window = db.intersection_window(40);
         assert_eq!(window.len(), 41);
         assert_eq!(window[40], Point::Origin);
@@ -4108,6 +4037,13 @@ mod tests {
             )
             .unwrap();
         }
+        // What is only selected is not on it.
+        assert_eq!(db.intersection_window(40).len(), 1);
+        assert_eq!(
+            db.oldest_rollback_point(40),
+            Point::Specific(SlotNo(1), imm)
+        );
+        db.shown();
         let window = db.intersection_window(40);
         assert_eq!(window.len(), 6);
         assert_eq!(window[0], Point::Specific(SlotNo(6), make_hash(6)));

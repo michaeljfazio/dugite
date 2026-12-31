@@ -279,6 +279,8 @@ pub(crate) enum Unfinished {
 /// What the sessions, their checks and the ledger share.
 struct Shared {
     own: ArcSwapOption<OwnChain>,
+    /// What [`HeaderShadow::hold`] keeps for the next `own`.
+    held: parking_lot::Mutex<Option<HeaderViews>>,
     verdicts: parking_lot::Mutex<Verdicts>,
     /// Locked after `verdicts`, and only while that is held.
     refused_early: parking_lot::Mutex<RefusedEarly>,
@@ -336,6 +338,18 @@ pub(crate) struct HeaderShadow {
 pub(crate) struct SlotTimes {
     pub era_history: Arc<tokio::sync::RwLock<EraHistory>>,
     pub system_start: SystemStart,
+}
+
+/// Bring the views up to `ls`, whose header states are `history`.
+fn update_views(
+    views: &mut HeaderViews,
+    ls: &LedgerState,
+    clock: &HeaderClock,
+    history: &HeaderHistory,
+) {
+    let oldest = history.oldest();
+    let oldest = oldest.map_or(EpochNo(0), |tip| clock.epoch_of_slot(tip.slot));
+    views.update(ls, oldest);
 }
 
 fn count(counter: &AtomicU64, by: usize) {
@@ -459,6 +473,7 @@ impl HeaderShadow {
         Self {
             shared: Arc::new(Shared {
                 own: ArcSwapOption::empty(),
+                held: parking_lot::Mutex::default(),
                 verdicts: parking_lot::Mutex::default(),
                 refused_early: parking_lot::Mutex::default(),
                 refused_lately: parking_lot::Mutex::default(),
@@ -597,6 +612,25 @@ impl HeaderShadow {
         self.publish_from(ls, true);
     }
 
+    /// The same for a tip that may not stay: a fork switch is on its way, and the sessions are
+    /// told nothing until it has settled. The views of the epochs it passes are kept for then,
+    /// because only a ledger in an epoch can give them. The sessions that wait are woken, and
+    /// see that the node is at work and does not stand still.
+    pub(crate) fn hold(&self, ls: &LedgerState) {
+        {
+            let mut held = self.shared.held.lock();
+            let views = held.get_or_insert_with(|| self.known_views());
+            update_views(views, ls, &HeaderClock::of(ls), &ls.header_history());
+        }
+        self.changed.send_replace(());
+    }
+
+    fn known_views(&self) -> HeaderViews {
+        let own = self.shared.own.load();
+        own.as_ref()
+            .map_or_else(HeaderViews::default, |own| own.views.clone())
+    }
+
     /// Our own history started again, and is short of states it had when the ledger was
     /// last published. A rollback to an older ledger snapshot starts it again too, but
     /// further back.
@@ -729,18 +763,12 @@ impl HeaderShadow {
         if let Some(before) = &before {
             self.count_lost_states(&before.history, &history, ls.security_param);
         }
-        let mut views = before
-            .as_ref()
-            .map_or_else(HeaderViews::default, |b| b.views.clone());
+        let held = self.shared.held.lock().take();
+        let mut views = held.unwrap_or_else(|| self.known_views());
         if recomputed {
             views.forget_distributions();
         }
-        views.update(
-            ls,
-            history
-                .oldest()
-                .map_or(EpochNo(0), |t| clock.epoch_of_slot(t.slot)),
-        );
+        update_views(&mut views, ls, &clock, &history);
         // The blocks applied since: usually one.
         let known = before.and_then(|b| b.history.current().tip());
         let most = usize::try_from(ls.security_param).unwrap_or(usize::MAX);
@@ -989,6 +1017,12 @@ impl HeaderShadow {
         })
     }
 
+    /// The last header of our own chain, as the sessions know it.
+    #[cfg(test)]
+    pub(super) fn own_tip(&self) -> Option<HeaderTip> {
+        self.shared.own.load().as_ref()?.history.current().tip()
+    }
+
     #[cfg(test)]
     pub(super) fn permits(&self) -> Arc<Semaphore> {
         Arc::clone(&self.permits)
@@ -1005,6 +1039,14 @@ impl HeaderShadow {
     pub(super) fn has_view(&self, epoch: u64) -> bool {
         let own = self.shared.own.load_full();
         own.is_some_and(|own| own.era_of(EpochNo(epoch)).is_some())
+    }
+
+    /// Whether the view of `epoch` is kept: what a header of it is checked with.
+    #[cfg(test)]
+    pub(super) fn keeps_view(&self, epoch: u64) -> bool {
+        let epoch = EpochNo(epoch);
+        let own = self.shared.own.load_full().expect("it was published");
+        matches!(own.views.lookup(epoch, epoch, epoch), ViewLookup::Known(_))
     }
 
     /// Tell the sessions of a change without one.

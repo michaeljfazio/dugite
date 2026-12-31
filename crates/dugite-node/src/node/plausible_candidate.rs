@@ -53,7 +53,7 @@ pub(super) fn is_plausible(
         anchor: candidate.anchor,
         head: head.hash,
         immutable_tip: db.get_immutable_tip_point(),
-        our_tip: db.get_tip_info().map(|(_, hash, _)| hash),
+        our_tip: db.visible_tip().hash().copied(),
     };
     if let Some((chains, verdict)) = &last.0 {
         let holds = match verdict {
@@ -119,13 +119,13 @@ pub(super) fn meeting(
     db: &ChainDB,
     k: u64,
 ) -> Result<Option<Meeting>, Unknown> {
-    let on_our_chain = |hash: &[u8; 32]| db.is_on_chain(&Hash32::from_bytes(*hash));
+    let on_our_chain = |hash: &[u8; 32]| db.is_visible(&Hash32::from_bytes(*hash));
     let immutable = db.get_immutable_tip_point().and_then(|p| match p {
         Point::Specific(slot, hash) => Some((slot.0, *hash.as_bytes())),
         Point::Origin => None,
     });
     // Our last k blocks, and the block before them (`None` is Origin).
-    let mut ours = db.volatile_selected_points();
+    let mut ours = db.visible_volatile_points();
     let mut oldest = immutable;
     if let Some(older) = ours.len().checked_sub(k as usize).filter(|n| *n > 0) {
         oldest = ours.drain(..older).next_back();
@@ -242,7 +242,8 @@ fn is_better(
         return Ok(false); // all of it is ours
     }
 
-    let Some((_, our_tip, our_number)) = db.get_tip_info() else {
+    let ours = db.visible_tip_info();
+    let Some(our_tip) = ours.point.hash() else {
         return Ok(true);
     };
     // A chain that goes on from our tip is better, also where the block number
@@ -253,14 +254,14 @@ fn is_better(
     {
         return Ok(true);
     }
-    Ok(match head.block_no.cmp(&our_number.0) {
+    Ok(match head.block_no.cmp(&ours.block_number.0) {
         Ordering::Greater => true,
         Ordering::Less => false,
         Ordering::Equal => {
             // Our tip is a volatile block here: on an immutable one a candidate
             // can only build, see above. No view of it means that it does not
             // decode; then, as in chain selection, only a longer chain is better.
-            let Some(ours) = db.read_volatile_view(&our_tip) else {
+            let Some(ours) = db.read_volatile_view(our_tip) else {
                 return Ok(false);
             };
             let theirs = match db.read_volatile_view(&Hash32::from_bytes(head.hash)) {
@@ -393,6 +394,7 @@ mod tests {
             let prev = if n == 1 { Hash32::ZERO } else { hash(0, n - 1) };
             db.add_block(hash(0, n), SlotNo(n), BlockNo(n), prev, vec![0])
                 .unwrap();
+            db.shown();
         }
         (dir, db)
     }
@@ -462,6 +464,9 @@ mod tests {
         assert!(is_plausible(&c, &[], &db, K, &mut LastVerdict::default()));
         db.add_block(hash(0, 11), SlotNo(11), BlockNo(11), hash(0, 10), vec![0])
             .unwrap();
+        // Selected, but not validated yet: it may still turn out invalid.
+        assert!(is_plausible(&c, &[], &db, K, &mut LastVerdict::default()));
+        db.shown();
         assert!(!is_plausible(&c, &[], &db, K, &mut LastVerdict::default()));
     }
 
@@ -515,6 +520,7 @@ mod tests {
                     vec![0],
                 )
                 .unwrap();
+                db.shown();
                 let mut above = candidate(Some(fork + 1), fork, 20);
                 above.anchor = FragAnchor::Point(fork + 1, *hash(1, fork + 1).as_bytes());
                 assert_eq!(judged(&above, &db), want, "{immutable} {k} {fork}, above");
@@ -550,6 +556,7 @@ mod tests {
                 };
                 db.add_block(hash(1, n), SlotNo(n), BlockNo(n), prev, vec![0])
                     .unwrap();
+                db.shown();
             }
             assert_eq!(db.get_tip_info().unwrap().1, hash(0, 10));
             for (len, longer) in [(11, true), (10, false)] {
@@ -576,6 +583,7 @@ mod tests {
             let (lost, orphan) = (Hash32::from_bytes([0xee; 32]), hash(2, 9));
             db.add_block(orphan, SlotNo(9), BlockNo(9), lost, vec![0])
                 .unwrap();
+            db.shown();
             c.anchor = FragAnchor::Point(9, *orphan.as_bytes());
             assert!(!is_plausible(&c, &[], &db, K, &mut LastVerdict::default()));
         }
@@ -588,6 +596,7 @@ mod tests {
         let (_dir, mut db) = our_chain(0, 10);
         db.add_block(hash(1, 9), SlotNo(9), BlockNo(9), hash(0, 8), vec![0])
             .unwrap();
+        db.shown();
         let mut c = candidate(Some(9), 8, 11);
         c.anchor = FragAnchor::Point(9, *hash(1, 9).as_bytes());
         let mut last = LastVerdict::default();
@@ -598,6 +607,7 @@ mod tests {
         // Our tip moves.
         db.add_block(hash(0, 11), SlotNo(11), BlockNo(11), hash(0, 10), vec![0])
             .unwrap();
+        db.shown();
         for _ in 0..3 {
             assert!(!is_plausible(&c, &[], &db, K, &mut last));
             assert_eq!(last.1, 2);
@@ -605,6 +615,7 @@ mod tests {
         // Another anchor, whose parent we do not have yet.
         db.add_block(hash(2, 11), SlotNo(11), BlockNo(11), hash(2, 10), vec![0])
             .unwrap();
+        db.shown();
         let mut c = candidate(Some(11), 9, 12);
         c.anchor = FragAnchor::Point(11, *hash(2, 11).as_bytes());
         for _ in 0..3 {
@@ -613,6 +624,7 @@ mod tests {
         }
         db.add_block(hash(2, 10), SlotNo(10), BlockNo(10), hash(0, 9), vec![0])
             .unwrap();
+        db.shown();
         assert_eq!(db.get_tip_info().unwrap().1, hash(0, 11));
         for _ in 0..3 {
             assert!(is_plausible(&c, &[], &db, K, &mut last));
@@ -661,8 +673,10 @@ mod tests {
                     let view = b.view();
                     db.add_block_with_view(hash, slot, number, prev, b.cbor, view)
                         .unwrap();
+                    db.shown();
                 } else {
                     db.add_block(hash, slot, number, prev, b.cbor).unwrap();
+                    db.shown();
                 }
             }
             let mut last = LastVerdict::default();
@@ -798,6 +812,7 @@ mod tests {
                 let (hash, prev) = (b.hash(), b.header.prev_hash);
                 let (slot, number) = (b.header.slot, b.header.block_number);
                 db.add_block(hash, slot, number, prev, b.cbor).unwrap();
+                db.shown();
             }
             header.header_cbor[1] = era;
             let pending = if known { vec![header] } else { vec![] };
@@ -826,6 +841,7 @@ mod tests {
                 let (hash, prev) = (b.hash(), b.header.prev_hash);
                 let (slot, number) = (b.header.slot, b.header.block_number);
                 db.add_block(hash, slot, number, prev, b.cbor).unwrap();
+                db.shown();
             }
             assert_eq!(header.header_cbor[..2], [0x82, 5]);
             if era == 7 {
@@ -868,6 +884,7 @@ mod tests {
                 ours,
             )
             .unwrap();
+            db.shown();
             let c = candidate(Some(9), 9, 10);
             // A real header of the kind. Its place in the chain is given beside it.
             let inner = match kind {
@@ -1020,6 +1037,7 @@ mod tests {
                     view,
                 )
                 .unwrap();
+                db.shown();
             }
             assert_eq!(db.get_tip_info().unwrap().1, hash(0, 10));
             let mut c = candidate(Some(9), 9, 10);

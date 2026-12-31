@@ -216,6 +216,7 @@ impl Net {
                 )
                 .unwrap());
         }
+        db.shown();
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );

@@ -1638,6 +1638,15 @@ async fn a_halt_during_the_replay_leaves_the_pool_and_costs_no_later_start() {
         .await;
     let ledger = node.h.node.ledger_state.clone();
     let halt = node.h.node.ledger_halt.clone();
+    let metrics = node.h.node.metrics.clone();
+    let gauges = || {
+        use std::sync::atomic::Ordering::SeqCst;
+        (
+            metrics.slot_number.load(SeqCst),
+            metrics.block_number.load(SeqCst),
+        )
+    };
+    let before = gauges();
     {
         let mut held = ledger.write().await;
         let mut switch = std::pin::pin!(node.switch(&fork, true));
@@ -1661,6 +1670,7 @@ async fn a_halt_during_the_replay_leaves_the_pool_and_costs_no_later_start() {
     }
     assert!(node.h.node.ledger_halted().is_some());
     assert_eq!(node.h.node.mempool.tx_hashes_ordered(), vec![node.child]);
+    assert_eq!(gauges(), before, "the switch has not settled");
 
     let (h, _) = restart(node.h, &lsm_storage()).await;
     assert_eq!(h.node.ledger_halted(), None);

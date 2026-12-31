@@ -310,12 +310,10 @@ fn connect<F: std::future::Future<Output = ()> + Send + 'static>(
 }
 
 /// The per-peer tasks on the node's own state.
-async fn manager(h: &Harness, tip_slot: u64) -> ConnectionLifecycleManager {
+async fn manager(h: &Harness) -> ConnectionLifecycleManager {
     let mut lc = ConnectionLifecycleManager::new_for_test();
     lc.chain_db = h.node.chain_db.clone();
     lc.security_param = h.node.ledger_state.read().await.stability_window_3kf / 6;
-    let tip_slot = h.ledger_tip_point().await.slot().map(|_| SlotNo(tip_slot));
-    lc.ledger_tip_slot_tx.send_replace(tip_slot);
     lc.consensus_seed = Arc::new(h.node.consensus.clone());
     lc.header_shadow = h.node.header_shadow.clone();
     lc.byron_epoch_length = h.node.byron_epoch_length;
@@ -427,7 +425,7 @@ async fn a_keyless_forger_is_cut_off_and_the_honest_peer_kept_in_genesis_mode() 
         "{refused:?}"
     );
 
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     // The client counts what it follows here, the check what it finds in the node's.
     lc.metrics = h.node.metrics.clone();
     assert_eq!(lc.security_param, K);
@@ -620,7 +618,7 @@ async fn offer(
     port: u16,
     (slot, hash, wrapped): (u64, [u8; 32], Vec<u8>),
 ) -> Result<(), ()> {
-    let mut lc = manager(h, tip.0).await;
+    let mut lc = manager(h).await;
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let (server, task, cancel) = start(&mut lc, addr, tip, vec![(slot, hash, wrapped)]);
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -931,7 +929,7 @@ async fn an_early_header_behind_another() -> Option<()> {
     }
 
     // Made ahead: on a busy machine that alone can take the half second there is below.
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
 
     // Alone and 4.5 s early, the second header ends its session.
     let wait = (early(second.0) - 4_500).max(0) as u64;
@@ -1003,7 +1001,7 @@ async fn the_density_rule_ends_a_thin_peer_whose_next_header_waits() {
     assert!(near < tip.0 + WINDOW, "control: in the window");
     let honest_last = honest.last().unwrap().0;
 
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     let mut genesis = start_governor(&h, &mut lc).await;
     let honest_addr: SocketAddr = "127.0.0.1:39811".parse().unwrap();
     let thin_addr: SocketAddr = "127.0.0.1:39812".parse().unwrap();
@@ -1080,7 +1078,7 @@ async fn a_waiting_header_leaves_no_more_requests_open_than_the_mux_has_room_for
     assert!(far > tip.0 + WINDOW, "control: past the forecast range");
 
     let asked = Arc::new(AtomicUsize::new(0));
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     let addr: SocketAddr = "127.0.0.1:39821".parse().unwrap();
     let server = {
         let asked = asked.clone();
@@ -1189,7 +1187,7 @@ async fn the_jumpers_jump_while_the_header_of_the_dynamo_waits() {
     let thin = thin_chain(&h, tip, &honest).await;
     let near = (thin[0].0, thin[0].1);
 
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     // Only the header past the window is far enough on for a jump.
     let csj = CsjRegistry::new(true, WINDOW);
     lc.csj = Some(csj.clone());
@@ -1255,7 +1253,7 @@ async fn a_header_with_a_wrong_number_is_refused_after_the_wait() {
     let far = signed_block(&h, CONWAY, slot, 4, Hash32::from_bytes(near.1), |_| {}).await;
     let far = served(&h, &far);
 
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     let addr: SocketAddr = "127.0.0.1:39831".parse().unwrap();
     let registry = lc.peer_registry.clone();
     let (server, task, _cancel) = start(&mut lc, addr, tip, vec![near.clone(), far]);
@@ -1302,7 +1300,7 @@ async fn a_header_on_an_invalid_block_ends_the_session() {
         let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
         let tip = late_tip(&mut h).await;
         let headers = honest_chain(&h, tip).await.0[..3].to_vec();
-        let mut lc = manager(&h, tip.0).await;
+        let mut lc = manager(&h).await;
         let addr: SocketAddr = "127.0.0.1:39831".parse().unwrap();
         let blocks = h.node.header_shadow.invalid_blocks();
         let (slot, hash) = (
@@ -1350,7 +1348,7 @@ async fn a_block_found_invalid_later_ends_the_sessions_that_have_it() {
     let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
     let tip = late_tip(&mut h).await;
     let headers = honest_chain(&h, tip).await.0[..3].to_vec();
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     let addr: SocketAddr = "127.0.0.1:39841".parse().unwrap();
     let registry = lc.peer_registry.clone();
     let (server, task, _cancel) = start(&mut lc, addr, tip, headers.clone());
@@ -1411,7 +1409,7 @@ async fn a_peer_whose_chain_ends_long_ago_is_not_synced_from() {
         (Some(age + 3_600), false),
         (Some(3_600), true),
     ] {
-        let mut lc = manager(&h, tip.0).await;
+        let mut lc = manager(&h).await;
         lc.historicity_cutoff_secs = cutoff;
         let genesis = start_governor(&h, &mut lc).await;
         let addr: SocketAddr = "127.0.0.1:39851".parse().unwrap();
@@ -1457,7 +1455,7 @@ async fn a_rollback_off_the_chain_is_refused_before_its_age_is_judged() {
         (tip.0, [7; 32], true),
         (tip.0, intersection, false),
     ] {
-        let mut lc = manager(&h, tip.0).await;
+        let mut lc = manager(&h).await;
         lc.historicity_cutoff_secs = Some(3_600);
         let genesis = start_governor(&h, &mut lc).await;
         let addr: SocketAddr = "127.0.0.1:39881".parse().unwrap();
@@ -1506,7 +1504,7 @@ async fn a_refusal_by_the_state_we_started_from_is_a_failure_of_the_peer() {
     let tip = late_tip(&mut h).await;
     let bad = signed_block(&h, CONWAY, tip.0 + 1, 2, tip.1, |hd| hd.vrf_vkey[0] ^= 1).await;
     let bad = served(&h, &bad);
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     // A start from the ledger state as it is: no block is applied on this one.
     let shadow = super::super::header_shadow::HeaderShadow::new(lc.metrics.clone());
     shadow.publish(&*h.node.ledger_state.read().await);
@@ -1574,7 +1572,7 @@ fn a_header_nobody_could_check_does_not_go_on() {
 }
 
 async fn nobody_could_check(h: &Harness, tip: (u64, Hash32), headers: Served) {
-    let mut lc = manager(h, tip.0).await;
+    let mut lc = manager(h).await;
     let (log, _guard) = super::super::header_shadow_tests::Log::start();
     let permits = h.node.header_shadow.permits();
     let all = u32::try_from(permits.available_permits()).unwrap();
@@ -1639,7 +1637,7 @@ async fn an_honest_peer_outlasts_our_own_epoch_change() {
     let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
     let tip = late_tip(&mut h).await;
     let headers = honest_chain(&h, tip).await.0;
-    let mut lc = manager(&h, tip.0).await;
+    let mut lc = manager(&h).await;
     let genesis = start_governor(&h, &mut lc).await;
     let ledger = h.node.ledger_state.clone().write_owned().await;
     let chain_db = h.node.chain_db.clone();

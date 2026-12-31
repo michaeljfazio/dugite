@@ -120,6 +120,7 @@ impl Us {
             db.add_block(hash(0, n), SlotNo(n), BlockNo(n), prev, b"block".to_vec())
                 .unwrap();
         }
+        db.shown();
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
@@ -1120,6 +1121,7 @@ async fn nothing_is_taken_unjudged_into_a_store_behind_the_ledger() {
             0 => Point::Origin,
             n => point(chain[n - 1].1),
         };
+        db.shown();
         *a.h.node.chain_db.write().await = db;
         a.h.node
             .chain_fragment
@@ -1254,6 +1256,7 @@ fn five_peers_roll_back(name: &'static str, immutable: usize, then: u64, back_to
             db.add_block(*h, SlotNo(*slot), BlockNo(n), *prev, cbor.clone())
                 .unwrap();
         }
+        db.shown();
         *h.node.chain_db.write().await = db;
 
         let mut listeners = Vec::new();
