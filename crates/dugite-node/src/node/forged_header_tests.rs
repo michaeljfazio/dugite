@@ -802,6 +802,18 @@ async fn a_header_from_the_future_ends_the_session() {
     assert_eq!(offer(&h, tip, 40_002, future).await, Err(()));
 }
 
+/// A test that has to do something within a second or two of real time. `attempt` is `None` when
+/// the machine was too slow for that, which says nothing about the node: it is made again, on
+/// a new node. That many slow ones are a failure, since nothing was tested.
+async fn by_the_clock<F: std::future::Future<Output = Option<()>>>(attempt: fn() -> F) {
+    for _ in 0..6 {
+        if attempt().await.is_some() {
+            return;
+        }
+    }
+    panic!("the machine was too slow six times: nothing was tested");
+}
+
 /// Our clock is 4.5 s slow, or the peer's 4.5 s fast: its fresh header comes more than 2 s
 /// before its slot begins by our clock, and the session fails, as cardano-node's does
 /// (`InFutureHeaderExceedsClockSkew`, ouroboros-consensus 5.5.0.0
@@ -812,6 +824,10 @@ async fn a_header_from_the_future_ends_the_session() {
 /// Neither the header nor the address is remembered as refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_cut_off_for_an_early_header_is_followed_once_the_clock_is_right() {
+    by_the_clock(cut_off_for_an_early_header_then_followed).await;
+}
+
+async fn cut_off_for_an_early_header_then_followed() -> Option<()> {
     let begun = chrono::Utc::now() - chrono::Duration::seconds(40);
     let mut h = Harness::new_with_genesis(
         CONWAY.1,
@@ -837,14 +853,16 @@ async fn a_peer_cut_off_for_an_early_header_is_followed_once_the_clock_is_right(
     assert!(slot < tip.0 + WINDOW, "control: in the forecast range");
 
     // Until it is 4.5 s early: 2.5 s are left for the session to refuse it in.
-    assert!(early(slot) > 4_500, "control: the search took too long");
+    if early(slot) <= 4_500 {
+        return None;
+    }
     let wait = (early(slot) - 4_500).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(wait)).await;
-    assert_eq!(offer(&h, tip, 40_010, header.clone()).await, Err(()));
-    assert!(
-        early(slot) > 2_000,
-        "control: the session ended while the header was still too early"
-    );
+    let end = offer(&h, tip, 40_010, header.clone()).await;
+    if early(slot) <= 2_000 {
+        return None; // perhaps judged when it was no longer too early
+    }
+    assert_eq!(end, Err(()));
     assert!(
         !h.is_marked_invalid(&Hash32::from_bytes(header.1)).await,
         "the block is not held to be invalid"
@@ -854,6 +872,7 @@ async fn a_peer_cut_off_for_an_early_header_is_followed_once_the_clock_is_right(
     let wait = (early(slot) - 1_500).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(wait)).await;
     assert_eq!(offer(&h, tip, 40_010, header).await, Ok(()));
+    Some(())
 }
 
 /// A header is early or not by the time at which the client gets to it, not by the
@@ -867,6 +886,10 @@ async fn a_peer_cut_off_for_an_early_header_is_followed_once_the_clock_is_right(
 /// Sent alone 4.5 s before its slot, it ends the session.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_header_is_early_by_the_time_the_client_gets_to_it() {
+    by_the_clock(an_early_header_behind_another).await;
+}
+
+async fn an_early_header_behind_another() -> Option<()> {
     let begun = chrono::Utc::now() - chrono::Duration::seconds(40);
     let mut h = Harness::new_with_genesis(
         CONWAY.1,
@@ -903,33 +926,34 @@ async fn a_header_is_early_by_the_time_the_client_gets_to_it() {
         from = first.0 + 1;
     };
     assert!(second.0 < tip.0 + WINDOW, "control: in the forecast range");
-    assert!(early(second.0) > 4_500, "control: the search took too long");
+    if early(second.0) <= 4_500 {
+        return None;
+    }
+
+    // Made ahead: on a busy machine that alone can take the half second there is below.
+    let mut lc = manager(&h, tip.0).await;
 
     // Alone and 4.5 s early, the second header ends its session.
     let wait = (early(second.0) - 4_500).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(wait)).await;
-    assert_eq!(
-        offer(&h, tip, 40_021, second.clone()).await,
-        Err(()),
-        "control: alone it is too early"
-    );
-    assert!(
-        early(second.0) > 2_500,
-        "control: the session ended while the header was still too early"
-    );
+    let alone = offer(&h, tip, 40_021, second.clone()).await;
+    if early(second.0) <= 2_500 {
+        return None; // perhaps judged when it was no longer too early
+    }
+    assert_eq!(alone, Err(()), "control: alone it is too early");
 
     // 1.5 s before the first slot: that header is tolerated and waits for its slot,
     // the second is 2.5 s early when its bytes come.
     let wait = (early(first.0) - 1_500).max(0) as u64;
     tokio::time::sleep(Duration::from_millis(wait)).await;
-    let mut lc = manager(&h, tip.0).await;
     let addr: SocketAddr = ([127, 0, 0, 1], 40_020).into();
     let hash = second.1;
     let (server, task, cancel) = start(&mut lc, addr, tip, vec![first, second.clone()]);
-    assert!(
-        early(second.0) > 2_000,
-        "control: the second header was sent while it was too early"
-    );
+    if early(second.0) <= 2_000 {
+        cancel.cancel();
+        server.abort();
+        return None; // not sent while it was too early
+    }
 
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
@@ -950,6 +974,7 @@ async fn a_header_is_early_by_the_time_the_client_gets_to_it() {
     cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
     server.abort();
+    Some(())
 }
 
 /// A signed chain on `tip`: the second slot the pool wins, and one header past the
