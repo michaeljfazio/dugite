@@ -11,7 +11,7 @@ fn an_update_changes_the_parameters_that_cardano_cli_changes() {
         serde_json::from_str(include_str!("fixtures/param_update/cardano-cli-11.7.json")).unwrap();
     let text = |value: &Value| value.as_str().unwrap().to_owned();
     let cases = recorded["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 33);
+    assert_eq!(cases.len(), 34);
     let mut wrong = Vec::new();
     for case in cases {
         let dir = tempfile::tempdir().unwrap();
