@@ -131,10 +131,9 @@ fn a_peer_owes_at_most_five_million_bytes() {
     let mut net = Net::new(2);
     net.announce(90);
     net.announce(91);
-    net.fetch.offer_body(1, point(90), PEER_BYTES as u32, None);
+    net.fetch.offer_body(1, point(90), 5_000_000, None);
     net.fetch.offer_body(1, point(91), 1, None);
-    net.fetch
-        .offer_body(2, point(90), PEER_BYTES as u32 + 1, None);
+    net.fetch.offer_body(2, point(90), 5_000_001, None);
     net.fetch.offer_body(2, point(91), 1, None);
     net.decide();
     assert_eq!(net.asked(1), [(90, 0)], "full");
