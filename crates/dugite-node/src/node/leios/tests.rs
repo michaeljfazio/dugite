@@ -435,6 +435,77 @@ async fn a_body_past_the_limits_is_not_stored() {
     }
 }
 
+/// Its file cannot be read while the transactions come.
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_that_could_not_be_stored_are_asked_for_again() {
+    let (h, net) = net(100).await;
+    let have = fetched();
+    let point = have.point;
+    let mut asked = Asked::for_a_body(&net, point, have.body.len() as u32);
+    asked.replies.body(point, have.body).await.unwrap();
+    let places = asked.transactions().expect("they are asked for");
+    let file = format!(
+        "db/leios/volatile/{}-{}.eb",
+        point.slot.0,
+        point.hash.to_hex()
+    );
+    let file = h.dir.path().join(file);
+    let away = file.with_extension("away");
+    std::fs::rename(&file, &away).unwrap();
+    let sent = have.transactions.clone();
+    let taken = asked.replies.transactions(point, places, sent);
+    taken.await.expect("not the peer's fault");
+    std::fs::rename(&away, &file).unwrap();
+    assert!(!net.store.is_complete(point));
+    assert!(asked.transactions().is_none(), "not at once");
+    net.fetch.lock().ask_again();
+    let places = asked.transactions().expect("again");
+    let taken = asked.replies.transactions(point, places, have.transactions);
+    taken.await.unwrap();
+    assert!(net.store.is_complete(point));
+}
+
+/// The store is full of newer ones, and this one gets its room when it is certified.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_without_room_is_asked_for_again_when_it_is_certified() {
+    let (_h, net) = net(100).await;
+    let Fetched { point, body, .. } = fetched();
+    for slot in 0..dugite_storage::leios_db::Limits::default().files as u64 {
+        let slot = SlotNo(point.slot.0 + 1 + slot);
+        let _ = net
+            .store
+            .put_body(LeiosPoint { slot, ..point }, &body)
+            .unwrap();
+    }
+    let (peer, mut requests) = net.start_peer();
+    let pool = dugite_primitives::hash::Hash28::ZERO;
+    let slot = point.slot;
+    let mut ask = || {
+        net.fetch.lock().decide(|_| Some(LIMITS), None);
+        matches!(requests.try_recv(), Ok(Request::Body(at)) if at == point)
+    };
+    {
+        let mut fetch = net.fetch.lock();
+        fetch.announced(
+            crate::node::leios::fetch::Election { slot, pool },
+            point.hash,
+            false,
+        );
+        fetch.offer_body(peer.run, point, body.len() as u32, None);
+    }
+    assert!(ask());
+    let mut replies = Fetching::new(Arc::clone(&peer));
+    let taken = replies.body(point, body.clone()).await;
+    taken.expect("not the peer's fault");
+    assert_eq!(net.store.body(point), Ok(None), "control: it is full");
+    net.fetch.lock().ask_again();
+    assert!(!ask());
+    net.certified(point);
+    assert!(ask());
+    replies.body(point, body.clone()).await.unwrap();
+    assert_eq!(net.store.body(point), Ok(Some(body)));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_body_is_the_peers_fault() {
     let (_h, net) = net(100).await;
@@ -605,6 +676,51 @@ async fn the_third_header_of_a_slot_is_known_as_well() {
     assert!(matches!(jumped.try_recv(), Ok(Request::Body(_))));
 }
 
+/// The jumper offers what the headers of a jump certify once its peer has said that it has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jumper_offers_after_the_answer_of_its_peer() {
+    use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry};
+    use dugite_network::protocol::chainsync::ChainSyncMessage;
+    for accepts in [true, false] {
+        let (h, net) = net(100).await;
+        let headers = a_claim(&h, Announced::Payments).await;
+        let (dynamo, _to_dynamo) = net.start_peer();
+        let mut fragment = CandidateFragment::new(FragAnchor::Origin);
+        for (header, block_no) in headers.iter().zip(2..) {
+            pass(&net, &dynamo, header).await.unwrap();
+            let facts = WireHeader::read(header, 0).unwrap().facts;
+            fragment.entries.push_back(FragEntry {
+                slot: facts.slot,
+                hash: facts.hash,
+                block_no,
+            });
+        }
+        let last = *fragment.entries.last().unwrap();
+        let (point, tip) = (
+            (last.slot, last.hash),
+            (last.slot, last.hash, last.block_no),
+        );
+        let answer = match accepts {
+            true => ChainSyncMessage::MsgIntersectFound {
+                point: dugite_network::codec::Point::Specific(point.0, point.1),
+                tip_slot: tip.0,
+                tip_hash: tip.1,
+                tip_block_number: tip.2,
+            },
+            false => ChainSyncMessage::MsgIntersectNotFound {
+                tip_slot: tip.0,
+                tip_hash: tip.1,
+                tip_block_number: tip.2,
+            },
+        };
+        let (jumper, mut requests) = net.start_peer();
+        crate::node::sync::jump_once(fragment, answer, (&net, &jumper)).await;
+        net.fetch.lock().decide(|_| None, None);
+        let asked = matches!(requests.try_recv(), Ok(Request::Body(_)));
+        assert_eq!(asked, accepts);
+    }
+}
+
 /// (`ExnLeiosTwoCertificationClaims`)
 #[tokio::test(flavor = "multi_thread")]
 async fn two_claims_for_one_election_are_an_offence() {
@@ -691,7 +807,11 @@ async fn the_certificate_of_what_we_have_is_verified_too() {
     net.judge_certificates(blocks).await;
 
     // One of its transactions is damaged on the disk, which its first reader finds.
-    let file = format!("db/leios/volatile/{}-{}.eb", point.slot.0, point.hash.to_hex());
+    let file = format!(
+        "db/leios/volatile/{}-{}.eb",
+        point.slot.0,
+        point.hash.to_hex()
+    );
     let file = h.dir.path().join(file);
     let mut bytes = std::fs::read(&file).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
