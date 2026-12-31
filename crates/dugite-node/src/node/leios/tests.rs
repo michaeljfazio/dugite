@@ -125,6 +125,19 @@ async fn an_announcement_is_judged_and_passed_on() {
     assert_eq!(told(&net).await.len(), 1);
 }
 
+/// A forecast from our last final block has to reach the present.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_is_asked_for_news_only_while_we_can_judge_them() {
+    for (ago, may) in [(100, true), (1_000_000, false)] {
+        let (_h, net) = net(ago).await;
+        let (peer, _requests) = net.start_peer();
+        let told_by = Notified::new(peer);
+        let second = std::time::Duration::from_secs(1);
+        let asked = tokio::time::timeout(second, told_by.may_ask()).await;
+        assert_eq!(asked.is_ok(), may, "{ago}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pool_announces_twice_in_a_slot_and_not_more() {
     let (h, net) = net(100).await;

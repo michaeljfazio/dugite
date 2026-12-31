@@ -207,6 +207,8 @@ mod byte_limit_tests {
     struct NoLeios;
 
     impl leios_notify::client::NotificationHandler for NoLeios {
+        async fn may_ask(&self) {}
+
         async fn notified(&mut self, _: leios_notify::Notification) -> Result<(), ProtocolError> {
             Ok(())
         }
