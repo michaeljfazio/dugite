@@ -203,7 +203,7 @@ async fn a_build_does_not_hold_up_the_leadership_check() {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_state_is_given_from_the_middle_of_a_switch() {
     let (h, genesis) = node_at_tip().await;
-    h.node.switching_fork.store(true, Ordering::SeqCst);
+    h.node.switching_fork.begin();
     let started = Instant::now();
     let refused = h.node.local_states.current().await.err();
     let refused = refused.expect("refused");
@@ -228,7 +228,7 @@ async fn no_state_is_given_from_the_middle_of_a_switch() {
     let states = h.node.local_states.clone();
     let client = tokio::spawn(async move { states.current().await });
     tokio::time::sleep(COHERENCE_WAIT / 10).await;
-    h.node.switching_fork.store(false, Ordering::SeqCst);
+    h.node.switching_fork.end();
     let state = client.await.unwrap().expect("a state");
     assert_eq!(state.tip.point, point(genesis));
 }

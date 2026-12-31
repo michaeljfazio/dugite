@@ -650,7 +650,7 @@ async fn the_grpc_reads_end_with_the_visible_chain() {
     let slots = validator.slot_config;
     let rpc = crate::rpc_adapter::NodeRpcAdapter::new(
         h.node.chain_db.clone(),
-        h.node.ledger_state.clone(),
+        h.node.settled_ledger(),
         h.node.mempool.clone(),
         validator,
         slots,
@@ -699,6 +699,77 @@ async fn the_grpc_reads_end_with_the_visible_chain() {
     let state = rpc.ledger_state().await.unwrap().tip;
     let at = (state.slot, state.hash, state.block_number);
     assert_eq!(at, (b.0, *b.1.as_bytes(), 1));
+}
+
+/// During a switch the gRPC reads of the ledger wait, as LocalStateQuery does. A node that stops
+/// refuses them.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grpc_reads_wait_for_a_settled_ledger() {
+    use dugite_rpc::{LedgerContext, RpcError};
+    let (h, a) = node().await;
+    let validator = std::sync::Arc::new(h.node.ledger_tx_validator());
+    let slots = validator.slot_config;
+    let rpc = crate::rpc_adapter::NodeRpcAdapter::new(
+        h.node.chain_db.clone(),
+        h.node.settled_ledger(),
+        h.node.mempool.clone(),
+        validator,
+        slots,
+        None,
+        h.node.era_history.clone(),
+    );
+    h.node.switching_fork.begin();
+    let mut read = rpc.ledger_state();
+    let early = std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx))).await;
+    assert!(early.is_pending(), "it waits: {early:?}");
+    h.node.switching_fork.end();
+    assert_eq!(read.await.unwrap().tip.slot, a.0);
+
+    h.node.switching_fork.begin();
+    let too_long = rpc.ledger_state().await;
+    assert!(matches!(too_long, Err(RpcError::Unavailable(_))));
+    h.node.switching_fork.end();
+
+    h.node.ledger_halt.send_replace(Some("a test".to_string()));
+    let refused = rpc.utxos_filter(&|_| true, 1).await;
+    assert!(matches!(refused, Err(RpcError::Unavailable(_))));
+}
+
+/// The end of a switch wakes whoever waits for it, and the log has one line for each switch,
+/// however many wait.
+#[tokio::test(start_paused = true)]
+async fn all_who_wait_for_a_switch_are_woken_by_its_end() {
+    use super::local_state::ForkSwitch;
+    use super::serve::COHERENCE_WAIT;
+    use std::time::Duration;
+    let h = Harness::new(9).await;
+    let (log, _guard) = super::client_error_tests::Log::capture();
+    let switch = ForkSwitch::default();
+    let halt = h.node.ledger_halt.subscribe();
+    let ledger = h.node.ledger_state.clone();
+    let settled = super::local_state::SettledLedger::new(ledger, switch.clone(), halt);
+    for (lines, ends) in [(1, true), (2, false), (3, true)] {
+        switch.begin();
+        let clients: Vec<_> = (0..64)
+            .map(|_| {
+                let settled = settled.clone();
+                tokio::spawn(async move { settled.lock("gRPC").await.is_ok() })
+            })
+            .collect();
+        tokio::time::sleep(COHERENCE_WAIT / 2).await;
+        assert!(clients.iter().all(|client| !client.is_finished()));
+        let ended = tokio::time::Instant::now();
+        if ends {
+            switch.end();
+        }
+        for client in clients {
+            assert_eq!(client.await.unwrap(), ends);
+        }
+        if ends {
+            assert_eq!(ended.elapsed(), Duration::ZERO, "nobody looks by the clock");
+        }
+        assert_eq!(log.lines_with("gRPC").len(), lines);
+    }
 }
 
 /// A chain that the feed cannot follow ends the streams, instead of leaving them to wait.

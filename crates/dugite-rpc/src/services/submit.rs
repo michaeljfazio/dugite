@@ -267,7 +267,12 @@ impl v1alpha::submit::submit_service_server::SubmitService for SubmitSvcAlpha {
         let raw = extract_raw_tx_alpha(&req.tx)
             .ok_or_else(|| Status::invalid_argument("EvalTxRequest.tx.raw is required"))?;
         let era_id = current_era_id(&self.state.context).await?;
-        let outcome = self.state.context.eval_tx(era_id, raw).await;
+        let outcome = self
+            .state
+            .context
+            .eval_tx(era_id, raw)
+            .await
+            .map_err(Status::from)?;
         let beta = eval_outcome_to_proto_beta(outcome);
         use prost::Message;
         let alpha = v1alpha::cardano::TxEval::decode(beta.encode_to_vec().as_slice())
@@ -495,7 +500,12 @@ impl v1beta::submit::submit_service_server::SubmitService for SubmitSvcBeta {
         let raw = extract_raw_tx_beta(&req.tx)
             .ok_or_else(|| Status::invalid_argument("EvalTxRequest.tx.raw is required"))?;
         let era_id = current_era_id(&self.state.context).await?;
-        let outcome = self.state.context.eval_tx(era_id, raw).await;
+        let outcome = self
+            .state
+            .context
+            .eval_tx(era_id, raw)
+            .await
+            .map_err(Status::from)?;
         let beta = eval_outcome_to_proto_beta(outcome);
         Ok(Response::new(v1beta::submit::EvalTxResponse {
             report: Some(v1beta::submit::AnyChainEval {

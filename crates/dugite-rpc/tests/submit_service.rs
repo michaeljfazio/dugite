@@ -309,13 +309,13 @@ impl LedgerContext for SubmitMock {
             },
         }
     }
-    async fn eval_tx(&self, era: u16, raw_cbor: &[u8]) -> EvalOutcome {
+    async fn eval_tx(&self, era: u16, raw_cbor: &[u8]) -> Result<EvalOutcome, RpcError> {
         self.recorded
             .lock()
             .unwrap()
             .evals
             .push((era, raw_cbor.to_vec()));
-        self.eval.clone()
+        Ok(self.eval.clone())
     }
     async fn utxos_filter(
         &self,

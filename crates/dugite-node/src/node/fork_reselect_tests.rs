@@ -330,7 +330,7 @@ async fn a_switch_is_shown_before_the_pool_has_followed_it() {
         held += 1;
         let waits = tokio::time::timeout(Duration::from_millis(200), &mut switch).await;
         assert!(waits.is_err(), "the sync waits for the submitter");
-        if held > 1 && !switching.load(SeqCst) {
+        if held > 1 && !switching.is_under_way() {
             break;
         }
         let mut next = std::pin::pin!(mempool.lock_state());

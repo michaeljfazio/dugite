@@ -326,9 +326,11 @@ async fn an_evaluation_holds_neither_the_ledger_nor_a_thread_of_the_runtime() {
             let (env, tx) = (env.clone(), tx.clone());
             tokio::spawn(async move {
                 if !all_of_it {
-                    return env.adapter.script_reports(&decoded(&tx)).await;
+                    return env.adapter.script_reports(&decoded(&tx)).await.unwrap();
                 }
-                let report = dugite_rpc::LedgerContext::eval_tx(&env.adapter, CONWAY, &tx).await;
+                let report = dugite_rpc::LedgerContext::eval_tx(&env.adapter, CONWAY, &tx)
+                    .await
+                    .unwrap();
                 assert!(report.error.is_none(), "{:?}", report.error);
                 report.redeemers
             })
@@ -349,6 +351,30 @@ async fn an_evaluation_holds_neither_the_ledger_nor_a_thread_of_the_runtime() {
         assert_eq!(redeemers.len(), 1);
         assert!(redeemers[0].ex_units.0 > 0, "it has run");
     }
+}
+
+/// Without a ledger to run them on, an evaluation is refused. It does not come back without the
+/// scripts, as if there were none.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evaluation_without_a_ledger_is_refused() {
+    use dugite_rpc::{LedgerContext, RpcError};
+    let h = super::era_tag_tests::Harness::new(10).await;
+    let validator = Arc::new(h.node.ledger_tx_validator());
+    let slots = validator.slot_config;
+    let rpc = crate::rpc_adapter::NodeRpcAdapter::new(
+        h.node.chain_db.clone(),
+        h.node.settled_ledger(),
+        h.node.mempool.clone(),
+        validator,
+        slots,
+        None,
+        h.node.era_history.clone(),
+    );
+    let tx = tx_bytes_with_script(0, RUNS_A_SCRIPT, &params(), always_succeeds());
+    assert!(rpc.eval_tx(CONWAY, &tx).await.is_ok(), "control");
+    h.node.switching_fork.begin();
+    let refused = rpc.eval_tx(CONWAY, &tx).await;
+    assert!(matches!(refused, Err(RpcError::Unavailable(_))));
 }
 
 /// An ordinary script needs no permit: it is judged while another thread has it.
@@ -413,7 +439,9 @@ async fn all_at_once() {
                     true => tx_bytes_with_script(i, RUNS_A_SCRIPT, &p, large_script()),
                     false => tx_bytes(i, KEY_ONLY, &p),
                 };
-                let report = dugite_rpc::LedgerContext::eval_tx(&env.adapter, CONWAY, &tx).await;
+                let report = dugite_rpc::LedgerContext::eval_tx(&env.adapter, CONWAY, &tx)
+                    .await
+                    .unwrap();
                 assert!(report.error.is_none(), "{client}: {:?}", report.error);
             }
         });

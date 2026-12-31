@@ -467,10 +467,7 @@ impl Node {
         }
         // The way to the target can go over stored blocks that the ledger had not applied. A
         // fork switch shows its chain when it has settled.
-        if !self
-            .switching_fork
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if !self.switching_fork.is_under_way() {
             self.show_applied_chain(super::visible_chain::Step::Rollback)
                 .await;
         }
@@ -478,9 +475,7 @@ impl Node {
 
     async fn handle_ledger_rollback_boxed(&self, rollback_point: &Point) -> bool {
         // Every rollback of a fork switch, those for a block it refuses included.
-        let judge_pool = !self
-            .switching_fork
-            .load(std::sync::atomic::Ordering::SeqCst);
+        let judge_pool = !self.switching_fork.is_under_way();
         let tip_before = self.ledger_state.read().await.tip.point.clone();
         // The generation before the rollback. With `judge_pool` the inner rollback's slow
         // path runs the atomic revalidation (`Mempool::revalidate_atomically`), which
