@@ -314,8 +314,10 @@ fn no_submitter_waits_for_the_permit_with_the_ledger_held_whatever_part_the_scri
 
 /// The report on the scripts of a tx, for an RPC client, as well: both when it validates the tx
 /// and when it runs the scripts again for the report.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_evaluation_does_not_wait_for_the_permit_with_the_ledger_held() {
+///
+/// The runtime has one worker, which must stay free too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_evaluation_holds_neither_the_ledger_nor_a_thread_of_the_runtime() {
     let env = env_over(ledger()).await;
     let tx = tx_bytes_with_script(0, RUNS_A_SCRIPT, &params(), large_script());
     for all_of_it in [true, false] {
@@ -335,6 +337,8 @@ async fn an_evaluation_does_not_wait_for_the_permit_with_the_ledger_held() {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let block = tokio::time::timeout(HANG, env.f.validator.ledger.write()).await;
             drop(block.expect("the ledger is free for a block"));
+            let other = tokio::time::timeout(HANG, tokio::spawn(async {})).await;
+            other.expect("the worker is free for another task").unwrap();
         }
         assert!(!evaluation.is_finished(), "it needs the permit");
         drop(held);

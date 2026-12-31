@@ -102,6 +102,8 @@ pub(crate) struct TxInfoCache {
     sub_index: Option<usize>,
     /// How many bytes of trace output the scripts still to run may write out.
     log_left: usize,
+    /// What the scripts of the level have used so far, those that failed included.
+    pub(crate) spent: ExBudget,
 }
 
 /// A `TxInfo` and its `Data`, to which every script context refers.
@@ -121,6 +123,7 @@ impl TxInfoCache {
             guard_datums: Default::default(),
             sub_index: None,
             log_left: MAX_LOG_BYTES,
+            spent: ExBudget { cpu: 0, mem: 0 },
         }
     }
 
@@ -542,6 +545,9 @@ pub(crate) fn eval_resolved_redeemer(
         initial_budget,
         &mut trace_log,
     );
+    let spent = &mut tx_info_cache.spent;
+    spent.cpu = spent.cpu.saturating_add(consumed.cpu);
+    spent.mem = spent.mem.saturating_add(consumed.mem);
     // #761 Bug 2 capture: on a FAILED eval, dump the applied term with a
     // unique name + the error message (when DUGITE_DUMP_FAILED_ONLY is set).
     if let Err(ref err) = eval_result {
