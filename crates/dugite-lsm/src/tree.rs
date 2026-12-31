@@ -3763,35 +3763,105 @@ mod proptests {
         }
     }
 
-    proptest! {
-        /// Property: every inserted key can be read back unless subsequently deleted.
-        #[test]
-        fn prop_insert_then_get(
-            entries in prop::collection::vec((arb_key(), arb_value()), 1..50)
-        ) {
-            let dir = tempfile::tempdir().unwrap();
-            let config = small_store_config();
-            let mut tree = LsmTree::open(dir.path(), config).unwrap();
+    /// Every inserted key can be read back unless subsequently deleted.
+    fn insert_then_get(entries: Vec<(Key, Value)>) -> std::result::Result<(), TestCaseError> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = small_store_config();
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
 
-            for (key, value) in &entries {
-                tree.insert(key, value).unwrap();
-            }
+        for (key, value) in &entries {
+            tree.insert(key, value).unwrap();
+        }
 
-            // The last write for each key should be readable
-            let mut expected: std::collections::HashMap<Vec<u8>, Vec<u8>> =
-                std::collections::HashMap::new();
-            for (key, value) in &entries {
-                expected.insert(key.as_bytes().to_vec(), value.as_bytes().to_vec());
-            }
+        // The last write for each key should be readable
+        let mut expected: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            std::collections::HashMap::new();
+        for (key, value) in &entries {
+            expected.insert(key.as_bytes().to_vec(), value.as_bytes().to_vec());
+        }
 
-            for (key_bytes, val_bytes) in &expected {
-                let result = tree.get(&Key::new(key_bytes.clone())).unwrap();
-                prop_assert!(result.is_some());
-                let got = result.unwrap();
-                prop_assert_eq!(got.as_bytes(), val_bytes.as_slice());
+        for (key_bytes, val_bytes) in &expected {
+            let result = tree.get(&Key::new(key_bytes.clone())).unwrap();
+            prop_assert!(result.is_some());
+            let got = result.unwrap();
+            prop_assert_eq!(got.as_bytes(), val_bytes.as_slice());
+        }
+        Ok(())
+    }
+
+    /// Applying a random sequence of operations yields a consistent state.
+    fn random_ops_consistent(ops: Vec<Op>) -> std::result::Result<(), TestCaseError> {
+        let dir = tempfile::tempdir().unwrap();
+        let config = small_store_config();
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
+
+        // Track expected state
+        let mut expected: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+            std::collections::HashMap::new();
+
+        for op in &ops {
+            match op {
+                Op::Insert(key, value) => {
+                    tree.insert(key, value).unwrap();
+                    expected.insert(key.as_bytes().to_vec(), value.as_bytes().to_vec());
+                }
+                Op::Delete(key) => {
+                    tree.delete(key).unwrap();
+                    expected.remove(key.as_bytes());
+                }
             }
         }
 
+        // Verify state matches expected
+        for (key_bytes, val_bytes) in &expected {
+            let result = tree.get(&Key::new(key_bytes.clone())).unwrap();
+            prop_assert!(result.is_some(), "key {:?} missing", key_bytes);
+            let got = result.unwrap();
+            prop_assert_eq!(got.as_bytes(), val_bytes.as_slice());
+        }
+        Ok(())
+    }
+
+    /// The properties that write many files, with the cases of one property test spread over
+    /// four, which the test runner runs side by side: on a busy volume the 256 cases of one test
+    /// took more than the 240 s that a test is given.
+    fn a_quarter_of_the_cases() -> ProptestConfig {
+        let all = ProptestConfig::default();
+        ProptestConfig {
+            cases: all.cases.div_ceil(4),
+            ..all
+        }
+    }
+
+    macro_rules! in_quarters {
+        ($($quarter:ident)*) => {$(
+            mod $quarter {
+                use super::*;
+
+                proptest! {
+                    #![proptest_config(a_quarter_of_the_cases())]
+
+                    #[test]
+                    fn prop_insert_then_get(
+                        entries in prop::collection::vec((arb_key(), arb_value()), 1..50)
+                    ) {
+                        insert_then_get(entries)?;
+                    }
+
+                    #[test]
+                    fn prop_random_ops_consistent(
+                        ops in prop::collection::vec(arb_op(), 1..100)
+                    ) {
+                        random_ops_consistent(ops)?;
+                    }
+                }
+            }
+        )*};
+    }
+
+    in_quarters!(first_quarter second_quarter third_quarter fourth_quarter);
+
+    proptest! {
         /// Property: deleting a key makes it unreadable.
         #[test]
         fn prop_delete_removes_key(
@@ -3838,41 +3908,6 @@ mod proptests {
             // Verify no duplicate keys
             for window in results.windows(2) {
                 prop_assert!(window[0].0 != window[1].0);
-            }
-        }
-
-        /// Property: applying a random sequence of operations yields a consistent state.
-        #[test]
-        fn prop_random_ops_consistent(
-            ops in prop::collection::vec(arb_op(), 1..100)
-        ) {
-            let dir = tempfile::tempdir().unwrap();
-            let config = small_store_config();
-            let mut tree = LsmTree::open(dir.path(), config).unwrap();
-
-            // Track expected state
-            let mut expected: std::collections::HashMap<Vec<u8>, Vec<u8>> =
-                std::collections::HashMap::new();
-
-            for op in &ops {
-                match op {
-                    Op::Insert(key, value) => {
-                        tree.insert(key, value).unwrap();
-                        expected.insert(key.as_bytes().to_vec(), value.as_bytes().to_vec());
-                    }
-                    Op::Delete(key) => {
-                        tree.delete(key).unwrap();
-                        expected.remove(key.as_bytes());
-                    }
-                }
-            }
-
-            // Verify state matches expected
-            for (key_bytes, val_bytes) in &expected {
-                let result = tree.get(&Key::new(key_bytes.clone())).unwrap();
-                prop_assert!(result.is_some(), "key {:?} missing", key_bytes);
-                let got = result.unwrap();
-                prop_assert_eq!(got.as_bytes(), val_bytes.as_slice());
             }
         }
 
