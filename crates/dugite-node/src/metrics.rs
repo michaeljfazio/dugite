@@ -427,11 +427,8 @@ pub struct NodeMetrics {
     pub ledger_seq_unusable_reanchors: AtomicU64,
     /// Cumulative number of fetched blocks that were stored in the ChainDB but
     /// SKIPPED at ledger apply because they did not connect to the ledger tip
-    /// (`prev_hash != ledger.tip`).  Out-of-order pipelined blocks bump this
-    /// transiently during healthy catch-up; a sustained rise while the applied
-    /// tip is frozen AND the ledger tip is ahead of the ChainDB tip is the
-    /// fingerprint of the #768 stranded-snapshot wedge (the apply-stall watchdog
-    /// keys on it).
+    /// (`prev_hash != ledger.tip`): they extend a store that is behind the ledger, or
+    /// come from after the gap between the two (`node/ledger_ahead.rs`).
     pub fetched_blocks_not_connecting: AtomicU64,
     pub peers_connected: AtomicU64,
     pub peers_outbound: AtomicU64,
@@ -1952,9 +1949,8 @@ impl NodeMetrics {
             (
                 "dugite_fetched_blocks_not_connecting_total",
                 "Fetched blocks stored but skipped at apply because they did not \
-                 connect to the ledger tip (#768). A sustained rise while the applied \
-                 tip is frozen and the ledger tip is ahead of the ChainDB tip is the \
-                 stranded-snapshot wedge fingerprint.",
+                 connect to the ledger tip: the stored blocks end before the \
+                 ledger's tip.",
                 &self.fetched_blocks_not_connecting,
             ),
             (
