@@ -50,7 +50,7 @@ use dugite_network::protocol::{
     PROTOCOL_N2N_KEEPALIVE, PROTOCOL_N2N_LEIOSFETCH, PROTOCOL_N2N_LEIOSNOTIFY,
     PROTOCOL_N2N_PEERSHARING, PROTOCOL_N2N_TXSUBMISSION, SMALL_BYTE_LIMIT,
 };
-use dugite_network::{BearerError, MuxError, TcpBearer};
+use dugite_network::{BearerError, MuxError, TcpBearer, TxWindow};
 
 /// Ingress queue byte limit of the handshake.
 ///
@@ -1314,6 +1314,15 @@ impl PeerConnection {
 
         debug!(addr = %self.addr, "started hot protocols (ChainSync, BlockFetch, TxSubmission2)");
         Ok(())
+    }
+
+    /// Haskell counts the unacknowledged txids by the negotiated version
+    /// (`txSubmissionConfigForVersion`, `txOutboundVersion`).
+    pub fn tx_window(&self) -> TxWindow {
+        match self.version >= N2N_V16 {
+            true => TxWindow::Ours,
+            false => TxWindow::OfTheProtocol,
+        }
     }
 
     /// Whether LeiosNotify and LeiosFetch run on this connection.

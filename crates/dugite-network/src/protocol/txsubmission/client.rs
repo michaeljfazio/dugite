@@ -10,6 +10,7 @@
 //! 4. Waits for `MsgRequestTxs` to send full tx bodies
 //! 5. Sends `MsgDone` when in blocking state with no transactions
 
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 use tokio_util::sync::CancellationToken;
@@ -47,6 +48,97 @@ pub trait TxSource: Send + Sync {
     }
 }
 
+/// `maxNumUnacknowledgedTxIds`, below NodeToNodeV_16 a constant of the protocol and from then on
+/// a setting of cardano-node with this default.
+const MAX_UNACKNOWLEDGED: usize = 10;
+
+/// What becomes of a request for more txids than the limit leaves room for
+/// (`TxOutboundVersion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxWindow {
+    /// Both sides know the limit, below NodeToNodeV_16: the peer broke the protocol.
+    OfTheProtocol,
+    /// The peer does not know our limit. It gets as many as fit, which can be none.
+    Ours,
+}
+
+/// The txids that the peer has not acknowledged, in order, and whether it has requested the
+/// transaction. (`txSubmissionOutbound`, ouroboros-network 12.0.1 `TxSubmission/Outbound.hs`)
+struct Unacknowledged {
+    window: TxWindow,
+    txids: VecDeque<([u8; 32], bool)>,
+}
+
+fn violation(reason: String) -> ProtocolError {
+    ProtocolError::IntegrityViolation {
+        protocol: "TxSubmission2",
+        reason,
+    }
+}
+
+impl Unacknowledged {
+    /// Takes a `MsgRequestTxIds`. How many txids may be sent now, the error is a violation.
+    fn requested_ids(
+        &mut self,
+        blocking: bool,
+        ack: u16,
+        request: u16,
+    ) -> Result<u16, ProtocolError> {
+        let left = self.txids.len().checked_sub(ack.into()).ok_or_else(|| {
+            let sent = self.txids.len();
+            violation(format!("it acknowledged {ack} txids of {sent}"))
+        })?;
+        let room = MAX_UNACKNOWLEDGED.saturating_sub(left);
+        let granted = match self.window {
+            TxWindow::Ours => usize::from(request).min(room),
+            TxWindow::OfTheProtocol if usize::from(request) <= room => request.into(),
+            TxWindow::OfTheProtocol => {
+                return Err(violation(format!(
+                    "it requested {request} txids, with {left} unacknowledged of at most \
+                     {MAX_UNACKNOWLEDGED}"
+                )))
+            }
+        };
+        if request == 0 && (blocking || ack == 0) {
+            return Err(violation("it requested zero txids".into()));
+        }
+        if blocking && left > 0 {
+            return Err(violation(format!(
+                "a blocking request with {left} txids unacknowledged"
+            )));
+        }
+        if !blocking && left == 0 {
+            return Err(violation(
+                "a request that does not block, with no txid unacknowledged".into(),
+            ));
+        }
+        self.txids.drain(..usize::from(ack));
+        Ok(granted as u16)
+    }
+
+    fn sent(&mut self, txids: &[TxIdAndSize]) {
+        let sent = txids.iter().map(|txid| (txid.tx_id, false));
+        self.txids.extend(sent);
+    }
+
+    /// Takes a `MsgRequestTxs`: each txid that was sent can be requested once.
+    fn requested(&mut self, txids: &[(u8, [u8; 32])]) -> Result<(), ProtocolError> {
+        let mut seen = HashSet::new();
+        for (_, txid) in txids {
+            let mut same = self.txids.iter_mut().filter(|(sent, _)| sent == txid);
+            let is_new = seen.insert(txid);
+            let entry = same.find(|(_, requested)| is_new && !requested);
+            let Some((_, requested)) = entry else {
+                return Err(violation(
+                    "it requested a transaction twice, or one that was not offered".into(),
+                ));
+            };
+            *requested = true;
+        }
+        Ok(())
+    }
+}
+
 /// TxSubmission2 client that announces transactions to a remote peer.
 pub struct TxSubmissionClient;
 
@@ -71,8 +163,13 @@ impl TxSubmissionClient {
     pub async fn run<S: TxSource>(
         channel: &mut MuxChannel,
         source: &S,
+        window: TxWindow,
         cancel: &CancellationToken,
     ) -> Result<(), ProtocolError> {
+        let mut unacknowledged = Unacknowledged {
+            window,
+            txids: VecDeque::new(),
+        };
         // Send MsgInit
         let init = encode_message(&TxSubmissionMessage::MsgInit);
         channel.send(init).await.map_err(ProtocolError::from)?;
@@ -91,6 +188,7 @@ impl TxSubmissionClient {
                     ack_count,
                     req_count,
                 } => {
+                    let req_count = unacknowledged.requested_ids(blocking, ack_count, req_count)?;
                     if blocking && cancel.is_cancelled() {
                         return Self::done(channel).await;
                     }
@@ -203,10 +301,12 @@ impl TxSubmissionClient {
                         }
                     }
 
+                    unacknowledged.sent(&tx_ids);
                     let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(tx_ids));
                     channel.send(reply).await.map_err(ProtocolError::from)?;
                 }
                 TxSubmissionMessage::MsgRequestTxs(tx_ids) => {
+                    unacknowledged.requested(&tx_ids)?;
                     let txs = source.get_txs(&tx_ids);
                     tracing::debug!(
                         requested = tx_ids.len(),
@@ -283,6 +383,68 @@ mod tests {
         (channel, egress_rx, ingress_tx)
     }
 
+    fn unacknowledged(window: TxWindow, sent: u8) -> Unacknowledged {
+        let txids = (0..sent).map(|n| ([n; 32], false)).collect();
+        Unacknowledged { window, txids }
+    }
+
+    /// The requests that `txSubmissionOutbound` refuses, for each version of the protocol.
+    #[test]
+    fn a_request_for_txids_is_held_to_the_window() {
+        use TxWindow::{OfTheProtocol, Ours};
+        // Sent before, blocking, acknowledged, requested, and how many each version may send.
+        let cases = [
+            ((0, true, 0, 10), Some(10), Some(10)),
+            ((0, true, 0, 11), None, Some(10)),
+            ((0, true, 0, 0), None, None),
+            ((0, true, 1, 1), None, None),
+            ((0, false, 0, 1), None, None),
+            ((3, true, 3, 10), Some(10), Some(10)),
+            ((3, true, 2, 1), None, None),
+            ((3, false, 0, 7), Some(7), Some(7)),
+            ((3, false, 0, 8), None, Some(7)),
+            ((3, false, 2, u16::MAX), None, Some(9)),
+            ((3, false, 3, 1), None, None),
+            ((3, false, 4, 1), None, None),
+            ((3, false, 0, 0), None, None),
+            ((3, false, 1, 0), Some(0), Some(0)),
+            ((10, false, 0, 1), None, Some(0)),
+        ];
+        for ((sent, blocking, ack, request), old, new) in cases {
+            for (window, granted) in [(OfTheProtocol, old), (Ours, new)] {
+                let mut state = unacknowledged(window, sent);
+                let got = state.requested_ids(blocking, ack, request).ok();
+                let case = (sent, blocking, ack, request, window);
+                assert_eq!(got, granted, "{case:?}");
+                if got.is_some() {
+                    assert_eq!(state.txids.len(), usize::from(sent) - usize::from(ack));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_transaction_is_requested_once_for_each_time_it_was_offered() {
+        let ask = |state: &mut Unacknowledged, txids: &[u8]| {
+            let txids: Vec<_> = txids.iter().map(|n| (6, [*n; 32])).collect();
+            state.requested(&txids).is_ok()
+        };
+        let mut state = unacknowledged(TxWindow::Ours, 3);
+        assert!(ask(&mut state, &[2, 0]));
+        assert!(!ask(&mut state, &[2]), "again");
+        assert!(!ask(&mut state, &[1, 1]), "twice in one request");
+        assert!(!ask(&mut state, &[3]), "never offered");
+        // It left the mempool, came back, and was offered again.
+        let mut state = unacknowledged(TxWindow::Ours, 1);
+        state.txids.push_back(([0; 32], false));
+        assert!(!ask(&mut state, &[0, 0]));
+        let mut state = unacknowledged(TxWindow::Ours, 1);
+        state.txids.push_back(([0; 32], false));
+        assert!(ask(&mut state, &[0]));
+        assert!(ask(&mut state, &[0]));
+        assert!(!ask(&mut state, &[0]));
+    }
+
     #[tokio::test]
     async fn client_sends_init_and_replies() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
@@ -297,7 +459,7 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+            TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel).await
         });
 
         // Read MsgInit
@@ -307,9 +469,9 @@ mod tests {
             TxSubmissionMessage::MsgInit
         ));
 
-        // Send MsgRequestTxIds (non-blocking, first request)
+        // Send MsgRequestTxIds (blocking, first request)
         let req = encode_message(&TxSubmissionMessage::MsgRequestTxIds {
-            blocking: false,
+            blocking: true,
             ack_count: 0,
             req_count: 10,
         });
@@ -351,7 +513,7 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+            TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel).await
         });
 
         // Read MsgInit
@@ -439,7 +601,7 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+            TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel).await
         });
 
         // Read MsgInit
@@ -520,7 +682,7 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+            TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel).await
         });
 
         // Drain MsgInit (sent immediately on startup).
@@ -623,7 +785,7 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+            TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel).await
         });
 
         // Drain MsgInit.
@@ -738,7 +900,7 @@ mod tests {
         };
         let handle = tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+            TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel).await
         });
 
         let _ = egress_rx.recv().await.unwrap();
@@ -780,7 +942,7 @@ mod tests {
         };
         let handle = tokio::spawn(async move {
             let cancel = CancellationToken::new();
-            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+            TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel).await
         });
         let _ = egress_rx.recv().await.unwrap();
         let ids: Vec<(u8, [u8; 32])> = (0..2_000u32)
@@ -807,15 +969,18 @@ mod tests {
     async fn a_terminated_client_ends_on_a_blocking_request() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let source = MockTxSource {
-            tx_ids: vec![],
+            tx_ids: vec![TxIdAndSize {
+                era_id: 6,
+                tx_id: [0xAA; 32],
+                size_in_bytes: 200,
+            }],
             txs: vec![],
         };
         let cancel = CancellationToken::new();
-        cancel.cancel();
-        let request = |blocking| {
+        let request = |blocking, ack_count| {
             Bytes::from(encode_message(&TxSubmissionMessage::MsgRequestTxIds {
                 blocking,
-                ack_count: 0,
+                ack_count,
                 req_count: 3,
             }))
         };
@@ -825,17 +990,20 @@ mod tests {
                 decode_message(&msg).unwrap()
             };
             assert!(matches!(next().await, TxSubmissionMessage::MsgInit));
-            ingress_tx.send(request(false)).await.unwrap();
-            assert!(matches!(
-                next().await,
-                TxSubmissionMessage::MsgReplyTxIds(ids) if ids.is_empty()
-            ));
-            ingress_tx.send(request(true)).await.unwrap();
+            for blocking in [true, false] {
+                ingress_tx.send(request(blocking, 0)).await.unwrap();
+                assert!(matches!(
+                    next().await,
+                    TxSubmissionMessage::MsgReplyTxIds(ids) if ids.len() == 1
+                ));
+                cancel.cancel();
+            }
+            ingress_tx.send(request(true, 2)).await.unwrap();
             assert!(matches!(next().await, TxSubmissionMessage::MsgDone));
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(
-                TxSubmissionClient::run(&mut channel, &source, &cancel),
+                TxSubmissionClient::run(&mut channel, &source, TxWindow::OfTheProtocol, &cancel),
                 remote
             )
         })
