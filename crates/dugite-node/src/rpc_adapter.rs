@@ -41,9 +41,9 @@ use dugite_rpc::{
     RawTx, RpcError, SubmitOutcome, TipFeed, TipInfo, TipPublisher, TipRollback, UtxoSnapshot,
 };
 use dugite_serialization::decode::decode_block_minimal;
-use dugite_storage::SharedChainDb;
+use dugite_storage::{ChainDB, SharedChainDb};
 use tokio::sync::{watch, RwLock};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// Convert an `EraHistory` `Bound` (slot/epoch + picoseconds RELATIVE to
 /// system start) into an absolute-wall-clock `EraBoundaryView`, as the
@@ -191,7 +191,12 @@ impl NodeRpcAdapter {
     /// minimal decode. Returns an internal error if the decode fails —
     /// this should never happen for blocks that ChainDB successfully
     /// admitted, so a failure here indicates on-disk corruption.
-    fn raw_block_from_cbor(cbor: Vec<u8>) -> Result<RawBlock, RpcError> {
+    ///
+    /// The block is as node-to-client clients get it ([`ChainDB::for_clients`]).
+    pub(crate) fn raw_block_from_cbor(db: &ChainDB, cbor: Vec<u8>) -> Result<RawBlock, RpcError> {
+        let cbor = db
+            .for_clients(cbor)
+            .map_err(|e| RpcError::Internal(format!("chain_db for_clients: {e}")))?;
         let block = decode_block_minimal(&cbor)
             .map_err(|e| RpcError::Internal(format!("block decode failed: {e}")))?;
         let mut hash = [0u8; 32];
@@ -274,6 +279,42 @@ impl NodeRpcAdapter {
     }
 }
 
+/// The transaction `hash` as it can be submitted, if the stored block `cbor` puts it on the chain:
+/// in its own body, or in the endorser block that it certifies.
+pub(crate) fn tx_in_block(db: &ChainDB, cbor: Vec<u8>, hash: &TransactionHash) -> Option<RawTx> {
+    use dugite_primitives::Era;
+    let cbor = db
+        .for_clients(cbor)
+        .inspect_err(|e| warn!("The transactions of a stored block cannot be read: {e}"))
+        .ok()?;
+    let ids = decode_block_minimal(&cbor).ok()?.transactions;
+    if ids.iter().all(|tx| tx.hash != *hash) {
+        return None;
+    }
+    let block = dugite_serialization::decode_block(&cbor).ok()?;
+    let tx = block.transactions.iter().find(|tx| tx.hash == *hash)?;
+    if tx.era == Era::Byron {
+        return None;
+    }
+    // The parts keep their bytes. The flag is there from Alonzo on, and a Dijkstra transaction
+    // has it in a block only.
+    let has_flag = (Era::Alonzo..Era::Dijkstra).contains(&tx.era);
+    let mut out = dugite_serialization::encode_array_header(if has_flag { 4 } else { 3 });
+    out.extend_from_slice(tx.raw_body_cbor.as_ref()?);
+    out.extend_from_slice(tx.raw_witness_cbor.as_ref()?);
+    if has_flag {
+        out.extend(dugite_serialization::encode_bool(tx.is_valid));
+    }
+    match &tx.auxiliary_data {
+        Some(auxiliary_data) => out.extend_from_slice(auxiliary_data.raw_cbor.as_ref()?),
+        None => out.extend(dugite_serialization::encode_null()),
+    }
+    Some(RawTx {
+        hash: *hash,
+        cbor: out,
+    })
+}
+
 #[async_trait]
 impl LedgerContext for NodeRpcAdapter {
     async fn tip(&self) -> Result<TipInfo, RpcError> {
@@ -291,7 +332,7 @@ impl LedgerContext for NodeRpcAdapter {
             .ok_or_else(|| {
                 RpcError::Internal("tip block missing from ChainDB after get_tip".into())
             })?;
-        let raw = Self::raw_block_from_cbor(cbor)?;
+        let raw = Self::raw_block_from_cbor(&db, cbor)?;
         Ok(TipInfo {
             slot: slot.0,
             hash: raw.hash,
@@ -308,7 +349,7 @@ impl LedgerContext for NodeRpcAdapter {
         else {
             return Ok(None);
         };
-        Self::raw_block_from_cbor(cbor).map(Some)
+        Self::raw_block_from_cbor(&db, cbor).map(Some)
     }
 
     async fn block_at_slot(&self, slot: u64) -> Result<Option<RawBlock>, RpcError> {
@@ -322,7 +363,7 @@ impl LedgerContext for NodeRpcAdapter {
         if s.0 != slot {
             return Ok(None);
         }
-        Self::raw_block_from_cbor(cbor).map(Some)
+        Self::raw_block_from_cbor(&db, cbor).map(Some)
     }
 
     async fn block_after(&self, slot: u64) -> Result<Option<RawBlock>, RpcError> {
@@ -333,7 +374,7 @@ impl LedgerContext for NodeRpcAdapter {
         else {
             return Ok(None);
         };
-        Self::raw_block_from_cbor(cbor).map(Some)
+        Self::raw_block_from_cbor(&db, cbor).map(Some)
     }
 
     async fn intersect(&self, points: &[Point]) -> Result<Option<Point>, RpcError> {
@@ -376,7 +417,7 @@ impl LedgerContext for NodeRpcAdapter {
             .map_err(|e| RpcError::Internal(format!("chain_db blocks_range: {e}")))?;
         let mut out = Vec::with_capacity(cbors.len().min(limit));
         for cbor in cbors.into_iter().take(limit) {
-            out.push(Self::raw_block_from_cbor(cbor)?);
+            out.push(Self::raw_block_from_cbor(&db, cbor)?);
         }
         Ok(out)
     }
@@ -706,32 +747,8 @@ impl LedgerContext for NodeRpcAdapter {
             .get_blocks_in_slot_range(SlotNo(from), tip_slot)
             .map_err(|e| RpcError::Internal(format!("blocks_in_slot_range: {e}")))?;
         for cbor in blocks {
-            let Ok(block) = decode_block_minimal(&cbor) else {
-                continue;
-            };
-            // tx_byte_ranges + decode each tx looking for hash match.
-            let Some(ranges) = block.tx_byte_ranges() else {
-                continue;
-            };
-            for range in ranges {
-                let tx_bytes = &cbor[range.clone()];
-                let era_id = match block.era {
-                    dugite_primitives::Era::Shelley => 1u16,
-                    dugite_primitives::Era::Allegra => 2,
-                    dugite_primitives::Era::Mary => 3,
-                    dugite_primitives::Era::Alonzo => 4,
-                    dugite_primitives::Era::Babbage => 5,
-                    dugite_primitives::Era::Conway | dugite_primitives::Era::Dijkstra => 6,
-                    dugite_primitives::Era::Byron => continue,
-                };
-                if let Ok(tx) = dugite_serialization::decode_transaction(era_id, tx_bytes) {
-                    if tx.hash == *hash {
-                        return Ok(Some(RawTx {
-                            hash: tx.hash,
-                            cbor: tx_bytes.to_vec(),
-                        }));
-                    }
-                }
+            if let Some(tx) = tx_in_block(&db, cbor, hash) {
+                return Ok(Some(tx));
             }
         }
         Ok(None)

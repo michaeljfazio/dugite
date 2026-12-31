@@ -11,7 +11,7 @@
 //!
 //! All public items are re-exported from this module for backwards compatibility.
 
-mod block;
+pub(crate) mod block;
 mod certificate;
 mod governance;
 mod ledger_order;

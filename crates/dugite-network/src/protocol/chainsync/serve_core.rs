@@ -79,6 +79,8 @@ pub(crate) struct ServeCore {
     /// Encodes the `MsgRollForward` payload from raw block CBOR — the only
     /// point of divergence between N2N ChainSync and N2C LocalChainSync.
     payload_encoder: PayloadEncoder,
+    /// Whether it serves the blocks as [`BlockProvider::for_clients`] has them.
+    pub(crate) serves_clients: bool,
     /// Mini-protocol name used in tracing spans and `ProtocolError` variants
     /// (`"ChainSync"` or `"LocalChainSync"`).
     protocol: &'static str,
@@ -140,6 +142,7 @@ impl ServeCore {
             must_reply_timeout,
             idle_time_limit: None,
             payload_encoder,
+            serves_clients: false,
             protocol,
         }
     }
@@ -683,6 +686,12 @@ impl ServeCore {
             );
         }
 
+        let next_block = match next_block {
+            Ok(Some((slot, hash, cbor))) if self.serves_clients => block_provider
+                .for_clients(cbor)
+                .map(|cbor| Some((slot, hash, cbor))),
+            next_block => next_block,
+        };
         let next_block = next_block.map_err(|source| {
             tracing::error!(
                 task_id,

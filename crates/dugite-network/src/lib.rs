@@ -59,6 +59,15 @@ pub trait BlockProvider: Send + Sync + 'static {
     /// Get raw block CBOR by its 32-byte header hash.
     fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>>;
 
+    /// What a node-to-client client gets for `block`, which this provider returned. Peers get
+    /// `block` itself.
+    ///
+    /// They differ for a block that certifies a Leios endorser block. A provider of such blocks
+    /// overrides this. The server ends the client's session on an error.
+    fn for_clients(&self, block: Vec<u8>) -> Result<Vec<u8>, BlockLookupError> {
+        Ok(block)
+    }
+
     /// Check if a block with the given header hash exists in the chain database.
     fn has_block(&self, hash: &[u8; 32]) -> bool;
 

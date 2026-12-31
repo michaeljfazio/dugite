@@ -67,9 +67,7 @@ impl LocalChainSyncServer {
     /// `[601 s, 911 s]`, matching N2N ChainSync and Haskell's
     /// `ouroboros-network` ChainSync codec timeout policy.
     pub fn new() -> Self {
-        Self {
-            core: ServeCore::new(n2c_payload_encoder, "LocalChainSync"),
-        }
+        Self::with_core(ServeCore::new(n2c_payload_encoder, "LocalChainSync"))
     }
 
     /// Test/explicit-timeout constructor.  Production code should call
@@ -77,13 +75,16 @@ impl LocalChainSyncServer {
     /// pin the timeout to a known small value.
     #[doc(hidden)]
     pub fn new_with_timeout(must_reply_timeout: Duration) -> Self {
-        Self {
-            core: ServeCore::new_with_timeout(
-                must_reply_timeout,
-                n2c_payload_encoder,
-                "LocalChainSync",
-            ),
-        }
+        Self::with_core(ServeCore::new_with_timeout(
+            must_reply_timeout,
+            n2c_payload_encoder,
+            "LocalChainSync",
+        ))
+    }
+
+    fn with_core(mut core: ServeCore) -> Self {
+        core.serves_clients = true;
+        Self { core }
     }
 
     /// Configured `StMustReply` timeout (exposed for diagnostics / tests).
@@ -317,6 +318,59 @@ mod tests {
 
         send_msg(&ingress_tx, &ChainSyncMessage::MsgDone).await;
         handle.await.unwrap().unwrap();
+    }
+
+    /// Clients get the blocks as the provider has them for clients, and a block that it does not
+    /// have so ends the session.
+    #[tokio::test]
+    async fn a_client_gets_a_block_as_it_is_for_clients() {
+        struct Inlines(MockBlockProvider);
+        impl BlockProvider for Inlines {
+            fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+                self.0.get_block(hash)
+            }
+            fn for_clients(&self, block: Vec<u8>) -> Result<Vec<u8>, BlockLookupError> {
+                match block == make_block_cbor(&[0xBB]) {
+                    true => Err(BlockLookupError("no endorser block".into())),
+                    false => Ok([block, vec![0xEB]].concat()),
+                }
+            }
+            fn has_block(&self, hash: &[u8; 32]) -> bool {
+                self.0.has_block(hash)
+            }
+            fn get_tip(&self) -> TipInfo {
+                self.0.get_tip()
+            }
+            fn get_next_block_after_slot(
+                &self,
+                slot: u64,
+            ) -> Result<Option<ServedBlock>, BlockLookupError> {
+                self.0.get_next_block_after_slot(slot)
+            }
+        }
+        let (channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let (ann_tx, _) = broadcast::channel(16);
+        let (rb_tx, _) = broadcast::channel(16);
+        let provider = Inlines(MockBlockProvider {
+            blocks: vec![
+                (10, [0x01; 32], make_block_cbor(&[0xAA])),
+                (20, [0x02; 32], make_block_cbor(&[0xBB])),
+            ],
+        });
+        let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
+        for _ in 0..3 {
+            send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
+        }
+        let first = recv_msg(&mut egress_rx).await;
+        let rollback = matches!(first, ChainSyncMessage::MsgRollBackward { .. });
+        assert!(rollback, "{first:?}");
+        let ChainSyncMessage::MsgRollForward { header, .. } = recv_msg(&mut egress_rx).await else {
+            panic!("expected MsgRollForward");
+        };
+        let whole = [make_block_cbor(&[0xAA]), vec![0xEB]].concat();
+        assert_eq!(header, wrap_serialised(&whole));
+        let end = handle.await.unwrap().unwrap_err();
+        assert!(end.to_string().contains("no endorser block"), "{end}");
     }
 
     #[tokio::test]

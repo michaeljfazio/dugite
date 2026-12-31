@@ -541,3 +541,66 @@ fn store(store: &LeiosDb, slot: u64, (body, txs): Files) {
         rest = after;
     }
 }
+
+/// The servers for clients of this node see the transactions of the endorser blocks: the
+/// node-to-client ChainSync, for which the bytes are compared in dugite-storage, and gRPC.
+#[tokio::test(flavor = "multi_thread")]
+async fn clients_find_the_transactions_of_an_endorser_block() {
+    use dugite_network::BlockProvider;
+    let _support = support_dijkstra();
+    let blocks = chain();
+    let dir = tempfile::tempdir().unwrap();
+    let config = dugite_storage::ImmutableConfig::default();
+    let parents = [*blocks[0].prev_hash()];
+    let mut db =
+        ChainDB::open_with_genesis_parents(dir.path(), &config, 5, 50, &parents, |_, _| true)
+            .unwrap();
+    for ((_, files), slot) in CERTIFIED.into_iter().zip([40, 64]) {
+        store(db.endorser_blocks().unwrap(), slot, files);
+    }
+    for b in blocks.iter().take_while(|b| b.slot().0 <= 88) {
+        let cbor = b.raw_cbor.clone().unwrap();
+        let (slot, number) = (b.slot(), b.block_number());
+        db.add_block(*b.hash(), slot, number, *b.prev_hash(), cbor)
+            .unwrap();
+    }
+    let stored = |slot| {
+        let block = blocks.iter().find(|b| b.slot().0 == slot).unwrap();
+        block.raw_cbor.clone().unwrap()
+    };
+    for ((slot, files), transactions) in CERTIFIED.into_iter().zip([11, 79]) {
+        let endorser_block = endorsed(files);
+        assert_eq!(endorser_block.transactions.len(), transactions, "control");
+        for tx in endorser_block.transactions {
+            let found = crate::rpc_adapter::tx_in_block(&db, stored(slot), &tx.hash).unwrap();
+            assert_eq!(found.hash, tx.hash);
+            let decoded = dugite_serialization::decode_transaction(7, &found.cbor).unwrap();
+            assert_eq!(decoded.hash, tx.hash);
+            assert_eq!(decoded.raw_witness_cbor, tx.raw_witness_cbor);
+        }
+        let none = crate::rpc_adapter::tx_in_block(&db, stored(slot), &parents[0]);
+        assert!(none.is_none());
+        let raw = crate::rpc_adapter::NodeRpcAdapter::raw_block_from_cbor(&db, stored(slot));
+        assert_eq!(raw.unwrap().cbor, db.for_clients(stored(slot)).unwrap());
+    }
+    // A real Conway block of preview: the transactions have the other form.
+    let conway = include_bytes!(
+        "../../../dugite-serialization/tests/fixtures/dijkstra/conway_131759954.cbor"
+    );
+    let transactions = dugite_serialization::decode_block(conway)
+        .unwrap()
+        .transactions;
+    assert!(!transactions.is_empty(), "control");
+    for tx in transactions {
+        let found = crate::rpc_adapter::tx_in_block(&db, conway.to_vec(), &tx.hash).unwrap();
+        let decoded = dugite_serialization::decode_transaction(6, &found.cbor).unwrap();
+        assert_eq!((decoded.hash, decoded.is_valid), (tx.hash, tx.is_valid));
+    }
+    let missing = crate::rpc_adapter::NodeRpcAdapter::raw_block_from_cbor(&db, stored(88));
+    assert!(missing.is_err());
+    let inlined = db.for_clients(stored(71)).unwrap();
+    let chain_db = Arc::new(dugite_storage::SharedChainDb::new(db));
+    let provider = super::serve::ChainDBBlockProvider { chain_db };
+    assert_eq!(provider.for_clients(stored(71)), Ok(inlined));
+    assert!(provider.for_clients(stored(88)).is_err());
+}

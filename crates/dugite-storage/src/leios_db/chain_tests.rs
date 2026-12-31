@@ -368,6 +368,33 @@ fn a_start_selects_the_stored_chain_up_to_the_first_block_that_waits() {
     assert_eq!(finals(&db), [true; 3]);
 }
 
+/// The bytes that cardano-node 12.0.1 sends to a client over LocalChainSync, for each block that
+/// certifies an endorser block. The others are sent as they are stored.
+#[test]
+fn a_client_gets_the_transactions_of_the_endorser_block_in_the_block() {
+    let _support = support_dijkstra();
+    let chain = chain();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path(), &chain);
+    let sent = [real!("51.client"), real!("71.client"), real!("88.client")];
+    for part in 0..3 {
+        add(&mut db, &chain);
+        for (eb, sent) in CERTIFIED.into_iter().zip(sent).skip(part) {
+            let block = chain.iter().find(|b| b.slot.0 == eb.1).unwrap();
+            let missing = db.for_clients(block.cbor.to_vec()).unwrap_err().to_string();
+            assert!(missing.contains("is not complete"), "{missing}");
+            assert_ne!(sent, block.cbor);
+        }
+        put(&db, &CERTIFIED[part..=part]);
+    }
+    for block in &chain {
+        let certified = CERTIFIED.iter().position(|eb| eb.1 == block.slot.0);
+        let sent = certified.map_or(block.cbor, |n| sent[n]);
+        let ours = db.for_clients(block.cbor.to_vec()).unwrap();
+        assert!(ours == sent, "slot {}", block.slot);
+    }
+}
+
 /// Also a block that extends the selected chain.
 #[test]
 fn a_block_that_waits_is_stored_and_not_selected() {
