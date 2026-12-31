@@ -15,7 +15,6 @@
 mod certificates;
 pub(crate) mod fetch;
 pub(super) mod fetching;
-mod headers;
 pub(super) mod notified;
 pub(super) mod serving;
 mod votes;
@@ -33,8 +32,7 @@ use dugite_mempool::Mempool;
 use dugite_network::error::ProtocolError;
 use dugite_network::protocol::leios_fetch::client::Request;
 use dugite_network::protocol::{leios_fetch, leios_notify};
-use dugite_primitives::block::BlockHeader;
-use dugite_primitives::hash::{blake2b_224, Hash32};
+use dugite_primitives::hash::Hash32;
 use dugite_primitives::leios::{EndorserBlockLimits, LeiosPoint};
 use dugite_primitives::time::SlotNo;
 use dugite_storage::{EndorserBlocks, LeiosDb, SharedChainDb};
@@ -45,9 +43,10 @@ use tracing::debug;
 
 use super::header_shadow::HeaderShadow;
 use super::wire_header::WireHeader;
+use crate::genesis_peer_state::CandidateFragment;
+use crate::leios_headers::{Announced, Claim, Election, Headers};
 pub(super) use certificates::Judge;
-use fetch::{Election, Fetch, Run};
-use headers::{Claim, Headers};
+use fetch::{Fetch, Run};
 
 /// `interval` of the fetch logic: it decides at most this often.
 const DECIDE_EVERY: Duration = Duration::from_millis(20);
@@ -83,8 +82,6 @@ pub(crate) struct LeiosNet {
     /// Something changed that a decision of [`Fetch`] depends on.
     changed: Notify,
     pub(super) votes: votes::Votes,
-    /// The headers that came by ChainSync since our last final block.
-    headers: Arc<Mutex<Headers>>,
     /// The stored blocks whose certificate was judged.
     judged: Mutex<HashSet<Hash32>>,
     /// The slot of our last final block, as [`Self::run`] last saw it. It can only be behind, so
@@ -113,7 +110,6 @@ impl LeiosNet {
             accepted: tokio::sync::watch::Sender::new(()),
             changed: Notify::new(),
             votes: votes::Votes::default(),
-            headers: Arc::default(),
             judged: Mutex::default(),
             last_final: AtomicU64::new(0),
             runs: AtomicU64::new(1),
@@ -143,7 +139,6 @@ impl LeiosNet {
                         continue;
                     }
                     self.fetch.lock().prune(slot);
-                    self.headers.lock().prune(slot);
                     self.votes.prune_certificates(slot);
                     self.passed_on.lock().retain(|election, _| election.slot >= slot);
                 }
@@ -340,47 +335,6 @@ impl LeiosNet {
     }
 }
 
-/// The endorser block that the last header of a peer's chain announces, for the next one, which
-/// can certify it. One for each ChainSync client.
-#[derive(Default)]
-pub(crate) struct Predecessor {
-    at: Option<Hash32>,
-    announced: Option<Arc<Announced>>,
-    /// From the first header on that came after the hard fork.
-    chain: Option<headers::Chain>,
-}
-
-#[derive(Debug)]
-pub(in crate::node) struct Announced {
-    /// The hash of the header that announces it.
-    pub(in crate::node) header: Hash32,
-    pub(in crate::node) election: Election,
-    pub(in crate::node) hash: Hash32,
-    pub(in crate::node) size: u32,
-}
-
-impl Announced {
-    fn by(header: &BlockHeader) -> Option<Self> {
-        let announcement = header.leios.as_deref()?.eb_announcement?;
-        Some(Self {
-            header: header.header_hash,
-            election: Election {
-                slot: header.slot,
-                pool: blake2b_224(&header.issuer_vkey),
-            },
-            hash: announcement.hash,
-            size: announcement.size,
-        })
-    }
-
-    fn point(&self) -> LeiosPoint {
-        LeiosPoint {
-            slot: self.election.slot,
-            hash: self.hash,
-        }
-    }
-}
-
 impl LeiosNet {
     /// A header that came by ChainSync has passed: `wrapped`, as it came. If it certifies the
     /// endorser block that its predecessor announces, the peer has that one with all
@@ -389,45 +343,35 @@ impl LeiosNet {
     pub(crate) async fn header_passed(
         &self,
         peer: Option<&LeiosPeer>,
-        before: &mut Predecessor,
+        before: &mut Headers,
         arrived: &WireHeader,
         wrapped: &[u8],
     ) -> Result<(), String> {
         let Some(header) = &arrived.header else {
             return Ok(());
         };
-        let leios = header.leios.as_deref();
+        let Some(leios) = header.leios.as_deref() else {
+            return Ok(());
+        };
         let mut claims = None;
-        if leios.is_some_and(|leios| leios.contains_leios_cert) {
-            if before.at != Some(header.prev_hash) {
-                before.announced = self.announced_by(header.prev_hash).await;
-            }
-            claims = before.announced.as_deref().map(|announced| Claim {
-                election: announced.election,
-                hash: announced.hash,
-                size: announced.size,
-                limits: self
-                    .shadow
-                    .own_endorser_block_limits(announced.election.slot),
+        if leios.contains_leios_cert {
+            let announced = match before.announced_by(&header.prev_hash) {
+                Some(announced) => announced,
+                None => self.announced_in_our_block(header.prev_hash).await,
+            };
+            claims = announced.map(|of| Claim {
+                limits: self.shadow.own_endorser_block_limits(of.election.slot),
+                of,
             });
             if let (Some(claim), Some(peer)) = (&claims, peer) {
                 self.offered_by_claim(peer, claim)?;
             }
         }
-        before.at = Some(header.header_hash);
-        before.announced = Announced::by(header).map(Arc::new);
-        if leios.is_some() {
-            let by = Election {
-                slot: header.slot,
-                pool: blake2b_224(&header.issuer_vkey),
-            };
-            let announces = before.announced.clone();
-            let new = || headers::Chain::new(Arc::clone(&self.headers));
-            let chain = before.chain.get_or_insert_with(new);
-            let after = (header.prev_hash, self.last_final());
-            chain.push(after, by, header.header_hash, announces, claims);
-        }
-        if let Some(announced) = &before.announced {
+        let announces = Announced::by(header).map(Arc::new);
+        let after = (header.prev_hash, self.last_final());
+        let this = (header.slot, header.header_hash);
+        before.push(after, this, announces.clone(), claims);
+        if let Some(announced) = &announces {
             if let Some(onset) = self.onset_of(header.slot).await {
                 self.announced(announced, wrapped, onset, Utc::now() - onset);
             }
@@ -441,30 +385,26 @@ impl LeiosNet {
     pub(crate) fn jumped(
         &self,
         peer: &LeiosPeer,
-        headers: impl Iterator<Item = Hash32>,
+        headers: &Headers,
+        fragment: &CandidateFragment,
     ) -> Result<(), String> {
-        let claims: Vec<Claim> = {
-            let known = self.headers.lock();
-            headers.filter_map(|hash| known.claimed_by(&hash)).collect()
-        };
-        for claim in &claims {
-            self.offered_by_claim(peer, claim)?;
-        }
-        Ok(())
+        let mut claims = headers.claims_of(fragment);
+        claims.try_for_each(|claim| self.offered_by_claim(peer, claim))
     }
 
     /// A header of the peer's chain claims that this endorser block is certified, so the peer
     /// offers it (`recordLeiosCertOffer`).
     fn offered_by_claim(&self, peer: &LeiosPeer, claim: &Claim) -> Result<(), String> {
-        let point = claim.point();
+        let announced = &claim.of;
+        let point = announced.point();
         if point.slot < self.last_final() {
             return Ok(());
         }
         {
             let mut known = peer.certified.lock();
             known.retain(|election, _| election.slot >= self.last_final());
-            match known.insert(claim.election, claim.hash) {
-                Some(before) if before == claim.hash => return Ok(()),
+            match known.insert(announced.election, announced.hash) {
+                Some(before) if before == announced.hash => return Ok(()),
                 Some(_) => {
                     return Err(format!(
                         "its headers certify two endorser blocks of one pool in slot {}",
@@ -476,7 +416,7 @@ impl LeiosNet {
         }
         {
             let mut fetch = self.fetch.lock();
-            fetch.offer_body(peer.run, point, claim.size, claim.limits);
+            fetch.offer_body(peer.run, point, announced.size, claim.limits);
             fetch.offer_transactions(peer.run, point);
         }
         self.changed.notify_one();
@@ -485,12 +425,8 @@ impl LeiosNet {
 }
 
 impl LeiosNet {
-    /// Of a header that is not the last one that came from the peer: after a rollback, or where
-    /// the peer's chain begins for us. That is a header that we have seen, or a block of ours.
-    async fn announced_by(&self, hash: Hash32) -> Option<Arc<Announced>> {
-        if let Some(announced) = self.headers.lock().announced_by(&hash) {
-            return announced;
-        }
+    /// Where the peer's chain begins for us, its last header is that of a block of ours.
+    async fn announced_in_our_block(&self, hash: Hash32) -> Option<Arc<Announced>> {
         let block = self.chain_db.read().await.get_block(&hash).ok()??;
         let block = dugite_serialization::decode_block_minimal(&block).ok()?;
         Announced::by(&block.header).map(Arc::new)

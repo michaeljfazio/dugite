@@ -18,6 +18,7 @@ use tracing::{debug, error, info, warn};
 use super::connection_lifecycle::{settled_hashes, BlockKey, CandidateChainState, PendingHeader};
 use super::header_refusal::Reason;
 use crate::leaky_bucket::Patience;
+use crate::leios_headers::Headers;
 use dugite_ledger::BlockValidationMode;
 use dugite_network::codec::Point as CodecPoint;
 use dugite_network::protocol::chainsync::{
@@ -3432,6 +3433,7 @@ async fn run_csj_jumper_loop(
     notify: &tokio::sync::Notify,
     peer_state: &crate::genesis_peer_state::PeerChainState,
     byron_epoch_length: u64,
+    its_headers: &mut Headers,
     leios: Option<(&super::leios::LeiosNet, &super::leios::LeiosPeer)>,
     cancel: &CancellationToken,
 ) -> Result<JumperExit> {
@@ -3531,11 +3533,8 @@ async fn run_csj_jumper_loop(
                     cursor_jumped = true;
                 }
                 if let Some((leios, peer)) = leios.filter(|_| accepted) {
-                    let headers = ji.fragment.entries.iter();
-                    let headers =
-                        headers.map(|e| dugite_primitives::hash::Hash32::from_bytes(e.hash));
                     leios
-                        .jumped(peer, headers)
+                        .jumped(peer, &ji.headers, &ji.fragment)
                         .map_err(|why| anyhow::anyhow!("CSJ: {peer_addr}: {why}"))?;
                 }
                 let replace = if is_good_point {
@@ -3547,27 +3546,33 @@ async fn run_csj_jumper_loop(
                     // updateChainSyncState: take the jump's fragment so the
                     // GDD sees this jumper's (now dynamo-aligned) candidate.
                     peer_state.replace_fragment(ji.fragment.clone());
+                    *its_headers = ji.headers.clone();
                 }
             }
         }
     }
 }
 
-/// A jump of `peer` to the end of `fragment`, and the answer of its server.
+/// A jump of a peer to the end of `fragment`, and the `answer` of its server. What is known of its
+/// headers afterwards.
 #[cfg(test)]
 pub(super) async fn jump_once(
-    fragment: crate::genesis_peer_state::CandidateFragment,
+    (fragment, headers): (crate::genesis_peer_state::CandidateFragment, Headers),
     answer: ChainSyncMessage,
+    chain_db: &dugite_storage::SharedChainDb,
     leios: (&super::leios::LeiosNet, &super::leios::LeiosPeer),
-) {
+) -> Headers {
     use crate::genesis_peer_state::{FragAnchor, PeerStateRegistry, WithOrigin};
     let [dynamo, jumper]: [SocketAddr; 2] =
         ["10.0.0.1:3001", "10.0.0.2:3001"].map(|at| at.parse().unwrap());
     let csj = crate::csj::CsjRegistry::new(true, 100);
     csj.register(dynamo, false, WithOrigin::Origin);
-    csj.update_jump_info(&dynamo, fragment, FragAnchor::Origin);
+    let peers = PeerStateRegistry::new();
+    let candidate = peers.register(dynamo, FragAnchor::Origin);
+    candidate.replace_fragment(fragment);
+    update_jump_info(&csj, dynamo, &candidate, &headers, chain_db, 40).await;
     let notify = csj.register(jumper, false, WithOrigin::Origin);
-    let peer_state = PeerStateRegistry::new().register(jumper, FragAnchor::Origin);
+    let peer_state = peers.register(jumper, FragAnchor::Origin);
     let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel(8);
     let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(8);
     let mut channel = MuxChannel::new(
@@ -3585,6 +3590,7 @@ pub(super) async fn jump_once(
         let answer = tokio_util::bytes::Bytes::from(cs_encode(&answer));
         ingress_tx.send(answer).await.unwrap();
     };
+    let mut its_headers = Headers::default();
     let client = run_csj_jumper_loop(
         &mut channel,
         jumper,
@@ -3592,11 +3598,13 @@ pub(super) async fn jump_once(
         &notify,
         &peer_state,
         21_600,
+        &mut its_headers,
         Some(leios),
         &stop,
     );
     let (exit, ()) = tokio::join!(client, server);
     assert_eq!(exit.unwrap(), JumperExit::Done);
+    its_headers
 }
 
 /// The slot and hash of a point, `(0, zero)` for `Origin`.
@@ -3623,12 +3631,18 @@ async fn update_jump_info(
     csj: &crate::csj::CsjRegistry,
     peer_addr: SocketAddr,
     peer_state: &crate::genesis_peer_state::PeerChainState,
+    headers: &Headers,
     chain_db: &dugite_storage::SharedChainDb,
     security_param: u64,
 ) {
     let oldest = chain_db.read().await.oldest_rollback_point(security_param);
     let oldest = fragment_anchor_at(&to_codec_point(&oldest));
-    csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot(), oldest);
+    csj.update_jump_info(
+        &peer_addr,
+        peer_state.fragment_snapshot(),
+        headers.clone(),
+        oldest,
+    );
 }
 
 /// Where the peer's chain and ours meet.
@@ -3855,7 +3869,8 @@ pub(crate) async fn chainsync_client_task(
         Option<Arc<super::leios::LeiosPeer>>,
     )>,
 ) -> Result<ChainSyncEnd> {
-    let mut leios_predecessor = super::leios::Predecessor::default();
+    // What the headers of this peer's chain say of endorser blocks.
+    let mut its_headers = Headers::default();
     // Register this peer's shared chain state for the lifetime of the task.
     // The anchor starts at Origin (no intersection yet): csLatestSlot=None
     // keeps the peer out of GDD density comparisons (Gate 0) while
@@ -3992,6 +4007,7 @@ pub(crate) async fn chainsync_client_task(
             &csj_notify,
             &peer_state,
             byron_epoch_length,
+            &mut its_headers,
             leios
                 .as_ref()
                 .and_then(|(net, peer)| Some((&**net, &**peer.as_ref()?))),
@@ -4039,7 +4055,15 @@ pub(crate) async fn chainsync_client_task(
     // Until the first header, a jump goes to the intersection (`Client.hs` L1154).
     if let Some(ref csj) = csj {
         csj.set_our_blocks(&peer_addr, our_part.iter().map(fragment_anchor_at));
-        update_jump_info(csj, peer_addr, &peer_state, &chain_db, security_param).await;
+        update_jump_info(
+            csj,
+            peer_addr,
+            &peer_state,
+            &its_headers,
+            &chain_db,
+            security_param,
+        )
+        .await;
     }
 
     let (intersection_slot, _) = slot_and_hash(&intersection);
@@ -4514,6 +4538,7 @@ pub(crate) async fn chainsync_client_task(
                                     csj,
                                     peer_addr,
                                     &peer_state,
+                                    &its_headers,
                                     &chain_db,
                                     security_param,
                                 )
@@ -4693,7 +4718,7 @@ pub(crate) async fn chainsync_client_task(
                             }
                         };
                         if let Some((leios, peer)) = &leios {
-                            let before = &mut leios_predecessor;
+                            let before = &mut its_headers;
                             let heard = leios.header_passed(peer.as_deref(), before, &read, &header);
                             heard.await.map_err(|why| {
                                 anyhow::anyhow!("ChainSync: {peer_addr}: {why}; disconnecting")
@@ -4817,6 +4842,7 @@ pub(crate) async fn chainsync_client_task(
                                 csj,
                                 peer_addr,
                                 &peer_state,
+                                &its_headers,
                                 &chain_db,
                                 security_param,
                             )
@@ -5135,6 +5161,7 @@ pub(crate) async fn chainsync_client_task(
                                 csj,
                                 peer_addr,
                                 &peer_state,
+                                &its_headers,
                                 &chain_db,
                                 security_param,
                             )
@@ -5646,12 +5673,14 @@ mod chainsync_task_tests {
         csj.update_jump_info(
             &dynamo,
             CandidateFragment::new(FragAnchor::Point(50, [5; 32])),
+            Default::default(),
             FragAnchor::Origin,
         );
         let notify = csj.register(test_addr(), false, origin);
         let (mut channel, _sent, _server) = silent_server();
         let stop = CancellationToken::new();
         let start = tokio::time::Instant::now();
+        let mut its_headers = Headers::default();
         let jump = run_csj_jumper_loop(
             &mut channel,
             test_addr(),
@@ -5659,6 +5688,7 @@ mod chainsync_task_tests {
             &notify,
             &peer_state,
             21_600,
+            &mut its_headers,
             None,
             &stop,
         );
@@ -5695,6 +5725,7 @@ mod chainsync_task_tests {
         csj.update_jump_info(
             &dynamo,
             CandidateFragment::new(FragAnchor::Point(50, [5; 32])),
+            Default::default(),
             FragAnchor::Origin,
         );
         let notify = csj.register(test_addr(), false, origin);
@@ -5727,6 +5758,7 @@ mod chainsync_task_tests {
                 .await
                 .unwrap();
         };
+        let mut its_headers = Headers::default();
         let client = run_csj_jumper_loop(
             &mut channel,
             test_addr(),
@@ -5734,6 +5766,7 @@ mod chainsync_task_tests {
             &notify,
             &peer_state,
             21_600,
+            &mut its_headers,
             None,
             &stop,
         );

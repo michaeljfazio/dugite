@@ -19,6 +19,7 @@ mod genesis_governor;
 mod genesis_peer_state;
 mod gsm;
 mod leaky_bucket;
+mod leios_headers;
 mod logging;
 mod metrics;
 mod mithril;

@@ -16,11 +16,13 @@ use dugite_storage::CertifyingBlock;
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry};
+use crate::leios_headers::{Election, Headers};
 use crate::node::header_shadow::Announcement;
 use crate::node::leios::fetching::Fetching;
 use crate::node::leios::notified::Notified;
 use crate::node::leios::serving::{Reader, Stored};
-use crate::node::leios::{LeiosNet, LeiosPeer, Predecessor};
+use crate::node::leios::{LeiosNet, LeiosPeer};
 use crate::node::refetch_tests::wire_header;
 use crate::node::wire_header::WireHeader;
 
@@ -501,11 +503,7 @@ async fn a_body_without_room_is_asked_for_again_when_it_is_certified() {
     };
     {
         let mut fetch = net.fetch.lock();
-        fetch.announced(
-            crate::node::leios::fetch::Election { slot, pool },
-            point.hash,
-            false,
-        );
+        fetch.announced(Election { slot, pool }, point.hash, false);
         fetch.offer_body(peer.run, point, body.len() as u32, None);
     }
     assert!(ask());
@@ -583,7 +581,7 @@ async fn a_certificate_in_a_header_is_an_offer() {
     let cert = wire_header(&cert);
     let second = WireHeader::read(&cert, 0).unwrap();
     let (peer, mut requests) = net.start_peer();
-    let mut before = Predecessor::default();
+    let mut before = Headers::default();
     let passed = net.header_passed(Some(&peer), &mut before, &first, &wrapped);
     passed.await.unwrap();
     net.fetch.lock().decide(|_| None, None);
@@ -614,122 +612,130 @@ fn hash_of(wrapped: &[u8]) -> Hash32 {
     Hash32::from_bytes(WireHeader::read(wrapped, 0).unwrap().facts.hash)
 }
 
-/// The ChainSync client of `peer` begins with this header, as after a rollback.
-async fn pass(net: &LeiosNet, peer: &LeiosPeer, wrapped: &[u8]) -> Result<(), String> {
-    let read = WireHeader::read(wrapped, 0).unwrap();
-    let mut before = Predecessor::default();
-    net.header_passed(Some(peer), &mut before, &read, wrapped)
-        .await
+/// These headers come from `peer`, one after the other. What a jump that follows it has.
+async fn pass(
+    net: &LeiosNet,
+    peer: &LeiosPeer,
+    wrapped: &[Vec<u8>],
+) -> Result<(CandidateFragment, Headers), String> {
+    let mut fragment = CandidateFragment::new(FragAnchor::Origin);
+    let mut before = Headers::default();
+    for (wrapped, block_no) in wrapped.iter().zip(2..) {
+        let read = WireHeader::read(wrapped, 0).unwrap();
+        net.header_passed(Some(peer), &mut before, &read, wrapped)
+            .await?;
+        fragment.entries.push_back(FragEntry {
+            slot: read.facts.slot,
+            hash: read.facts.hash,
+            block_no,
+        });
+    }
+    Ok((fragment, before))
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_certificate_after_a_rollback_is_an_offer() {
     let (h, net) = net(100).await;
     let [first, second] = a_claim(&h, Announced::Payments).await;
+    let other = h.next(41, 3, hash_of(&first), PLAIN).await;
     let (peer, mut requests) = net.start_peer();
-    pass(&net, &peer, &first).await.unwrap();
-    pass(&net, &peer, &second).await.unwrap();
+    let chain = [first, wire_header(&other), second];
+    pass(&net, &peer, &chain).await.unwrap();
     net.fetch.lock().decide(|_| None, None);
     assert!(matches!(requests.try_recv(), Ok(Request::Body(_))));
 }
 
 /// While we sync from one peer, the others only say that they have the same chain. They are asked
-/// for its endorser blocks all the same.
+/// for its endorser blocks all the same, also if that peer has gone.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jump_offers_what_its_headers_certify() {
     let (h, net) = net(100).await;
-    let [first, second] = a_claim(&h, Announced::Payments).await;
+    let headers = a_claim(&h, Announced::Payments).await;
     let (dynamo, _to_dynamo) = net.start_peer();
-    pass(&net, &dynamo, &first).await.unwrap();
-    pass(&net, &dynamo, &second).await.unwrap();
+    let (all, headers) = pass(&net, &dynamo, &headers).await.unwrap();
     drop(dynamo);
+    let mut part = all.clone();
+    part.entries.pop_back();
     let (jumper, mut requests) = net.start_peer();
-    let jump = [&first, &second].map(|header| hash_of(header));
-    net.jumped(&jumper, jump[..1].iter().copied()).unwrap();
-    net.fetch.lock().decide(|_| None, None);
-    assert!(requests.try_recv().is_err(), "it is not in the jump");
-    net.jumped(&jumper, jump.into_iter()).unwrap();
-    net.fetch.lock().decide(|_| None, None);
-    assert!(matches!(requests.try_recv(), Ok(Request::Body(_))));
-    net.jumped(&jumper, jump.into_iter()).unwrap();
-    net.fetch.lock().decide(|_| None, None);
-    assert!(requests.try_recv().is_err(), "once");
+    for (fragment, asked) in [(part, false), (all.clone(), true), (all, false)] {
+        net.jumped(&jumper, &headers, &fragment).unwrap();
+        net.fetch.lock().decide(|_| None, None);
+        let request = requests.try_recv();
+        assert_eq!(matches!(request, Ok(Request::Body(_))), asked);
+    }
 }
 
-/// The pool of the announcement has signed three headers for its slot, and the chain has the third.
+/// The pool of the announcement has signed three headers for its slot, and the chain has the
+/// third. The peer that sent it goes, and one that jumped to it is followed from there on.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_third_header_of_a_slot_is_known_as_well() {
+async fn the_third_header_of_a_slot_goes_with_the_jump() {
     let (h, net) = net(100).await;
-    let peers = [(); 4].map(|()| net.start_peer());
-    let [(first, _r1), (second, _r2), (dynamo, mut asked), (jumper, mut jumped)] = peers;
-    let read = |header: &[u8]| WireHeader::read(header, 0).unwrap();
-    let mut slots = Vec::new();
-    for (peer, size) in [(&first, 900), (&second, 901)] {
-        let [header, _] = a_claim(&h, Announced::OfSize(size)).await;
-        pass(&net, peer, &header).await.unwrap();
-        slots.push(read(&header).facts.slot);
-    }
+    let slot = |header: &[u8]| WireHeader::read(header, 0).unwrap().facts.slot;
     let headers = a_claim(&h, Announced::Payments).await;
-    let slot = read(&headers[0]).facts.slot;
-    assert_eq!(slots, [slot; 2], "control: one election");
-    let mut chain = Predecessor::default();
-    // The second time it comes after a rollback to the first one.
-    for header in [&headers[0], &headers[1], &headers[1]] {
-        let read = read(header);
-        let passed = net.header_passed(Some(&dynamo), &mut chain, &read, header);
-        passed.await.unwrap();
+    for size in [900, 901] {
+        let other = a_claim(&h, Announced::OfSize(size)).await;
+        assert_eq!(slot(&other[0]), slot(&headers[0]), "control: one election");
+        let (peer, _requests) = net.start_peer();
+        pass(&net, &peer, &other).await.unwrap();
     }
     // The first one that the election announced is in focus, and one with a valid certificate.
-    let slot = SlotNo(slot);
-    let hash = Announced::Payments.announcement().hash;
-    net.certified(LeiosPoint { slot, hash });
-    net.fetch.lock().decide(|_| None, None);
-    assert!(matches!(asked.try_recv(), Ok(Request::Body(_))));
-    let jump = headers.iter().map(|header| hash_of(header));
-    net.jumped(&jumper, jump).unwrap();
-    net.fetch.lock().decide(|_| None, None);
-    assert!(matches!(jumped.try_recv(), Ok(Request::Body(_))));
+    let (at, hash) = (
+        SlotNo(slot(&headers[0])),
+        Announced::Payments.announcement().hash,
+    );
+    net.certified(LeiosPoint { slot: at, hash });
+    for jump in [&headers[..], &headers[..1]] {
+        let (dynamo, _to_dynamo) = net.start_peer();
+        let jump = pass(&net, &dynamo, jump).await.unwrap();
+        drop(dynamo);
+        let (jumper, mut requests) = net.start_peer();
+        let last = *jump.0.entries.last().unwrap();
+        let mut its_headers =
+            crate::node::sync::jump_once(jump, found(last), &h.node.chain_db, (&net, &jumper))
+                .await;
+        if last.slot == at.0 {
+            net.fetch.lock().decide(|_| None, None);
+            assert!(
+                requests.try_recv().is_err(),
+                "control: nothing certifies it yet"
+            );
+            let read = WireHeader::read(&headers[1], 0).unwrap();
+            let passed = net.header_passed(Some(&jumper), &mut its_headers, &read, &headers[1]);
+            passed.await.unwrap();
+        }
+        net.fetch.lock().decide(|_| None, None);
+        assert!(matches!(requests.try_recv(), Ok(Request::Body(_))));
+    }
+}
+
+fn found(at: FragEntry) -> dugite_network::protocol::chainsync::ChainSyncMessage {
+    dugite_network::protocol::chainsync::ChainSyncMessage::MsgIntersectFound {
+        point: dugite_network::codec::Point::Specific(at.slot, at.hash),
+        tip_slot: at.slot,
+        tip_hash: at.hash,
+        tip_block_number: at.block_no,
+    }
 }
 
 /// The jumper offers what the headers of a jump certify once its peer has said that it has them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_jumper_offers_after_the_answer_of_its_peer() {
-    use crate::genesis_peer_state::{CandidateFragment, FragAnchor, FragEntry};
-    use dugite_network::protocol::chainsync::ChainSyncMessage;
     for accepts in [true, false] {
         let (h, net) = net(100).await;
         let headers = a_claim(&h, Announced::Payments).await;
         let (dynamo, _to_dynamo) = net.start_peer();
-        let mut fragment = CandidateFragment::new(FragAnchor::Origin);
-        for (header, block_no) in headers.iter().zip(2..) {
-            pass(&net, &dynamo, header).await.unwrap();
-            let facts = WireHeader::read(header, 0).unwrap().facts;
-            fragment.entries.push_back(FragEntry {
-                slot: facts.slot,
-                hash: facts.hash,
-                block_no,
-            });
-        }
-        let last = *fragment.entries.last().unwrap();
-        let (point, tip) = (
-            (last.slot, last.hash),
-            (last.slot, last.hash, last.block_no),
-        );
+        let jump = pass(&net, &dynamo, &headers).await.unwrap();
+        let last = *jump.0.entries.last().unwrap();
         let answer = match accepts {
-            true => ChainSyncMessage::MsgIntersectFound {
-                point: dugite_network::codec::Point::Specific(point.0, point.1),
-                tip_slot: tip.0,
-                tip_hash: tip.1,
-                tip_block_number: tip.2,
-            },
-            false => ChainSyncMessage::MsgIntersectNotFound {
-                tip_slot: tip.0,
-                tip_hash: tip.1,
-                tip_block_number: tip.2,
+            true => found(last),
+            false => dugite_network::protocol::chainsync::ChainSyncMessage::MsgIntersectNotFound {
+                tip_slot: last.slot,
+                tip_hash: last.hash,
+                tip_block_number: last.block_no,
             },
         };
         let (jumper, mut requests) = net.start_peer();
-        crate::node::sync::jump_once(fragment, answer, (&net, &jumper)).await;
+        crate::node::sync::jump_once(jump, answer, &h.node.chain_db, (&net, &jumper)).await;
         net.fetch.lock().decide(|_| None, None);
         let asked = matches!(requests.try_recv(), Ok(Request::Body(_)));
         assert_eq!(asked, accepts);
@@ -746,12 +752,9 @@ async fn two_claims_for_one_election_are_an_offence() {
     assert_eq!(slot(&ours[0]), slot(&other[0]), "control: one election");
     let (dynamo, _to_dynamo) = net.start_peer();
     let (jumper, _to_jumper) = net.start_peer();
-    for header in &ours {
-        pass(&net, &dynamo, header).await.unwrap();
-    }
-    pass(&net, &jumper, &other[0]).await.unwrap();
-    pass(&net, &jumper, &other[1]).await.unwrap();
-    let why = net.jumped(&jumper, ours.iter().map(|header| hash_of(header)));
+    let (fragment, headers) = pass(&net, &dynamo, &ours).await.unwrap();
+    pass(&net, &jumper, &other).await.unwrap();
+    let why = net.jumped(&jumper, &headers, &fragment);
     assert!(why.unwrap_err().contains("two endorser blocks of one pool"));
 }
 
