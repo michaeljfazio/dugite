@@ -274,13 +274,7 @@ impl LeiosDb {
         // Nothing comes after this tip, so nothing is deleted.
         let tip = Some(SlotNo(u64::MAX));
         let finals = Finals::open(db_path, chunk_slots)?;
-        Self::open(
-            db_path,
-            tip,
-            finals,
-            Limits::default(),
-            StopState::new(),
-        )
+        Self::open(db_path, tip, finals, Limits::default(), StopState::new())
     }
 
     /// Open the store of the database in `db_path`, whose ImmutableDB ends at `immutable_tip`.

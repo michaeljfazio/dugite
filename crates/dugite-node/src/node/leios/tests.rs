@@ -345,7 +345,7 @@ async fn what_the_mempool_has_is_not_fetched() {
         transactions,
     } = fetched();
     let [mut first, _] = payments();
-    first.raw_cbor = Some(transactions[0].clone().into());
+    first.raw_cbor = Some(transactions[0].clone());
     let size = transactions[0].len();
     h.node.mempool.add_tx(first.hash, first, size).unwrap();
     let mut asked = Asked::for_a_body(&net, point, body.len() as u32);
