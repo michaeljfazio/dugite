@@ -60,6 +60,7 @@ use dugite_consensus::EraHistory;
 use dugite_ledger::state::header_state::{
     HeaderClock, HeaderHistory, HeaderMark, HeaderTip, HeaderViews, ViewLookup,
 };
+use dugite_ledger::state::LeiosSeat;
 use dugite_ledger::LedgerState;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
@@ -814,7 +815,8 @@ impl HeaderShadow {
     }
 
     /// The slot of the oldest state of our header history: that of our last final block, or a
-    /// later one when the history began after it.
+    /// later one when the history began after it. `None` on a chain that is still short enough
+    /// to go back to the genesis.
     pub(crate) fn oldest_slot(&self) -> Option<SlotNo> {
         let own = self.shared.own.load();
         Some(own.as_ref()?.history.oldest()?.slot)
@@ -825,11 +827,27 @@ impl HeaderShadow {
     pub(crate) fn endorser_block_limits(&self, slot: SlotNo) -> Option<EndorserBlockLimits> {
         let own = self.shared.own.load();
         let own = own.as_ref()?;
-        let oldest = own.history.oldest()?.slot;
-        if slot.0 >= own.clock.forecast_end(Some(oldest), slot) {
+        let oldest = own.history.oldest().map(|oldest| oldest.slot);
+        if slot.0 >= own.clock.forecast_end(oldest, slot) {
             return None;
         }
         self.own_endorser_block_limits(slot)
+    }
+
+    /// What an endorser block announced at `slot` is held to, and who votes on it. `None` as
+    /// [`Self::endorser_block_limits`].
+    pub(crate) fn endorser_block_committee(
+        &self,
+        slot: SlotNo,
+    ) -> Option<(EndorserBlockLimits, Arc<Vec<LeiosSeat>>)> {
+        let limits = self.endorser_block_limits(slot)?;
+        let own = self.shared.own.load();
+        let own = own.as_ref()?;
+        let epoch = own.clock.epoch_of_slot(slot);
+        match own.views.lookup(epoch, epoch, epoch) {
+            ViewLookup::Known(view) => Some((limits, Arc::clone(view.leios_committee()))),
+            _ => None,
+        }
     }
 
     /// As [`Self::endorser_block_limits`], by our own chain as it is now: for a header that was
@@ -861,7 +879,8 @@ impl HeaderShadow {
             // The state after our last final block.
             let mut last_final = own.history.clone();
             let oldest = last_final.oldest();
-            if !oldest.is_some_and(|t| last_final.rewind(&Point::Specific(t.slot, t.hash))) {
+            let at = oldest.map_or(Point::Origin, |t| Point::Specific(t.slot, t.hash));
+            if !last_final.rewind(&at) {
                 return Announcement::NotJudged;
             }
             if oldest.is_some_and(|oldest| header.slot < oldest.slot) {

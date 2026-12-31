@@ -34,7 +34,7 @@ enum Entry {
 }
 
 /// What every peer is told, in this order. A peer that connects is told what is left of it.
-pub(super) struct NotifyLog {
+pub(in crate::node) struct NotifyLog {
     inner: Mutex<Inner>,
     /// The number of the next entry.
     end: watch::Sender<u64>,
@@ -65,7 +65,12 @@ impl NotifyLog {
         self.end.send_replace(end);
     }
 
-    pub(super) fn announcement(&self, point: LeiosPoint, header: &[u8], onset: DateTime<Utc>) {
+    pub(in crate::node) fn announcement(
+        &self,
+        point: LeiosPoint,
+        header: &[u8],
+        onset: DateTime<Utc>,
+    ) {
         let expires = onset + OLDEST_PASSED_ON;
         if expires < Utc::now() {
             return;
@@ -81,6 +86,10 @@ impl NotifyLog {
 
     pub(super) fn transactions(&self, point: LeiosPoint) {
         self.offer(point, Entry::Transactions(point));
+    }
+
+    pub(super) fn vote(&self, vote: LeiosVote, until: DateTime<Utc>) {
+        self.append(&mut self.inner.lock(), Entry::Vote(vote), until);
     }
 
     fn offer(&self, point: LeiosPoint, offer: Entry) {
@@ -132,9 +141,15 @@ impl NotifyLog {
 }
 
 /// Where one peer is in the log.
-struct Reader {
+pub(in crate::node) struct Reader {
     net: Arc<LeiosNet>,
     next: u64,
+}
+
+impl Reader {
+    pub(in crate::node) fn new(net: Arc<LeiosNet>) -> Self {
+        Self { net, next: 0 }
+    }
 }
 
 impl NotificationSource for Reader {
@@ -153,7 +168,7 @@ impl NotificationSource for Reader {
 }
 
 /// The endorser blocks that a peer may fetch.
-struct Stored(Arc<LeiosNet>);
+pub(in crate::node) struct Stored(pub Arc<LeiosNet>);
 
 impl EndorserBlockSource for Stored {
     async fn body(&self, point: LeiosPoint) -> Result<Vec<u8>, String> {
@@ -201,7 +216,7 @@ impl LeiosNet {
         self: Arc<Self>,
         channel: &mut dugite_network::MuxChannel,
     ) -> Result<(), ProtocolError> {
-        let mut reader = Reader { net: self, next: 0 };
+        let mut reader = Reader::new(self);
         leios_notify::server::run(channel, &mut reader).await
     }
 
@@ -211,5 +226,92 @@ impl LeiosNet {
         channel: &mut dugite_network::MuxChannel,
     ) -> Result<(), ProtocolError> {
         leios_fetch::server::run(channel, &Stored(self)).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dugite_primitives::hash::Hash32;
+    use dugite_primitives::time::SlotNo;
+
+    fn point(slot: u64) -> LeiosPoint {
+        LeiosPoint {
+            slot: SlotNo(slot),
+            hash: Hash32::from_bytes([slot as u8; 32]),
+        }
+    }
+
+    fn vote(seat: u16) -> LeiosVote {
+        LeiosVote {
+            announcing_block: Hash32::ZERO,
+            seat,
+            signature: [0; 48],
+        }
+    }
+
+    fn all(log: &NotifyLog, next: &mut u64) -> Vec<Notification> {
+        std::iter::from_fn(|| log.take(next)).collect()
+    }
+
+    #[test]
+    fn an_offer_follows_its_announcement() {
+        let (log, now) = (NotifyLog::new(), Utc::now());
+        log.body(point(1), 7);
+        log.announcement(point(1), b"header", now);
+        log.body(point(1), 7);
+        log.body(point(2), 7);
+        log.transactions(point(1));
+        let old = now - OLDEST_PASSED_ON - chrono::Duration::seconds(1);
+        log.announcement(point(3), b"old", old);
+        log.body(point(3), 7);
+        let mut next = 0;
+        let told = [
+            Notification::Announcement(b"header".to_vec()),
+            Notification::Body(point(1), 7),
+            Notification::Transactions(point(1)),
+        ];
+        assert_eq!(all(&log, &mut next), told);
+        assert_eq!(all(&log, &mut next), []);
+        assert_eq!(all(&log, &mut 0), told, "each peer is told");
+    }
+
+    #[test]
+    fn what_has_expired_is_not_told() {
+        let (log, now) = (NotifyLog::new(), Utc::now());
+        let second = chrono::Duration::seconds(1);
+        log.announcement(point(1), b"1", now + second);
+        log.announcement(point(2), b"2", now);
+        log.announcement(point(3), b"3", now + second);
+        log.prune(now + OLDEST_PASSED_ON);
+        assert_eq!(all(&log, &mut 0).len(), 3);
+        log.prune(now + OLDEST_PASSED_ON + second / 2);
+        log.body(point(2), 7);
+        let header = |h: &[u8]| Notification::Announcement(h.to_vec());
+        assert_eq!(all(&log, &mut 0), [header(b"1"), header(b"3")]);
+        let mut next = 1;
+        log.prune(now + OLDEST_PASSED_ON + second * 2);
+        assert_eq!(all(&log, &mut next), []);
+        assert!(log.inner.lock().entries.is_empty());
+        log.announcement(point(4), b"4", now + second * 9);
+        assert_eq!(all(&log, &mut next), [header(b"4")], "after a gap");
+    }
+
+    #[test]
+    fn at_most_16_votes_go_together_and_nothing_overtakes() {
+        let (log, now) = (NotifyLog::new(), Utc::now());
+        for seat in 0..18 {
+            log.vote(vote(seat), now);
+        }
+        log.announcement(point(1), b"1", now);
+        log.vote(vote(18), now);
+        let votes = |seats: std::ops::Range<u16>| Notification::Votes(seats.map(vote).collect());
+        let told = [
+            votes(0..16),
+            votes(16..18),
+            Notification::Announcement(b"1".to_vec()),
+            votes(18..19),
+        ];
+        assert_eq!(all(&log, &mut 0), told);
     }
 }

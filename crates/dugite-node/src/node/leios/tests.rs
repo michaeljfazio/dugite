@@ -1,0 +1,471 @@
+//! What peers may tell us and send us of endorser blocks, against the ledger, the mempool and the
+//! store of a node.
+
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use chrono::Utc;
+use dugite_network::protocol::leios_fetch::client::{ReplyHandler, Request};
+use dugite_network::protocol::leios_fetch::server::EndorserBlockSource;
+use dugite_network::protocol::leios_fetch::Bitmap;
+use dugite_network::protocol::leios_notify::client::NotificationHandler;
+use dugite_network::protocol::leios_notify::server::NotificationSource;
+use dugite_network::protocol::leios_notify::Notification;
+use dugite_primitives::leios::{EndorserBlockLimits, LeiosVote};
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::node::leios::fetching::Fetching;
+use crate::node::leios::notified::Notified;
+use crate::node::leios::serving::{Reader, Stored};
+use crate::node::leios::{LeiosNet, LeiosPeer, Predecessor};
+use crate::node::refetch_tests::wire_header;
+use crate::node::wire_header::WireHeader;
+
+const LIMITS: EndorserBlockLimits = EndorserBlockLimits {
+    max_references_size: 600_000,
+    max_transactions_size: 12_000_000,
+    max_transaction_size: 16_547,
+    announcement_period_ms: 1_000,
+    vote_period_ms: 4_000,
+    diffusion_period_ms: 7_000,
+};
+
+/// A node whose chain began `ago`, and its side of the two protocols.
+async fn net(ago: i64) -> (Harness, Arc<LeiosNet>) {
+    let begun = Utc::now() - chrono::Duration::seconds(ago);
+    let begin = |genesis: String| genesis.replace("2020-01-01T00:00:00Z", &begun.to_rfc3339());
+    let storage = dugite_storage::StorageConfig::default();
+    let mut h = Harness::new_with_config(PV, 40, storage, begin, config).await;
+    seat_the_committee(&mut h).await;
+    let first = h.next(1, 1, Hash32::ZERO, PLAIN).await;
+    h.deliver(&first).await;
+    let node = &h.node;
+    node.header_shadow.publish(&*node.ledger_state.read().await);
+    let net = LeiosNet::new(
+        node.endorser_blocks.clone().unwrap(),
+        node.header_shadow.clone(),
+        Arc::new(node.consensus.clone()),
+        node.chain_db.clone(),
+        node.mempool.clone(),
+    );
+    (h, net)
+}
+
+/// The header of a block from slot `from` on, as it is on the wire, and what it announces.
+async fn announcement(h: &Harness, from: u64, of: Announced) -> (Vec<u8>, LeiosPoint, Hash32) {
+    let content = Content {
+        announces: Some(of),
+        ..PLAIN
+    };
+    let block = h.next(from, 2, Hash32::from_bytes([2; 32]), content).await;
+    let wrapped = wire_header(&block);
+    let header = WireHeader::read(&wrapped, 0).unwrap().header.unwrap();
+    let hash = of.announcement().hash;
+    let slot = header.slot;
+    (wrapped, LeiosPoint { slot, hash }, header.header_hash)
+}
+
+fn refused<T: std::fmt::Debug>(got: Result<T, dugite_network::error::ProtocolError>, why: &str) {
+    let got = got.expect_err(why).to_string();
+    assert!(got.contains(why), "`{why}` in: {got}");
+}
+
+/// Whatever the peers are told now.
+async fn told(net: &Arc<LeiosNet>) -> Vec<Notification> {
+    let mut reader = Reader::new(Arc::clone(net));
+    let mut told = Vec::new();
+    while let Some(next) = reader.next().now_or_never() {
+        told.push(next);
+    }
+    told
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announcement_is_judged_and_passed_on() {
+    let (h, net) = net(100).await;
+    let (header, point, _) = announcement(&h, 60, Announced::Payments).await;
+    let (peer, _requests) = net.start_peer();
+    let mut told_by = Notified::new(peer);
+    let announce = |header: &[u8]| Notification::Announcement(header.to_vec());
+
+    refused(
+        told_by.notified(Notification::Body(point, 9)).await,
+        "has not announced",
+    );
+    told_by.notified(announce(&header)).await.unwrap();
+    assert_eq!(told(&net).await, [announce(&header)]);
+    refused(told_by.notified(announce(&header)).await, "ErrRepeat");
+    // Another peer may say it too, but nobody is told again.
+    let (other, _requests) = net.start_peer();
+    let mut other = Notified::new(other);
+    other.notified(announce(&header)).await.unwrap();
+    assert_eq!(told(&net).await.len(), 1);
+
+    let mut forged = header.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    let (fresh, _requests) = net.start_peer();
+    let mut fresh = Notified::new(fresh);
+    refused(fresh.notified(announce(&forged)).await, "not valid");
+    let plain = h.next(60, 2, Hash32::ZERO, PLAIN).await;
+    let plain = wire_header(&plain);
+    refused(fresh.notified(announce(&plain)).await, "announces nothing");
+    let (far, ..) = announcement(&h, 130, Announced::Payments).await;
+    refused(fresh.notified(announce(&far)).await, "FarFutureHeader");
+    let large = Announced::OfSize(u32::MAX);
+    let (large, ..) = announcement(&h, 61, large).await;
+    refused(fresh.notified(announce(&large)).await, "not valid");
+    net.last_final.store(point.slot.0 + 1, Ordering::Relaxed);
+    refused(
+        fresh.notified(announce(&header)).await,
+        "SlotBeforeImmutableTip",
+    );
+    assert_eq!(told(&net).await.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_announces_twice_in_a_slot_and_not_more() {
+    let (h, net) = net(100).await;
+    let (first, point, _) = announcement(&h, 60, Announced::Payments).await;
+    let (peer, _requests) = net.start_peer();
+    let mut told_by = Notified::new(peer);
+    let mut headers = vec![first];
+    for size in [1, 2] {
+        let (header, at, _) = announcement(&h, point.slot.0, Announced::OfSize(size)).await;
+        assert_eq!(at.slot, point.slot, "control: one election");
+        headers.push(header);
+    }
+    let last = headers.pop().unwrap();
+    for header in &headers {
+        let header = Notification::Announcement(header.clone());
+        told_by.notified(header).await.unwrap();
+    }
+    assert_eq!(told(&net).await.len(), 2);
+    let last = Notification::Announcement(last);
+    refused(told_by.notified(last).await, "ErrThird");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_announcement_expires() {
+    let (h, net) = net(700).await;
+    let (peer, _requests) = net.start_peer();
+    let mut told_by = Notified::new(peer);
+    let (old, ..) = announcement(&h, 40, Announced::Payments).await;
+    let old = Notification::Announcement(old);
+    refused(told_by.notified(old).await, "ErrTooOld");
+    // Of use to us, and not passed on.
+    let (header, ..) = announcement(&h, 200, Announced::Payments).await;
+    let header = Notification::Announcement(header);
+    told_by.notified(header).await.unwrap();
+    assert_eq!(told(&net).await, []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_part_of_an_endorser_block_is_offered_once() {
+    let (h, net) = net(100).await;
+    let (header, point, _) = announcement(&h, 60, Announced::Payments).await;
+    let (peer, _requests) = net.start_peer();
+    let mut told_by = Notified::new(peer);
+    let header = Notification::Announcement(header);
+    told_by.notified(header).await.unwrap();
+    let most = net.limits_at(point.slot).unwrap().max_references_size as u32;
+    let body = |size| Notification::Body(point, size);
+    let transactions = || Notification::Transactions(point);
+    refused(told_by.notified(body(0)).await, "of 0 bytes");
+    refused(told_by.notified(body(most + 1)).await, "bytes is offered");
+    let elsewhere = LeiosPoint {
+        slot: SlotNo(point.slot.0 + 1),
+        ..point
+    };
+    let elsewhere = Notification::Transactions(elsewhere);
+    refused(told_by.notified(elsewhere).await, "has not announced");
+    told_by.notified(transactions()).await.unwrap();
+    told_by.notified(body(most)).await.unwrap();
+    refused(told_by.notified(body(most)).await, "offered again");
+    refused(told_by.notified(transactions()).await, "offered again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_is_judged_and_passed_on() {
+    let (h, net) = net(100).await;
+    let (header, _, announcing) = announcement(&h, 90, Announced::Payments).await;
+    let vote = |seat, signed: Hash32| LeiosVote {
+        announcing_block: announcing,
+        seat,
+        signature: leios::sign(&leios::secret_of_seed(&VOTER), signed.as_ref()).unwrap(),
+    };
+    let votes = |vote| Notification::Votes(vec![vote]);
+    let mut peers = Vec::new();
+    for _ in 0..4 {
+        let (peer, _requests) = net.start_peer();
+        peers.push(Notified::new(peer));
+    }
+    let good = vote(0, announcing);
+    refused(
+        peers[0].notified(votes(good.clone())).await,
+        "has not announced",
+    );
+    for peer in &mut peers {
+        let header = Notification::Announcement(header.clone());
+        peer.notified(header).await.unwrap();
+    }
+    let forged = vote(0, Hash32::ZERO);
+    refused(peers[0].notified(votes(forged)).await, "not that of seat 0");
+    let nobody = vote(1, announcing);
+    refused(peers[1].notified(votes(nobody)).await, "does not exist");
+    assert_eq!(told(&net).await.len(), 1);
+    peers[2].notified(votes(good.clone())).await.unwrap();
+    assert_eq!(told(&net).await[1..], [votes(good.clone())]);
+    refused(peers[2].notified(votes(good.clone())).await, "second vote");
+    peers[3].notified(votes(good)).await.unwrap();
+    assert_eq!(told(&net).await.len(), 2, "passed on once");
+}
+
+/// No vote is cast before three announcement periods have passed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_out_of_its_time_is_refused() {
+    let (h, net) = net(200).await;
+    let vote = |announcing_block| {
+        Notification::Votes(vec![LeiosVote {
+            announcing_block,
+            seat: 0,
+            signature: [0; 48],
+        }])
+    };
+    let (peer, _requests) = net.start_peer();
+    let mut told_by = Notified::new(peer);
+    let (late, _, announcing) = announcement(&h, 100, Announced::Payments).await;
+    let late = Notification::Announcement(late);
+    told_by.notified(late).await.unwrap();
+    refused(told_by.notified(vote(announcing)).await, "ms after");
+}
+
+/// The transactions of [`Announced::Payments`], which the endorser block has.
+struct Fetched {
+    point: LeiosPoint,
+    body: Vec<u8>,
+    transactions: Vec<Vec<u8>>,
+}
+
+fn fetched() -> Fetched {
+    let (body, transactions) = Announced::Payments.endorser_block();
+    let (slot, hash) = (SlotNo(60), blake2b_256(&body));
+    Fetched {
+        point: LeiosPoint { slot, hash },
+        body,
+        transactions,
+    }
+}
+
+struct Asked {
+    net: Arc<LeiosNet>,
+    peer: Arc<LeiosPeer>,
+    requests: mpsc::Receiver<Request>,
+    replies: Fetching,
+}
+
+impl Asked {
+    /// A peer that was asked for the body, of which it offered `size` bytes.
+    fn for_a_body(net: &Arc<LeiosNet>, point: LeiosPoint, size: u32) -> Self {
+        let mut asked = Self::with_an_offer(net, point, size);
+        asked.decide(LIMITS);
+        assert!(matches!(asked.requests.try_recv(), Ok(Request::Body(at)) if at == point));
+        asked
+    }
+
+    fn with_an_offer(net: &Arc<LeiosNet>, point: LeiosPoint, size: u32) -> Self {
+        let (peer, requests) = net.start_peer();
+        net.certified(point);
+        {
+            let mut fetch = net.fetch.lock();
+            fetch.offer_body(peer.run, point, size, None);
+            fetch.offer_transactions(peer.run, point);
+        }
+        Self {
+            net: Arc::clone(net),
+            replies: Fetching::new(Arc::clone(&peer)),
+            peer,
+            requests,
+        }
+    }
+
+    fn decide(&self, limits: EndorserBlockLimits) {
+        self.net.fetch.lock().decide(|_| Some(limits), None, 0);
+    }
+
+    /// The places of the transactions that it is asked for now.
+    fn transactions(&mut self) -> Option<Bitmap> {
+        self.decide(LIMITS);
+        match self.requests.try_recv() {
+            Ok(Request::Transactions(_, places)) => Some(places),
+            Ok(Request::Body(_)) => panic!("a body"),
+            Err(_) => None,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endorser_block_is_fetched_stored_and_served() {
+    let (_h, net) = net(100).await;
+    let Fetched {
+        point,
+        body,
+        transactions,
+    } = fetched();
+    net.log.announcement(point, b"header", Utc::now());
+    let size = body.len() as u32;
+    let mut asked = Asked::for_a_body(&net, point, size);
+    let stored = Stored(Arc::clone(&net));
+    assert!(stored.body(point).await.is_err());
+    asked.replies.body(point, body.clone()).await.unwrap();
+    assert_eq!(stored.body(point).await, Ok(body));
+    let places = asked.transactions().expect("they are asked for");
+    assert_eq!(places.count(), 2);
+    let refused = stored.transactions(point, places.clone()).await;
+    assert!(refused.unwrap_err().contains("do not have"));
+    let sent = transactions.clone();
+    let taken = asked.replies.transactions(point, places.clone(), sent);
+    taken.await.unwrap();
+    assert!(net.store.is_complete(point));
+    assert_eq!(stored.transactions(point, places).await, Ok(transactions));
+    let expected = [
+        Notification::Body(point, size),
+        Notification::Transactions(point),
+    ];
+    assert_eq!(told(&net).await[1..], expected);
+    assert!(asked.transactions().is_none(), "nothing is left");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_mempool_has_is_not_fetched() {
+    let (h, net) = net(100).await;
+    let Fetched {
+        point,
+        body,
+        transactions,
+    } = fetched();
+    let [mut first, _] = payments();
+    first.raw_cbor = Some(transactions[0].clone().into());
+    let size = transactions[0].len();
+    h.node.mempool.add_tx(first.hash, first, size).unwrap();
+    let mut asked = Asked::for_a_body(&net, point, body.len() as u32);
+    asked.replies.body(point, body).await.unwrap();
+    let places = asked.transactions().expect("the other one is asked for");
+    assert_eq!(places.indices().collect::<Vec<_>>(), [1]);
+}
+
+/// Nothing of it is stored or fetched: with one such block a pool could push out those of others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_past_the_limits_is_not_stored() {
+    let (_h, net) = net(100).await;
+    let Fetched {
+        point,
+        body,
+        transactions,
+    } = fetched();
+    let total: usize = transactions.iter().map(Vec::len).sum();
+    let largest = transactions.iter().map(Vec::len).max().unwrap();
+    let too_low = [
+        EndorserBlockLimits {
+            max_references_size: body.len() as u64 - 1,
+            ..LIMITS
+        },
+        EndorserBlockLimits {
+            max_transactions_size: total as u64 - 1,
+            ..LIMITS
+        },
+        EndorserBlockLimits {
+            max_transaction_size: largest as u64 * 100 / 101 - 1,
+            ..LIMITS
+        },
+    ];
+    for (i, limits) in too_low.into_iter().enumerate() {
+        let point = LeiosPoint {
+            slot: SlotNo(point.slot.0 + i as u64),
+            ..point
+        };
+        let mut asked = Asked::with_an_offer(&net, point, body.len() as u32);
+        asked.decide(limits);
+        assert!(asked.requests.try_recv().is_ok(), "control: asked for");
+        let taken = asked.replies.body(point, body.clone()).await;
+        refused(taken, "is not one that a pool may announce");
+        assert_eq!(net.store.body(point).unwrap(), None, "{i}");
+        assert!(asked.transactions().is_none(), "{i}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_body_is_the_peers_fault() {
+    let (_h, net) = net(100).await;
+    let Fetched { point, body, .. } = fetched();
+    let size = body.len() as u32;
+    let mut liar = Asked::for_a_body(&net, point, size);
+    let mut honest = Asked::for_a_body(&net, point, size + 1);
+    let mut other = body.clone();
+    *other.last_mut().unwrap() ^= 1;
+    let taken = liar.replies.body(point, other).await;
+    refused(taken, "another endorser block");
+    assert_eq!(net.store.body(point).unwrap(), None);
+    // The body is right, and only the offer was not.
+    let taken = honest.replies.body(point, body.clone()).await;
+    refused(taken, "were offered");
+    assert_eq!(net.store.body(point).unwrap(), Some(body));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_transactions_are_the_peers_fault() {
+    let (_h, net) = net(100).await;
+    let Fetched {
+        point,
+        body,
+        transactions,
+    } = fetched();
+    let size = body.len() as u32;
+    let mut first = Asked::for_a_body(&net, point, size);
+    first.replies.body(point, body).await.unwrap();
+    let mut other = transactions.clone();
+    other[1][5] ^= 1;
+    let mut longer = transactions.clone();
+    longer[0].push(0);
+    for (sent, why) in [
+        (transactions[..1].to_vec(), "instead of 2"),
+        (longer, "another length"),
+        (other, "transaction"),
+    ] {
+        let mut liar = Asked::with_an_offer(&net, point, size);
+        let places = liar.transactions().expect("asked for");
+        refused(liar.replies.transactions(point, places, sent).await, why);
+        assert!(!net.store.is_complete(point), "{why}");
+        assert_eq!(net.fetch.lock().owed(liar.peer.run), 0, "{why}");
+    }
+    let places = first.transactions().expect("still wanted");
+    let taken = first.replies.transactions(point, places, transactions);
+    taken.await.unwrap();
+    assert!(net.store.is_complete(point));
+}
+
+/// The block that certifies names the endorser block of its predecessor, so its sender has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_in_a_header_is_an_offer() {
+    let (h, net) = net(100).await;
+    let block = h.next(40, 2, Hash32::ZERO, ANNOUNCES).await;
+    let wrapped = wire_header(&block);
+    let first = WireHeader::read(&wrapped, 0).unwrap();
+    let hash = Hash32::from_bytes(first.facts.hash);
+    let cert = h.next(first.facts.slot + GAP, 3, hash, CERTIFIES).await;
+    let cert = wire_header(&cert);
+    let second = WireHeader::read(&cert, 0).unwrap();
+    let (peer, mut requests) = net.start_peer();
+    let mut before = Predecessor::default();
+    let passed = net.header_passed(Some(&peer), &mut before, &first, &wrapped);
+    passed.await.unwrap();
+    net.fetch.lock().decide(|_| None, None, 0);
+    assert!(requests.try_recv().is_err(), "announced, and not offered");
+    let passed = net.header_passed(Some(&peer), &mut before, &second, &cert);
+    passed.await.unwrap();
+    net.fetch.lock().decide(|_| None, None, 0);
+    let hash = Announced::Payments.announcement().hash;
+    let slot = SlotNo(first.facts.slot);
+    let point = LeiosPoint { slot, hash };
+    assert!(matches!(requests.try_recv(), Ok(Request::Body(at)) if at == point));
+}

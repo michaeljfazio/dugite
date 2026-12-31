@@ -28,6 +28,9 @@ use super::era_tag_tests::{wire_block_no, Harness};
 use super::startup_replay_tests::{output_to, signed_spend, spender};
 use crate::config::NodeConfig;
 
+#[path = "leios/tests.rs"]
+mod endorser_block_protocols;
+
 const PV: u64 = 12;
 /// The slots from an announcement to its certificate, for the shipped Dijkstra genesis and a slot
 /// of one second.

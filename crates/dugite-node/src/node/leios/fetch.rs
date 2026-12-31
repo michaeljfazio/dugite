@@ -252,6 +252,12 @@ impl Fetch {
         }
     }
 
+    /// How many bytes this peer owes us.
+    #[cfg(test)]
+    pub(crate) fn owed(&self, run: Run) -> u64 {
+        self.peers[&run].bytes
+    }
+
     /// What this peer's next reply answers.
     pub(crate) fn replied(&mut self, run: Run) -> Option<Asked> {
         let peer = self.peers.get_mut(&run)?;

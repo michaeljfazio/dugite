@@ -11,9 +11,10 @@
 //! No lock is held over a wait or over file access.
 
 pub(crate) mod fetch;
-mod fetching;
-mod notified;
-mod serving;
+pub(super) mod fetching;
+pub(super) mod notified;
+pub(super) mod serving;
+mod votes;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,20 +57,21 @@ const ANNOUNCEMENTS_PER_ELECTION: usize = 2;
 
 /// What the runs of the two protocols share.
 pub(crate) struct LeiosNet {
-    store: Arc<LeiosDb>,
+    pub(super) store: Arc<LeiosDb>,
     shadow: Arc<HeaderShadow>,
     consensus: Arc<OuroborosPraos>,
     chain_db: Arc<SharedChainDb>,
     mempool: Arc<Mempool>,
-    fetch: Mutex<Fetch>,
-    log: serving::NotifyLog,
+    pub(super) fetch: Mutex<Fetch>,
+    pub(super) log: serving::NotifyLog,
     /// The headers that announced in each election and were passed on, two at most.
     passed_on: Mutex<HashMap<Election, Vec<Hash32>>>,
     /// Something changed that a decision of [`Fetch`] depends on.
     changed: Notify,
+    votes: votes::Votes,
     /// The slot of our last final block, as [`Self::run`] last saw it. It can only be behind, so
     /// no peer is blamed too early.
-    last_final: AtomicU64,
+    pub(super) last_final: AtomicU64,
     runs: AtomicU64,
 }
 
@@ -91,6 +93,7 @@ impl LeiosNet {
             log: serving::NotifyLog::new(),
             passed_on: Mutex::default(),
             changed: Notify::new(),
+            votes: votes::Votes::default(),
             last_final: AtomicU64::new(0),
             runs: AtomicU64::new(1),
         })
@@ -104,6 +107,7 @@ impl LeiosNet {
             tokio::select! {
                 _ = prune.tick() => {
                     self.log.prune(Utc::now());
+                    self.votes.prune(Utc::now());
                     let tip = self.chain_db.read().await.get_immutable_tip_point();
                     let slot = tip.and_then(|tip| tip.slot()).unwrap_or(SlotNo(0));
                     if self.last_final.swap(slot.0, Ordering::Relaxed) == slot.0 {
@@ -131,7 +135,7 @@ impl LeiosNet {
 
     /// What an endorser block that is announced at `slot` is held to. `None` past the range of a
     /// forecast from our last final block, and before Dijkstra.
-    fn limits_at(&self, slot: SlotNo) -> Option<EndorserBlockLimits> {
+    pub(super) fn limits_at(&self, slot: SlotNo) -> Option<EndorserBlockLimits> {
         self.shadow.endorser_block_limits(slot)
     }
 
@@ -141,6 +145,15 @@ impl LeiosNet {
         let summary = summary.summary_at_tip(self.shadow.oldest_slot());
         let at = summary.wallclock_to_slot(time, &times.system_start).ok()?;
         Some(at.slot)
+    }
+
+    /// `hasAnnouncement`: whether we passed on what the block with this header announces.
+    fn has_passed_on(&self, slot: SlotNo, header: Hash32) -> bool {
+        let passed_on = self.passed_on.lock();
+        let mut at_slot = passed_on
+            .iter()
+            .filter(|(election, _)| election.slot == slot);
+        at_slot.any(|(_, headers)| headers.contains(&header))
     }
 
     async fn onset_of(&self, slot: SlotNo) -> Option<DateTime<Utc>> {
@@ -193,7 +206,7 @@ impl LeiosNet {
 /// One run of the hot protocols with a peer: its ChainSync, LeiosNotify and LeiosFetch clients.
 pub(crate) struct LeiosPeer {
     net: Arc<LeiosNet>,
-    run: Run,
+    pub(super) run: Run,
     /// The endorser blocks that its ChainSync headers certified.
     certified: Mutex<HashMap<Election, Hash32>>,
 }
