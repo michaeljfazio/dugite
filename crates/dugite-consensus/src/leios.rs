@@ -6,6 +6,27 @@ use dugite_primitives::leios::{Certifiable, LeiosHeaderLimits};
 
 use crate::praos::{validate_block_body_hash, ConsensusError};
 
+/// `leiosContextFreeHeaderChecks` (`Protocol/PolyPraos.hs:745-763`): what a header may announce,
+/// whatever its predecessor is. A header of an earlier era has nothing to check.
+pub fn check_leios_announcement(
+    header: &BlockHeader,
+    limits: Option<&LeiosHeaderLimits>,
+) -> Result<(), ConsensusError> {
+    let Some(leios) = header.leios.as_deref() else {
+        return Ok(());
+    };
+    let limits = limits.ok_or(ConsensusError::LeiosParametersUnknown)?;
+    match leios.eb_announcement {
+        Some(announced) if announced.size > limits.max_eb_references_size => {
+            Err(ConsensusError::LeiosEbTooBig {
+                announced: announced.size,
+                max: limits.max_eb_references_size,
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `leiosHeaderChecks` (`Protocol/PolyPraos.hs:856-896`), which `updateChainDepState` runs before
 /// the KES and VRF checks. A header of an earlier era has nothing to check.
 ///
@@ -16,19 +37,10 @@ pub fn check_leios_header(
     limits: Option<&LeiosHeaderLimits>,
     certifiable: Certifiable,
 ) -> Result<(), ConsensusError> {
-    let Some(leios) = header.leios.as_deref() else {
+    check_leios_announcement(header, limits)?;
+    let (Some(leios), Some(limits)) = (header.leios.as_deref(), limits) else {
         return Ok(());
     };
-    let limits = limits.ok_or(ConsensusError::LeiosParametersUnknown)?;
-    // `leiosContextFreeHeaderChecks`, L745-763.
-    if let Some(announced) = leios.eb_announcement {
-        if announced.size > limits.max_eb_references_size {
-            return Err(ConsensusError::LeiosEbTooBig {
-                announced: announced.size,
-                max: limits.max_eb_references_size,
-            });
-        }
-    }
     if !leios.contains_leios_cert {
         return Ok(());
     }

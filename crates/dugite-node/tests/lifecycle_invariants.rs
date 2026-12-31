@@ -519,6 +519,7 @@ async fn responder_is_rearmed_after_client_msgdone() {
         idle_responder(),
         idle_responder(),
         idle_responder(),
+        None,
     )
     .expect("start server protocols");
 
@@ -581,6 +582,7 @@ async fn responder_failure_tears_down_the_whole_connection() {
         idle_responder(),
         idle_responder(),
         idle_responder(),
+        None,
     )
     .expect("start server protocols");
 

@@ -23,7 +23,7 @@
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -113,12 +113,22 @@ pub(crate) struct IngressRoute {
 pub struct IngressTask {
     /// Registered protocol channels, keyed by `(protocol_id, direction)`.
     routes: HashMap<(u16, Direction), IngressRoute>,
+    /// Protocols that count as unknown all the same (`MuxHandle::unsubscribe`).
+    unsubscribed: Arc<Mutex<HashSet<u16>>>,
 }
 
 impl IngressTask {
     /// Create a new ingress task with the given protocol routes.
     pub(crate) fn new(routes: HashMap<(u16, Direction), IngressRoute>) -> Self {
-        Self { routes }
+        Self {
+            routes,
+            unsubscribed: Arc::default(),
+        }
+    }
+
+    pub(crate) fn without(mut self, unsubscribed: Arc<Mutex<HashSet<u16>>>) -> Self {
+        self.unsubscribed = unsubscribed;
+        self
     }
 
     /// Run the ingress loop. Reads SDU headers + payloads from the bearer and
@@ -217,7 +227,8 @@ impl IngressTask {
                     .retain(|(id, _), r| *id != PROTOCOL_HANDSHAKE || !r.tx.lock().is_closed());
             }
 
-            match self.routes.get_mut(&key) {
+            let unsubscribed = self.unsubscribed.lock().contains(&header.protocol_id);
+            match self.routes.get_mut(&key).filter(|_| !unsubscribed) {
                 Some(route) => {
                     let queued = queued_bytes(payload.len());
 
@@ -652,6 +663,34 @@ mod tests {
                 Err(MuxError::UnknownProtocol(PROTOCOL_HANDSHAKE)) if ends => {}
                 Ok(()) if !ends => {}
                 other => panic!("protocol {protocol}: {other:?}"),
+            }
+        }
+    }
+
+    /// A peer below NodeToNodeV_16 that sends on LeiosNotify.
+    #[tokio::test]
+    async fn a_frame_of_a_protocol_that_the_version_lacks_terminates_the_connection() {
+        for lacks in [false, true] {
+            let (tx, mut rx) = mpsc::channel(32);
+            let route = IngressRoute {
+                tx: swappable(tx),
+                limit: 65536,
+                bytes_in_flight: Arc::new(AtomicUsize::new(0)),
+            };
+            let routes = HashMap::from([((18, Direction::ResponderDir), route)]);
+            let unsubscribed = Arc::new(Mutex::new(HashSet::from([if lacks { 18 } else { 19 }])));
+            let mut wire = std::io::Cursor::new(build_sdu(18, Direction::InitiatorDir, &[0x80]));
+            let task = IngressTask::new(routes).without(unsubscribed);
+            let result = task.run(move |n: usize| {
+                let mut buf = vec![0; n];
+                let read = std::io::Read::read_exact(&mut wire, &mut buf);
+                let read = read.map(|()| buf).map_err(|_| BearerError::ConnectionReset);
+                Box::pin(async move { read })
+            });
+            match result.await {
+                Err(MuxError::UnknownProtocol(18)) if lacks => {}
+                Ok(()) if !lacks => assert!(rx.try_recv().is_ok()),
+                other => panic!("{lacks}: {other:?}"),
             }
         }
     }

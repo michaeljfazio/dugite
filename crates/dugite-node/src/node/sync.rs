@@ -4048,7 +4048,14 @@ pub(crate) async fn chainsync_client_task(
     connection: super::peer_connection::ConnectionNumber,
     // Who delivers headers first.
     peer_metrics: dugite_network::peer::PeerMetrics,
+    // Hears of every header that passes, on a chain with endorser blocks. The peer is `None`
+    // below NodeToNodeV_16.
+    leios: Option<(
+        Arc<super::leios::LeiosNet>,
+        Option<Arc<super::leios::LeiosPeer>>,
+    )>,
 ) -> Result<ChainSyncEnd> {
+    let mut leios_predecessor = super::leios::Predecessor::default();
     // Register this peer's shared chain state for the lifetime of the task.
     // The anchor starts at Origin (no intersection yet): csLatestSlot=None
     // keeps the peer out of GDD density comparisons (Gate 0) while
@@ -4883,6 +4890,13 @@ pub(crate) async fn chainsync_client_task(
                                 ));
                             }
                         };
+                        if let Some((leios, peer)) = &leios {
+                            let before = &mut leios_predecessor;
+                            let heard = leios.header_passed(peer.as_deref(), before, &read, &header);
+                            heard.await.map_err(|why| {
+                                anyhow::anyhow!("ChainSync: {peer_addr}: {why}; disconnecting")
+                            })?;
+                        }
 
                         // Update candidate chain state.
                         //

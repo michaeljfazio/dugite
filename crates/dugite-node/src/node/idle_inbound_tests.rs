@@ -766,6 +766,7 @@ async fn a_connection_given_up_while_the_peer_was_idle_counts_once_the_peer_uses
         parked(),
         keepalive_server_task(peer),
         parked(),
+        None,
     )
     .unwrap();
     conn.take_into_use();
@@ -865,6 +866,7 @@ async fn a_connection_given_up_at_the_limit_goes_on_counting_as_ours() {
             parked(),
             keepalive_server_task(peer),
             parked(),
+            None,
         )
         .unwrap();
         conn.take_into_use();
@@ -1073,6 +1075,7 @@ async fn a_dialled_connection_on_which_the_peer_runs_nothing_stays() {
             parked(),
             keepalive_server_task(addr),
             parked(),
+            None,
         )
         .unwrap();
     lc.register_warm_connection(addr, dialled.unwrap(), 1.0, &mut pm)
@@ -1377,6 +1380,7 @@ async fn a_peer_that_runs_only_chainsync_is_given_97_seconds() {
         parked(),
         keepalive_server_task(peer),
         parked(),
+        None,
     )
     .unwrap();
 
@@ -1446,6 +1450,7 @@ async fn a_peer_cannot_flood_the_log_with_wrong_intersections() {
         parked(),
         keepalive_server_task(peer),
         parked(),
+        None,
     )
     .unwrap();
 
@@ -1797,6 +1802,7 @@ async fn the_responder_of_the_peer_answers_our_client_each_time_that_we_take_it(
             parked(),
             keepalive_server_task(ours),
             parked(),
+            None,
         )
         .unwrap();
     // The PeerSharing responder is parked: it starts with our `MsgDone`, and stays.

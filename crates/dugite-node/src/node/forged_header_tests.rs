@@ -301,11 +301,11 @@ fn connect<F: std::future::Future<Output = ()> + Send + 'static>(
     );
     let server = tokio::spawn(server(egress_rx, ingress_tx));
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(lc
-        .make_chainsync_task(addr, crate::connection_number::ConnectionNumber::NONE)(
-        channel,
-        cancel.clone(),
-    ));
+    let task = tokio::spawn(lc.make_chainsync_task(
+        addr,
+        crate::connection_number::ConnectionNumber::NONE,
+        None,
+    )(channel, cancel.clone()));
     (server, task, cancel)
 }
 

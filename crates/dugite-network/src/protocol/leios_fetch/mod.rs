@@ -51,6 +51,10 @@ pub const MAX_OPEN_REQUESTS: usize = 150;
 pub const BLOCK_BYTE_LIMIT: usize = 600_010;
 pub const TRANSACTIONS_BYTE_LIMIT: usize = 550_000;
 
+/// `maxRequestedBytesSizePerPeer`: what may be requested of one peer and not have come. Haskell
+/// allows 60 MB for a big ledger peer; here every peer has this.
+pub const PEER_BYTES: u64 = 5_000_000;
+
 /// Which transactions of an endorser block a request names, by their places in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bitmap(BTreeMap<u16, u64>);
