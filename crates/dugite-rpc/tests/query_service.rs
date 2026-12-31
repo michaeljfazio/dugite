@@ -229,7 +229,7 @@ impl TestServer {
             alpha_enabled: true,
             ..Default::default()
         };
-        let tip_feed = TipFeed::new();
+        let (tip_feed, _) = TipFeed::new();
         let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
         let mempool_feed = MempoolFeed::new(mempool.tx_events());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

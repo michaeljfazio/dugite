@@ -42,7 +42,7 @@ use dugite_rpc::context::{EraHistoryView, GenesisView, ParamsView};
 use dugite_rpc::proto::v1beta;
 use dugite_rpc::{
     noop_metrics, LedgerContext, MempoolFeed, RawBlock, RawTx, RpcConfig, RpcError, RpcServer,
-    SubmitOutcome, TipFeed, TipInfo, TipRollback, UtxoSnapshot,
+    SubmitOutcome, TipFeed, TipInfo, TipPublisher, TipRollback, UtxoSnapshot,
 };
 use tokio::sync::{broadcast, watch};
 use tokio_stream::StreamExt;
@@ -167,7 +167,7 @@ struct TestServer {
     addr: std::net::SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     join: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-    tip_feed: TipFeed,
+    publisher: TipPublisher,
     mock: WatchMock,
 }
 
@@ -181,13 +181,13 @@ impl TestServer {
         };
         let (mempool_tx, _keepalive) = broadcast::channel(64);
         let mempool_feed = MempoolFeed::new(mempool_tx);
-        let tip_feed = TipFeed::new();
+        let (tip_feed, publisher) = TipFeed::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mock_handle = mock.clone();
         let handle = RpcServer::start(
             Arc::new(config),
             Arc::new(mock),
-            tip_feed.clone(),
+            tip_feed,
             mempool_feed,
             noop_metrics(),
             shutdown_rx,
@@ -198,7 +198,7 @@ impl TestServer {
             addr: handle.local_addr,
             shutdown_tx,
             join: handle.join,
-            tip_feed,
+            publisher,
             mock: mock_handle,
         }
     }
@@ -216,7 +216,7 @@ impl TestServer {
     /// Fire a `TipInfo` apply event for a block previously registered
     /// with the mock.
     fn apply(&self, raw: &RawBlock) {
-        self.tip_feed.publisher().announce_apply(TipInfo {
+        self.publisher.announce_apply(TipInfo {
             slot: raw.slot,
             hash: raw.hash,
             block_number: raw.block_number,
@@ -225,9 +225,7 @@ impl TestServer {
     }
 
     fn rollback(&self, slot: u64, hash: [u8; 32]) {
-        self.tip_feed
-            .publisher()
-            .announce_rollback(TipRollback { slot, hash });
+        self.publisher.announce_rollback(TipRollback { slot, hash });
     }
 
     async fn stop(self) {
@@ -666,7 +664,7 @@ async fn watch_tx_skips_unresolvable_block_hash() {
         .unwrap()
         .into_inner();
 
-    server.tip_feed.publisher().announce_apply(TipInfo {
+    server.publisher.announce_apply(TipInfo {
         slot: 100,
         hash: unresolvable_hash,
         block_number: 1,
@@ -1061,5 +1059,26 @@ async fn watch_tx_alpha_recodes_predicate_and_streams_parsed_tx() {
     );
 
     drop(stream);
+    server.stop().await;
+}
+
+/// A stream ends with an error when the node does not follow its chain any more, and so does one
+/// that begins afterwards.
+#[tokio::test]
+async fn watch_tx_ends_with_the_feed() {
+    use v1beta::watch::watch_service_client::WatchServiceClient;
+    use v1beta::watch::WatchTxRequest;
+
+    let mut server = TestServer::start(WatchMock::new(vec![])).await;
+    let mut client = WatchServiceClient::new(server.channel().await);
+    let before = client.watch_tx(WatchTxRequest::default()).await;
+    server.publisher = TipFeed::new().1;
+    let after = client.watch_tx(WatchTxRequest::default()).await;
+    for stream in [before, after] {
+        let mut stream = stream.unwrap().into_inner();
+        let end = tokio::time::timeout(HANG_GUARD, stream.next()).await;
+        let end = end.expect("it ends").expect("with an error").unwrap_err();
+        assert_eq!(end.code(), tonic::Code::Unavailable);
+    }
     server.stop().await;
 }

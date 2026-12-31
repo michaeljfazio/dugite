@@ -4,16 +4,10 @@
 //! Every method is implemented against [`SharedChainDb`] / [`LedgerState`] /
 //! [`Mempool`] / the retained genesis + era-history state:
 //!
-//! * `tip` — reads from `chain_db.get_tip()` and looks up the matching
-//!   block's era via a minimal CBOR decode.
-//! * `block_by_hash` — direct `chain_db.get_block()`.
-//! * `block_at_slot` — `chain_db.get_block_at_or_after_slot()` filtered
-//!   to exact-match.
-//! * `block_after` — `chain_db.get_next_block_after_slot()`.
-//! * `intersect` — walks the supplied points newest-to-oldest, returns
-//!   the first that exists on-chain.
-//! * `blocks_range` — `chain_db.get_blocks_in_slot_range()` then decodes
-//!   identity per block for the carrier fields.
+//! * `tip`, `block_by_hash`, `block_at_slot`, `block_after`, `intersect`, `blocks_range`,
+//!   `tx_by_hash` read the visible chain: the blocks that the ledger has validated, as peers
+//!   are served them.
+//! * `announced_block` — any stored block: a stream undoes blocks that have left the chain.
 //! * `era_history` — issue #1009: real per-era `start`/`end` boundaries
 //!   from `dugite_consensus::EraHistory::entries()`, the same source of
 //!   truth the N2C `GetEraHistory` query uses
@@ -41,7 +35,8 @@ use dugite_rpc::{
     RawTx, RpcError, SubmitOutcome, TipFeed, TipInfo, TipPublisher, TipRollback, UtxoSnapshot,
 };
 use dugite_serialization::decode::decode_block_minimal;
-use dugite_storage::{ChainDB, SharedChainDb};
+use dugite_storage::chain_db::ChainDBError;
+use dugite_storage::{ChainDB, ChainUpdate, SharedChainDb, StoredBlock};
 use tokio::sync::{watch, RwLock};
 use tracing::{debug, warn};
 
@@ -70,8 +65,6 @@ fn system_start_unix_seconds(system_start: &str) -> i64 {
         .map(|dt| dt.timestamp())
         .unwrap_or(0)
 }
-
-use crate::node::tip_broadcast::{TipApply, TipBroadcaster};
 
 /// Map dugite-primitives `RedeemerTag` → `dugite_rpc::RedeemerPurpose`.
 fn map_redeemer_tag(
@@ -265,6 +258,15 @@ impl NodeRpcAdapter {
     }
 }
 
+/// Read the ChainDB for a client; `what` names the thing read, for the error.
+fn visible<T>(
+    db: &ChainDB,
+    what: &str,
+    read: impl FnOnce(&ChainDB) -> Result<T, ChainDBError>,
+) -> Result<T, RpcError> {
+    read(db).map_err(|e| RpcError::Internal(format!("cannot read {what}: {e}")))
+}
+
 /// The transaction `hash` as it can be submitted, if the stored block `cbor` puts it on the chain:
 /// in its own body, or in the endorser block that it certifies.
 pub(crate) fn tx_in_block(db: &ChainDB, cbor: Vec<u8>, hash: &TransactionHash) -> Option<RawTx> {
@@ -319,62 +321,55 @@ async fn evaluating<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
 impl LedgerContext for NodeRpcAdapter {
     async fn tip(&self) -> Result<TipInfo, RpcError> {
         let db = self.chain_db.read().await;
-        let (slot, hash, block_no) = match db.get_tip_info() {
-            Some(t) => t,
-            None => return Err(RpcError::NotFound("chain tip not available".into())),
-        };
+        let tip = db.visible_tip_info();
+        let hash = tip.point.hash().filter(|_| !tip.point.denotes_origin());
+        let hash = hash.ok_or_else(|| RpcError::NotFound("chain tip not available".into()))?;
         // Look up the actual block to recover the era. Minor cost
         // (one minimal decode); the tip is queried often but blocks
         // are bounded ~72 KB and the decode is microseconds.
-        let cbor = db
-            .get_block(&hash)
-            .map_err(|e| RpcError::Internal(format!("chain_db get_block: {e}")))?
-            .ok_or_else(|| {
-                RpcError::Internal("tip block missing from ChainDB after get_tip".into())
-            })?;
+        let cbor = visible(&db, "the tip", |db| db.visible_block(hash))?
+            .ok_or_else(|| RpcError::Internal("the tip's block is missing".into()))?;
         let raw = Self::raw_block_from_cbor(&db, cbor)?;
         Ok(TipInfo {
-            slot: slot.0,
+            slot: raw.slot,
             hash: raw.hash,
-            block_number: block_no.0,
+            block_number: tip.block_number.0,
             era: raw.era,
         })
     }
 
     async fn block_by_hash(&self, hash: &Hash32) -> Result<Option<RawBlock>, RpcError> {
         let db = self.chain_db.read().await;
-        let Some(cbor) = db
-            .get_block(hash)
-            .map_err(|e| RpcError::Internal(format!("chain_db get_block: {e}")))?
-        else {
-            return Ok(None);
-        };
-        Self::raw_block_from_cbor(&db, cbor).map(Some)
+        let cbor = visible(&db, "a block", |db| db.visible_block(hash))?;
+        cbor.map(|cbor| Self::raw_block_from_cbor(&db, cbor))
+            .transpose()
+    }
+
+    async fn announced_block(&self, hash: &Hash32) -> Result<Option<RawBlock>, RpcError> {
+        let db = self.chain_db.read().await;
+        let cbor = visible(&db, "an announced block", |db| db.get_block(hash))?;
+        cbor.map(|cbor| Self::raw_block_from_cbor(&db, cbor))
+            .transpose()
     }
 
     async fn block_at_slot(&self, slot: u64) -> Result<Option<RawBlock>, RpcError> {
         let db = self.chain_db.read().await;
-        let Some((s, _h, cbor)) = db
-            .get_block_at_or_after_slot(SlotNo(slot))
-            .map_err(|e| RpcError::Internal(format!("chain_db get_block_at_or_after_slot: {e}")))?
-        else {
-            return Ok(None);
-        };
-        if s.0 != slot {
-            return Ok(None);
-        }
-        Self::raw_block_from_cbor(&db, cbor).map(Some)
+        let block = visible(&db, "a slot", |db| db.visible_at_or_after(SlotNo(slot)))?;
+        block
+            .filter(|(at, _, _)| at.0 == slot)
+            .map(|(_, _, cbor)| Self::raw_block_from_cbor(&db, cbor))
+            .transpose()
     }
 
     async fn block_after(&self, slot: u64) -> Result<Option<RawBlock>, RpcError> {
-        let db = self.chain_db.read().await;
-        let Some((_s, _h, cbor)) = db
-            .get_next_block_after_slot(SlotNo(slot))
-            .map_err(|e| RpcError::Internal(format!("chain_db get_next_block_after_slot: {e}")))?
-        else {
+        let Some(slot) = slot.checked_add(1) else {
             return Ok(None);
         };
-        Self::raw_block_from_cbor(&db, cbor).map(Some)
+        let db = self.chain_db.read().await;
+        let block = visible(&db, "a slot", |db| db.visible_at_or_after(SlotNo(slot)))?;
+        block
+            .map(|(_, _, cbor)| Self::raw_block_from_cbor(&db, cbor))
+            .transpose()
     }
 
     async fn intersect(&self, points: &[Point]) -> Result<Option<Point>, RpcError> {
@@ -388,16 +383,9 @@ impl LedgerContext for NodeRpcAdapter {
             match point {
                 Point::Origin => return Ok(Some(Point::Origin)),
                 Point::Specific(slot, hash) => {
-                    if let Some(cbor) = db
-                        .get_block(hash)
-                        .map_err(|e| RpcError::Internal(format!("chain_db get_block: {e}")))?
-                    {
-                        // Verify slot matches as a sanity check.
-                        if let Ok(decoded) = decode_block_minimal(&cbor) {
-                            if decoded.header.slot == *slot {
-                                return Ok(Some(point.clone()));
-                            }
-                        }
+                    let at = visible(&db, "a point", |db| db.visible_slot_of(hash))?;
+                    if at == Some(*slot) {
+                        return Ok(Some(point.clone()));
                     }
                 }
             }
@@ -412,12 +400,18 @@ impl LedgerContext for NodeRpcAdapter {
         limit: usize,
     ) -> Result<Vec<RawBlock>, RpcError> {
         let db = self.chain_db.read().await;
-        let cbors = db
-            .get_blocks_in_slot_range(SlotNo(from_slot), SlotNo(to_slot))
-            .map_err(|e| RpcError::Internal(format!("chain_db blocks_range: {e}")))?;
-        let mut out = Vec::with_capacity(cbors.len().min(limit));
-        for cbor in cbors.into_iter().take(limit) {
+        let mut out = Vec::new();
+        let mut next = visible(&db, "a range", |db| {
+            db.visible_at_or_after(SlotNo(from_slot))
+        })?;
+        while let Some((slot, hash, cbor)) = next {
+            if slot.0 > to_slot || out.len() == limit {
+                break;
+            }
             out.push(Self::raw_block_from_cbor(&db, cbor)?);
+            next = visible(&db, "a range", |db| {
+                db.next_visible(&Point::Specific(slot, hash))
+            })?;
         }
         Ok(out)
     }
@@ -741,42 +735,34 @@ impl LedgerContext for NodeRpcAdapter {
         //    (separate feature; tracked in the docs/Limitations section).
         const TX_BY_HASH_BLOCK_WINDOW: u64 = 2_160; // ~12 h on mainnet
         let db = self.chain_db.read().await;
-        let Some((tip_slot, _, _)) = db.get_tip_info() else {
+        let Some(tip_slot) = db.visible_tip().slot() else {
             return Ok(None);
         };
         let from = tip_slot.0.saturating_sub(TX_BY_HASH_BLOCK_WINDOW * 20);
-        let blocks = db
-            .get_blocks_in_slot_range(SlotNo(from), tip_slot)
-            .map_err(|e| RpcError::Internal(format!("blocks_in_slot_range: {e}")))?;
-        for cbor in blocks {
+        let mut next = visible(&db, "a range", |db| db.visible_at_or_after(SlotNo(from)))?;
+        while let Some((slot, block, cbor)) = next {
             if let Some(tx) = tx_in_block(&db, cbor, hash) {
                 return Ok(Some(tx));
             }
+            next = visible(&db, "a range", |db| {
+                db.next_visible(&Point::Specific(slot, block))
+            })?;
         }
         Ok(None)
     }
 
     async fn ledger_state(&self) -> Result<dugite_rpc::LedgerStateView, RpcError> {
+        // All of it from the ledger under one lock: the selected chain can end elsewhere.
         let ledger = self.ledger_state.read().await;
-        let slot = ledger.current_slot().map(|s| s.0).unwrap_or(0);
+        let tip = &ledger.tip;
+        let Point::Specific(SlotNo(slot), hash) = tip.point else {
+            let why = "ledger_state: the ledger has no block yet".into();
+            return Err(RpcError::NotFound(why));
+        };
+        let block_number = tip.block_number.0;
         let epoch = ledger.epoch_of_slot(slot);
-        let first_slot = ledger.first_slot_of_epoch(epoch);
-        let slot_in_epoch = slot.saturating_sub(first_slot);
-        let block_no = ledger.current_block_number().0;
-        drop(ledger);
-        let db = self.chain_db.read().await;
-        let (_, hash, _) = db
-            .get_tip_info()
-            .ok_or_else(|| RpcError::NotFound("ledger_state: chain tip unavailable".into()))?;
-        let mut hash_arr = [0u8; 32];
-        hash_arr.copy_from_slice(hash.as_ref());
-        let pv = self
-            .ledger_state
-            .read()
-            .await
-            .epochs
-            .protocol_params
-            .protocol_version_major;
+        let slot_in_epoch = slot.saturating_sub(ledger.first_slot_of_epoch(epoch));
+        let pv = ledger.epochs.protocol_params.protocol_version_major;
         let era = dugite_primitives::block::ProtocolVersion {
             major: pv,
             minor: 0,
@@ -785,8 +771,8 @@ impl LedgerContext for NodeRpcAdapter {
         Ok(dugite_rpc::LedgerStateView {
             tip: TipInfo {
                 slot,
-                hash: hash_arr,
-                block_number: block_no,
+                hash: *hash.as_bytes(),
+                block_number,
                 era,
             },
             epoch,
@@ -813,45 +799,63 @@ impl LedgerContext for NodeRpcAdapter {
     }
 }
 
-/// Spawns a forwarder task that subscribes to the node-side
-/// [`TipBroadcaster`] and republishes payload-shaped events into the
-/// RPC-side [`TipPublisher`]. Exits cleanly when `shutdown_rx` fires
-/// (true) or when the upstream broadcaster has no more senders.
+/// Publish what happens to the visible chain from now on, in order, to the RPC streams: a
+/// follower as each peer is one, so a stream is told of nothing that peers are not. Ends with
+/// the shutdown, or when a visible block cannot be read. The streams end with it, instead of
+/// getting a chain with a hole.
 pub fn spawn_tip_forwarder(
-    broadcaster: Arc<TipBroadcaster>,
+    chain_db: Arc<SharedChainDb>,
     publisher: TipPublisher,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let mut apply_rx = broadcaster.subscribe_apply();
-    let mut rollback_rx = broadcaster.subscribe_rollback();
     tokio::spawn(async move {
+        let mut follower = {
+            let db = chain_db.read().await;
+            let mut follower = db.followers().follow_within();
+            let tip = db.visible_tip();
+            // The tip is on the chain. The instruction to go there is for this follower only.
+            let there = db.follow_from(&mut follower, &tip);
+            let there =
+                there.and_then(|there| Ok(there && db.instruction(&mut follower)?.is_some()));
+            if !matches!(there, Ok(true)) {
+                tracing::error!(%tip, ?there, "gRPC tip feed: cannot follow the chain from its tip");
+                return;
+            }
+            follower
+        };
+        let mut changes = follower.changes();
         loop {
+            changes.borrow_and_update();
+            loop {
+                let next = chain_db.read().await.instruction(&mut follower);
+                match next {
+                    Ok(None) => break,
+                    Ok(Some(ChainUpdate::RollBack(to))) => {
+                        publisher.announce_rollback(rolled_back(&to))
+                    }
+                    Ok(Some(ChainUpdate::AddBlock(block))) => match tip_of(&block) {
+                        Ok(tip) => publisher.announce_apply(tip),
+                        Err(e) => {
+                            tracing::error!(error = %e, "gRPC tip feed: a block of our chain does not decode");
+                            return;
+                        }
+                    },
+                    Err(e) => {
+                        tracing::error!(error = %e, "gRPC tip feed: cannot read the next block of our chain");
+                        return;
+                    }
+                }
+            }
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         debug!("dugite-rpc tip forwarder: shutdown signalled, exiting");
-                        break;
+                        return;
                     }
                 }
-                apply = apply_rx.recv() => {
-                    match apply {
-                        Ok(ev) => publisher.announce_apply(map_apply(ev)),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(lagged = n, "dugite-rpc tip forwarder lagged on apply broadcast");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                rollback = rollback_rx.recv() => {
-                    match rollback {
-                        Ok(ev) => publisher.announce_rollback(TipRollback {
-                            slot: ev.slot,
-                            hash: ev.hash,
-                        }),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            tracing::warn!(lagged = n, "dugite-rpc tip forwarder lagged on rollback broadcast");
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        return;
                     }
                 }
             }
@@ -859,21 +863,28 @@ pub fn spawn_tip_forwarder(
     })
 }
 
-fn map_apply(ev: TipApply) -> TipInfo {
-    TipInfo {
-        slot: ev.slot,
-        hash: ev.hash,
-        block_number: ev.block_number,
-        era: ev.era,
+fn rolled_back(to: &Point) -> TipRollback {
+    TipRollback {
+        slot: to.slot().map_or(0, |slot| slot.0),
+        hash: to.hash().map_or([0; 32], |hash| *hash.as_bytes()),
     }
+}
+
+fn tip_of((slot, hash, cbor): &StoredBlock) -> Result<TipInfo, String> {
+    let block = dugite_serialization::decode::decode_block_minimal(cbor);
+    let block = block.map_err(|e| e.to_string())?;
+    Ok(TipInfo {
+        slot: slot.0,
+        hash: *hash.as_bytes(),
+        block_number: block.header.block_number.0,
+        era: block.era,
+    })
 }
 
 /// Builds a fresh [`TipFeed`] suitable for handing to
 /// [`dugite_rpc::RpcServer::start`]. Returns the feed + its publisher.
 pub fn build_tip_feed() -> (TipFeed, TipPublisher) {
-    let feed = TipFeed::new();
-    let publisher = feed.publisher();
-    (feed, publisher)
+    TipFeed::new()
 }
 
 /// The cost models `eval_tx` hands the evaluator: the LEDGER's, as admission does

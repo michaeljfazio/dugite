@@ -48,7 +48,7 @@ use crate::map::block::{any_chain_block, block_ref_from_raw, block_ref_from_tip}
 use crate::map::message_names;
 use crate::masking;
 use crate::proto::{v1alpha, v1beta};
-use crate::tip_feed::TipRollback;
+use crate::tip_feed::{feed_has_ended, TipEvent};
 use tokio::sync::broadcast;
 
 const SERVICE_LABEL: &str = "sync";
@@ -162,7 +162,7 @@ async fn resolve_apply_block(
     let mut arr = [0u8; 32];
     arr.copy_from_slice(&tip.hash);
     let h = Hash32::from_bytes(arr);
-    match ctx.block_by_hash(&h).await {
+    match ctx.announced_block(&h).await {
         Ok(Some(raw)) => {
             let parsed = parse_block(&raw);
             any_chain_block(&raw, parsed.as_ref())
@@ -183,7 +183,7 @@ async fn resolve_apply_block(
                 slot = tip.slot,
                 hash = %hex::encode(tip.hash),
                 error = ?e,
-                "FollowTip: block_by_hash failed; emitting envelope without native_bytes"
+                "FollowTip: announced_block failed; emitting envelope without native_bytes"
             );
             v1beta::sync::AnyChainBlock {
                 native_bytes: Vec::new(),
@@ -212,8 +212,7 @@ async fn spawn_follow_tip_stream_beta(
     buffer: usize,
     intersection: Option<Point>,
     mask: Vec<String>,
-    mut apply_rx: broadcast::Receiver<TipInfo>,
-    mut rollback_rx: broadcast::Receiver<TipRollback>,
+    mut events: broadcast::Receiver<TipEvent>,
 ) -> mpsc::Receiver<Result<v1beta::sync::FollowTipResponse, Status>> {
     let (tx, rx) = mpsc::channel(buffer);
     if let Some(point) = intersection {
@@ -237,64 +236,57 @@ async fn spawn_follow_tip_stream_beta(
     }
     tokio::spawn(async move {
         loop {
-            tokio::select! {
-                applied = apply_rx.recv() => {
-                    match applied {
-                        Ok(tip) => {
-                            let envelope = resolve_apply_block(&ctx, &tip).await;
-                            let resp = v1beta::sync::FollowTipResponse {
-                                action: Some(v1beta::sync::follow_tip_response::Action::Apply(envelope)),
-                                tip: Some(v1beta::sync::BlockRef {
-                                    slot: tip.slot,
-                                    hash: tip.hash.to_vec(),
-                                    height: tip.block_number,
-                                    timestamp: 0,
-                                }),
-                            };
-                            let masked = masking::apply(&mask, resp, message_names::FOLLOW_TIP_RESPONSE);
-                            if send_masked(&tx, masked).await {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            dugite_network::log_for_peer!(
-                                WARN,
-                                stranger = true,
-                                lagged = n,
-                                "FollowTip: apply broadcast lagged; client may have missed blocks"
-                            );
-                            let _ = tx
-                                .send(Err(Status::resource_exhausted(format!(
-                                    "subscriber lagged by {n} apply events; reconnect and resync"
-                                ))))
-                                .await;
-                            break;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
+            match events.recv().await {
+                Ok(TipEvent::Apply(tip)) => {
+                    let envelope = resolve_apply_block(&ctx, &tip).await;
+                    let resp = v1beta::sync::FollowTipResponse {
+                        action: Some(v1beta::sync::follow_tip_response::Action::Apply(envelope)),
+                        tip: Some(v1beta::sync::BlockRef {
+                            slot: tip.slot,
+                            hash: tip.hash.to_vec(),
+                            height: tip.block_number,
+                            timestamp: 0,
+                        }),
+                    };
+                    let masked = masking::apply(&mask, resp, message_names::FOLLOW_TIP_RESPONSE);
+                    if send_masked(&tx, masked).await {
+                        break;
                     }
                 }
-                rb = rollback_rx.recv() => {
-                    match rb {
-                        Ok(ev) => {
-                            let resp = v1beta::sync::FollowTipResponse {
-                                action: Some(v1beta::sync::follow_tip_response::Action::Reset(
-                                    v1beta::sync::BlockRef {
-                                        slot: ev.slot,
-                                        hash: ev.hash.to_vec(),
-                                        height: 0,
-                                        timestamp: 0,
-                                    },
-                                )),
-                                tip: None,
-                            };
-                            let masked = masking::apply(&mask, resp, message_names::FOLLOW_TIP_RESPONSE);
-                            if send_masked(&tx, masked).await {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => break,
-                        Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Ok(TipEvent::Rollback(ev)) => {
+                    let resp = v1beta::sync::FollowTipResponse {
+                        action: Some(v1beta::sync::follow_tip_response::Action::Reset(
+                            v1beta::sync::BlockRef {
+                                slot: ev.slot,
+                                hash: ev.hash.to_vec(),
+                                height: 0,
+                                timestamp: 0,
+                            },
+                        )),
+                        tip: None,
+                    };
+                    let masked = masking::apply(&mask, resp, message_names::FOLLOW_TIP_RESPONSE);
+                    if send_masked(&tx, masked).await {
+                        break;
                     }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    dugite_network::log_for_peer!(
+                        WARN,
+                        stranger = true,
+                        lagged = n,
+                        "FollowTip: the client is too slow for the chain; ending its stream"
+                    );
+                    let _ = tx
+                        .send(Err(Status::resource_exhausted(format!(
+                            "subscriber lagged by {n} events; reconnect and resync"
+                        ))))
+                        .await;
+                    break;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    let _ = tx.send(Err(feed_has_ended())).await;
+                    break;
                 }
             }
         }
@@ -417,8 +409,7 @@ impl v1alpha::sync::sync_service_server::SyncService for SyncSvcAlpha {
             .map(|r| (r.hash, r.slot))
             .collect();
 
-        let apply_rx = self.state.tip_feed.subscribe_apply();
-        let rollback_rx = self.state.tip_feed.subscribe_rollback();
+        let events = self.state.tip_feed.subscribe();
         let intersection = intersect_impl(&self.state.context, &intersection_refs)
             .await
             .map_err(Status::from)?;
@@ -428,8 +419,7 @@ impl v1alpha::sync::sync_service_server::SyncService for SyncSvcAlpha {
             self.state.config.stream_buffer,
             intersection,
             mask,
-            apply_rx,
-            rollback_rx,
+            events,
         )
         .await;
 
@@ -575,8 +565,7 @@ impl v1beta::sync::sync_service_server::SyncService for SyncSvcBeta {
             .map(|r| (r.hash, r.slot))
             .collect();
 
-        let apply_rx = self.state.tip_feed.subscribe_apply();
-        let rollback_rx = self.state.tip_feed.subscribe_rollback();
+        let events = self.state.tip_feed.subscribe();
         let intersection = intersect_impl(&self.state.context, &intersection_refs)
             .await
             .map_err(Status::from)?;
@@ -586,8 +575,7 @@ impl v1beta::sync::sync_service_server::SyncService for SyncSvcBeta {
             self.state.config.stream_buffer,
             intersection,
             mask,
-            apply_rx,
-            rollback_rx,
+            events,
         )
         .await;
 

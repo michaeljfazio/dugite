@@ -440,20 +440,6 @@ impl Node {
                 dropped: dropped.iter().map(|h| *h.as_bytes()).collect(),
             });
         }
-        self.announce_tip_reset(point);
-    }
-
-    /// Tell the tip feed (RPC `FollowTip`) that the chain goes on from `point`.
-    ///
-    /// The feed names applied blocks only, so a client may never have heard of the
-    /// blocks that were dropped. The reset is right for it all the same: either
-    /// `point` is the last block it was sent, or the blocks it was sent after
-    /// `point` are off the chain, and are sent again if they come back.
-    fn announce_tip_reset(&self, point: &Point) {
-        if let Some(ref tb) = self.tip_broadcaster {
-            let (slot, hash) = wire_point(point);
-            tb.announce_rollback(crate::node::tip_broadcast::TipRollback { slot, hash });
-        }
     }
 
     /// Roll back LEDGER state to the rollback point.
@@ -1559,14 +1545,6 @@ impl Node {
         if judge_pool {
             self.judge_pool_after_rollback().await;
         }
-
-        // 4. The tip feed follows the ledger. ChainSync followers follow the store,
-        //    which the caller has changed already: a cut announced itself, and after
-        //    a switch each follower finds its place when the first block is announced
-        //    (the LedgerSeq fast path above tells them nothing either). To roll them
-        //    back here would move followers of the current chain for a fork that may
-        //    yet be refused.
-        self.announce_tip_reset(rollback_point);
 
         true
     }

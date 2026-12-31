@@ -48,4 +48,4 @@ pub use error::RpcError;
 pub use mempool_feed::{MempoolEvent, MempoolFeed, MempoolRemoveReason};
 pub use metrics::{noop_metrics, NoopMetrics, RpcMetricsSink, SharedMetrics};
 pub use server::{RpcServer, RpcServerHandle};
-pub use tip_feed::{TipFeed, TipPublisher, TipRollback};
+pub use tip_feed::{TipEvent, TipFeed, TipPublisher, TipRollback};

@@ -70,14 +70,14 @@ use tonic::{Request, Response, Status};
 use tracing::warn;
 
 use super::{mask_paths, send_masked, ServiceState};
-use crate::context::{LedgerContext, TipInfo};
+use crate::context::LedgerContext;
 use crate::map::block::any_chain_block_watch;
 use crate::map::message_names;
 use crate::map::patterns::{matches_tx_predicate, tx_predicate_has_unsupported_leaf};
 use crate::map::tx::tx_to_proto;
 use crate::masking;
 use crate::proto::{v1alpha, v1beta};
-use crate::tip_feed::TipRollback;
+use crate::tip_feed::{feed_has_ended, TipEvent};
 
 const SERVICE_LABEL: &str = "watch";
 
@@ -128,7 +128,7 @@ async fn resolve_matches(
     predicate: Option<&v1beta::watch::TxPredicate>,
 ) -> Option<(v1beta::watch::AnyChainBlock, Vec<v1beta::cardano::Tx>)> {
     let hash32 = Hash32::from_bytes(hash);
-    let raw = match ctx.block_by_hash(&hash32).await {
+    let raw = match ctx.announced_block(&hash32).await {
         Ok(Some(raw)) => raw,
         Ok(None) => {
             warn!(
@@ -143,7 +143,7 @@ async fn resolve_matches(
                 slot,
                 hash = %hex::encode(hash),
                 error = ?e,
-                "WatchTx: block_by_hash failed; skipping event"
+                "WatchTx: announced_block failed; skipping event"
             );
             return None;
         }
@@ -180,152 +180,133 @@ async fn spawn_watch_tx_stream_beta(
     buffer: usize,
     predicate: Option<v1beta::watch::TxPredicate>,
     mask: Vec<String>,
-    mut apply_rx: broadcast::Receiver<TipInfo>,
-    mut rollback_rx: broadcast::Receiver<TipRollback>,
+    mut events: broadcast::Receiver<TipEvent>,
 ) -> mpsc::Receiver<Result<v1beta::watch::WatchTxResponse, Status>> {
     let (tx, rx) = mpsc::channel(buffer);
     tokio::spawn(async move {
         let mut history: VecDeque<HistoryEntry> = VecDeque::new();
         let mut history_truncated = false;
         loop {
-            tokio::select! {
-                applied = apply_rx.recv() => {
-                    match applied {
-                        Ok(tip) => {
-                            let Some((block, matches)) =
-                                resolve_matches(&ctx, tip.slot, tip.hash, predicate.as_ref()).await
-                            else {
-                                continue;
+            match events.recv().await {
+                Ok(TipEvent::Apply(tip)) => {
+                    let Some((block, matches)) =
+                        resolve_matches(&ctx, tip.slot, tip.hash, predicate.as_ref()).await
+                    else {
+                        continue;
+                    };
+                    if matches.is_empty() {
+                        // `watch.proto`'s BlockRef has no `timestamp`
+                        // field (unlike sync.proto's), so this can't
+                        // reuse `block_ref_from_tip`.
+                        let resp = v1beta::watch::WatchTxResponse {
+                            action: Some(v1beta::watch::watch_tx_response::Action::Idle(
+                                v1beta::watch::BlockRef {
+                                    slot: tip.slot,
+                                    hash: tip.hash.to_vec(),
+                                    height: tip.block_number,
+                                },
+                            )),
+                        };
+                        let masked =
+                            masking::apply(&mask, resp, message_names::WATCH_TX_RESPONSE_BETA);
+                        if send_masked(&tx, masked).await {
+                            return;
+                        }
+                    } else {
+                        for m in matches {
+                            let item = v1beta::watch::AnyChainTx {
+                                chain: Some(v1beta::watch::any_chain_tx::Chain::Cardano(m)),
+                                block: Some(block.clone()),
                             };
-                            if matches.is_empty() {
-                                // `watch.proto`'s BlockRef has no `timestamp`
-                                // field (unlike sync.proto's), so this can't
-                                // reuse `block_ref_from_tip`.
-                                let resp = v1beta::watch::WatchTxResponse {
-                                    action: Some(v1beta::watch::watch_tx_response::Action::Idle(
-                                        v1beta::watch::BlockRef {
-                                            slot: tip.slot,
-                                            hash: tip.hash.to_vec(),
-                                            height: tip.block_number,
-                                        },
-                                    )),
-                                };
-                                let masked =
-                                    masking::apply(&mask, resp, message_names::WATCH_TX_RESPONSE_BETA);
-                                if send_masked(&tx, masked).await {
-                                    return;
-                                }
-                            } else {
-                                for m in matches {
-                                    let item = v1beta::watch::AnyChainTx {
-                                        chain: Some(v1beta::watch::any_chain_tx::Chain::Cardano(m)),
-                                        block: Some(block.clone()),
-                                    };
-                                    let resp = v1beta::watch::WatchTxResponse {
-                                        action: Some(v1beta::watch::watch_tx_response::Action::Apply(item)),
-                                    };
-                                    let masked = masking::apply(
-                                        &mask,
-                                        resp,
-                                        message_names::WATCH_TX_RESPONSE_BETA,
-                                    );
-                                    if send_masked(&tx, masked).await {
-                                        return;
-                                    }
-                                }
-                            }
-                            history.push_back(HistoryEntry { slot: tip.slot, hash: tip.hash });
-                            if history.len() > HISTORY_CAP {
-                                history.pop_front();
-                                history_truncated = true;
+                            let resp = v1beta::watch::WatchTxResponse {
+                                action: Some(v1beta::watch::watch_tx_response::Action::Apply(item)),
+                            };
+                            let masked =
+                                masking::apply(&mask, resp, message_names::WATCH_TX_RESPONSE_BETA);
+                            if send_masked(&tx, masked).await {
+                                return;
                             }
                         }
-                        Err(broadcast::error::RecvError::Lagged(n)) => {
-                            dugite_network::log_for_peer!(
-                                WARN,
-                                stranger = true,
-                                lagged = n,
-                                "WatchTx: apply broadcast lagged; client may have missed blocks"
-                            );
+                    }
+                    history.push_back(HistoryEntry {
+                        slot: tip.slot,
+                        hash: tip.hash,
+                    });
+                    if history.len() > HISTORY_CAP {
+                        history.pop_front();
+                        history_truncated = true;
+                    }
+                }
+                Ok(TipEvent::Rollback(ev)) => {
+                    let oldest_retained_slot = history.front().map(|e| e.slot);
+                    if rollback_has_coverage_gap(history_truncated, oldest_retained_slot, ev.slot) {
+                        let _ = tx
+                            .send(Err(Status::data_loss(format!(
+                                "WatchTx: rollback to slot {} needs to undo applied txs \
+                                 this subscriber's retained history (cap={HISTORY_CAP} \
+                                 blocks) has already evicted; reconnect and resync from \
+                                 the new tip",
+                                ev.slot
+                            ))))
+                            .await;
+                        return;
+                    }
+                    while history.back().is_some_and(|e| e.slot > ev.slot) {
+                        let entry = history.pop_back().expect("checked Some above");
+                        let Some((block, matches)) =
+                            resolve_matches(&ctx, entry.slot, entry.hash, predicate.as_ref()).await
+                        else {
+                            // We told the client about this block's
+                            // matching txs as `apply`; we can no
+                            // longer resolve it to prove they've
+                            // been undone (e.g. ChainDB's retention
+                            // window elapsed before this rollback
+                            // arrived). Fail loud rather than
+                            // silently drop the rest of the undo
+                            // sequence — the #1004 failure mode of
+                            // a stream that looks correct and isn't.
                             let _ = tx
-                                .send(Err(Status::resource_exhausted(format!(
-                                    "subscriber lagged by {n} apply events; reconnect and resync"
+                                .send(Err(Status::data_loss(format!(
+                                    "WatchTx: rolled-back block at slot {} could not be \
+                                     re-resolved for undo; reconnect and resync",
+                                    entry.slot
                                 ))))
                                 .await;
                             return;
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return,
-                    }
-                }
-                rb = rollback_rx.recv() => {
-                    match rb {
-                        Ok(ev) => {
-                            let oldest_retained_slot = history.front().map(|e| e.slot);
-                            if rollback_has_coverage_gap(history_truncated, oldest_retained_slot, ev.slot) {
-                                let _ = tx
-                                    .send(Err(Status::data_loss(format!(
-                                        "WatchTx: rollback to slot {} needs to undo applied txs \
-                                         this subscriber's retained history (cap={HISTORY_CAP} \
-                                         blocks) has already evicted; reconnect and resync from \
-                                         the new tip",
-                                        ev.slot
-                                    ))))
-                                    .await;
+                        };
+                        for m in matches.into_iter().rev() {
+                            let item = v1beta::watch::AnyChainTx {
+                                chain: Some(v1beta::watch::any_chain_tx::Chain::Cardano(m)),
+                                block: Some(block.clone()),
+                            };
+                            let resp = v1beta::watch::WatchTxResponse {
+                                action: Some(v1beta::watch::watch_tx_response::Action::Undo(item)),
+                            };
+                            let masked =
+                                masking::apply(&mask, resp, message_names::WATCH_TX_RESPONSE_BETA);
+                            if send_masked(&tx, masked).await {
                                 return;
                             }
-                            while history.back().is_some_and(|e| e.slot > ev.slot) {
-                                let entry = history.pop_back().expect("checked Some above");
-                                let Some((block, matches)) =
-                                    resolve_matches(&ctx, entry.slot, entry.hash, predicate.as_ref())
-                                        .await
-                                else {
-                                    // We told the client about this block's
-                                    // matching txs as `apply`; we can no
-                                    // longer resolve it to prove they've
-                                    // been undone (e.g. ChainDB's retention
-                                    // window elapsed before this rollback
-                                    // arrived). Fail loud rather than
-                                    // silently drop the rest of the undo
-                                    // sequence — the #1004 failure mode of
-                                    // a stream that looks correct and isn't.
-                                    let _ = tx
-                                        .send(Err(Status::data_loss(format!(
-                                            "WatchTx: rolled-back block at slot {} could not be \
-                                             re-resolved for undo; reconnect and resync",
-                                            entry.slot
-                                        ))))
-                                        .await;
-                                    return;
-                                };
-                                for m in matches.into_iter().rev() {
-                                    let item = v1beta::watch::AnyChainTx {
-                                        chain: Some(v1beta::watch::any_chain_tx::Chain::Cardano(m)),
-                                        block: Some(block.clone()),
-                                    };
-                                    let resp = v1beta::watch::WatchTxResponse {
-                                        action: Some(v1beta::watch::watch_tx_response::Action::Undo(item)),
-                                    };
-                                    let masked = masking::apply(
-                                        &mask,
-                                        resp,
-                                        message_names::WATCH_TX_RESPONSE_BETA,
-                                    );
-                                    if send_masked(&tx, masked).await {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Closed) => return,
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // Best-effort, matching FollowTip: a missed
-                            // rollback notification means our history may
-                            // now disagree with the client's, but the next
-                            // apply/rollback still moves both forward
-                            // correctly — no different from a ChainSync
-                            // client tolerating the same gap.
                         }
                     }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    dugite_network::log_for_peer!(
+                        WARN,
+                        stranger = true,
+                        lagged = n,
+                        "WatchTx: the client is too slow for the chain; ending its stream"
+                    );
+                    let _ = tx
+                        .send(Err(Status::resource_exhausted(format!(
+                            "subscriber lagged by {n} events; reconnect and resync"
+                        ))))
+                        .await;
+                    return;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    let _ = tx.send(Err(feed_has_ended())).await;
+                    return;
                 }
             }
         }
@@ -459,15 +440,13 @@ impl v1alpha::watch::watch_service_server::WatchService for WatchSvcAlpha {
                  implemented; resubmit without those fields set",
             ));
         }
-        let apply_rx = self.state.tip_feed.subscribe_apply();
-        let rollback_rx = self.state.tip_feed.subscribe_rollback();
+        let events = self.state.tip_feed.subscribe();
         let mut beta_rx = spawn_watch_tx_stream_beta(
             self.state.context.clone(),
             self.state.config.stream_buffer,
             predicate_beta,
             mask,
-            apply_rx,
-            rollback_rx,
+            events,
         )
         .await;
 
@@ -516,15 +495,13 @@ impl v1beta::watch::watch_service_server::WatchService for WatchSvcBeta {
                  implemented; resubmit without those fields set",
             ));
         }
-        let apply_rx = self.state.tip_feed.subscribe_apply();
-        let rollback_rx = self.state.tip_feed.subscribe_rollback();
+        let events = self.state.tip_feed.subscribe();
         let rx = spawn_watch_tx_stream_beta(
             self.state.context.clone(),
             self.state.config.stream_buffer,
             predicate_beta,
             mask,
-            apply_rx,
-            rollback_rx,
+            events,
         )
         .await;
         Ok(Response::new(ReceiverStream::new(rx)))

@@ -23,7 +23,7 @@ use dugite_primitives::transaction::TransactionInput;
 use dugite_rpc::context::{EraHistoryView, GenesisView, ParamsView};
 use dugite_rpc::{
     noop_metrics, LedgerContext, MempoolFeed, RawBlock, RawTx, RpcConfig, RpcError, RpcServer,
-    SubmitOutcome, TipFeed, TipInfo, UtxoSnapshot,
+    SubmitOutcome, TipFeed, TipInfo, TipPublisher, UtxoSnapshot,
 };
 use tokio::sync::watch;
 use tonic::transport::Channel;
@@ -125,6 +125,8 @@ pub struct TestServer {
     pub addr: std::net::SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     pub join: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
+    /// As in a node: without it every stream ends.
+    _publisher: TipPublisher,
 }
 
 impl TestServer {
@@ -147,7 +149,7 @@ impl TestServer {
             port: 0,
             ..config
         };
-        let tip_feed = TipFeed::new();
+        let (tip_feed, publisher) = TipFeed::new();
         // The MempoolFeed needs a broadcast::Sender — a stand-alone
         // mempool gives us one without dragging in Node setup.
         let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
@@ -169,6 +171,7 @@ impl TestServer {
             addr: handle.local_addr,
             shutdown_tx,
             join: handle.join,
+            _publisher: publisher,
         })
     }
 

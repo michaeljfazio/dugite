@@ -1,103 +1,85 @@
-//! Tip-event broadcaster owned by the RPC server.
+//! What happens to the chain, in order, for the streams of the RPC server.
 //!
-//! Mirrors the shape of `node::tip_broadcast::TipBroadcaster` (M0.1) but
-//! lives in this crate so service code can subscribe without a
-//! `dugite-node` dependency. The host (`NodeRpcAdapter`) bridges the two:
-//! a shim task subscribes to the node-side broadcaster and republishes
-//! into the dugite-rpc-side broadcaster, mapping payload types in the
-//! process.
+//! The host publishes, a stream subscribes. There is ONE channel: with one for the blocks and
+//! another for the roll backs a stream cannot tell which came first, and it could apply a block
+//! of the new chain before it undoes those of the old one.
 //!
-//! Capacities mirror the node-side defaults so back-pressure semantics
-//! match: a service stream that lags by more than `cap_apply` events
-//! receives `RecvError::Lagged` and the surrounding service handler is
-//! expected to drop the client with `Status::resource_exhausted`.
+//! A stream that lags by more than the capacity gets `RecvError::Lagged` and must end with
+//! `Status::resource_exhausted`: what it missed can be a roll back.
+//!
+//! When the host's half is gone, because the node stops or cannot read its chain, a stream gets
+//! `RecvError::Closed`, a new one at once, and must end with [`feed_has_ended`]. Without that it
+//! would look like one of a chain on which nothing happens.
 
 use tokio::sync::broadcast;
+use tonic::Status;
 
 use crate::context::TipInfo;
 
-/// Default capacity for the apply channel — matches node-side
-/// `tip_broadcast::TIP_APPLY_CAP` so the back-pressure point is consistent
-/// across the publish hop.
-pub const DEFAULT_TIP_APPLY_CAP: usize = 1024;
+/// How many events a stream can be behind.
+pub const DEFAULT_TIP_EVENTS_CAP: usize = 1024;
 
-/// Default capacity for the rollback channel — matches node-side
-/// `tip_broadcast::TIP_ROLLBACK_CAP`.
-pub const DEFAULT_TIP_ROLLBACK_CAP: usize = 256;
-
-/// A chain-rollback event — same shape as
-/// `node::tip_broadcast::TipRollback` so the publisher can forward
-/// without re-shaping (only the type name differs).
-#[derive(Clone, Debug)]
+/// The chain rolled back to this point; slot 0 and a hash of zeros is the origin.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TipRollback {
     pub slot: u64,
     pub hash: [u8; 32],
 }
 
-/// Owns a pair of broadcast senders carrying tip-apply + tip-rollback
-/// events. Cheap to clone (the inner [`broadcast::Sender`]s are Arc'd).
-///
-/// Constructed by the host once at RPC server startup, passed to
-/// [`RpcServer::start`](crate::server::RpcServer::start), and shared with
-/// the host's shim task via [`TipFeed::publisher`].
+#[derive(Clone, Debug)]
+pub enum TipEvent {
+    Apply(TipInfo),
+    Rollback(TipRollback),
+}
+
+/// Cheap to clone. Made by the host and passed to
+/// [`RpcServer::start`](crate::server::RpcServer::start).
 #[derive(Clone, Debug)]
 pub struct TipFeed {
-    apply_tx: broadcast::Sender<TipInfo>,
-    rollback_tx: broadcast::Sender<TipRollback>,
+    /// The publishers keep the channel open, and only they.
+    events: broadcast::WeakSender<TipEvent>,
 }
 
 impl TipFeed {
-    pub fn new() -> Self {
-        Self::with_capacity(DEFAULT_TIP_APPLY_CAP, DEFAULT_TIP_ROLLBACK_CAP)
+    pub fn new() -> (Self, TipPublisher) {
+        Self::with_capacity(DEFAULT_TIP_EVENTS_CAP)
     }
 
-    pub fn with_capacity(cap_apply: usize, cap_rollback: usize) -> Self {
-        Self {
-            apply_tx: broadcast::channel(cap_apply).0,
-            rollback_tx: broadcast::channel(cap_rollback).0,
+    pub fn with_capacity(events: usize) -> (Self, TipPublisher) {
+        let (events, _) = broadcast::channel(events);
+        let feed = Self {
+            events: events.downgrade(),
+        };
+        (feed, TipPublisher { events })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<TipEvent> {
+        match self.events.upgrade() {
+            Some(events) => events.subscribe(),
+            // Closed, as its sender is dropped here.
+            None => broadcast::channel(1).1,
         }
-    }
-
-    /// Hand out a publisher — used by the host shim task to forward
-    /// events from the node-side broadcaster.
-    pub fn publisher(&self) -> TipPublisher {
-        TipPublisher {
-            apply_tx: self.apply_tx.clone(),
-            rollback_tx: self.rollback_tx.clone(),
-        }
-    }
-
-    pub fn subscribe_apply(&self) -> broadcast::Receiver<TipInfo> {
-        self.apply_tx.subscribe()
-    }
-
-    pub fn subscribe_rollback(&self) -> broadcast::Receiver<TipRollback> {
-        self.rollback_tx.subscribe()
     }
 }
 
-impl Default for TipFeed {
-    fn default() -> Self {
-        Self::new()
-    }
+/// How a stream ends when there is nothing more to come.
+pub(crate) fn feed_has_ended() -> Status {
+    Status::unavailable("the node does not follow its chain any more; reconnect and resync")
 }
 
-/// Publisher half of a [`TipFeed`]. Held by the host's shim task; calls
-/// are best-effort — a `send` error means no receivers are attached,
-/// which is normal when no RPC client is actively streaming tip events.
+/// The host's half of a [`TipFeed`]. That nobody listens is not an error.
 #[derive(Clone, Debug)]
 pub struct TipPublisher {
-    apply_tx: broadcast::Sender<TipInfo>,
-    rollback_tx: broadcast::Sender<TipRollback>,
+    events: broadcast::Sender<TipEvent>,
 }
 
 impl TipPublisher {
     pub fn announce_apply(&self, ev: TipInfo) {
-        let _ = self.apply_tx.send(ev);
+        let _ = self.events.send(TipEvent::Apply(ev));
     }
 
     pub fn announce_rollback(&self, ev: TipRollback) {
-        let _ = self.rollback_tx.send(ev);
+        let _ = self.events.send(TipEvent::Rollback(ev));
     }
 }
 
@@ -106,43 +88,58 @@ mod tests {
     use super::*;
     use dugite_primitives::Era;
 
-    #[tokio::test]
-    async fn publisher_to_subscriber_round_trip() {
-        let feed = TipFeed::new();
-        let mut apply_rx = feed.subscribe_apply();
-        let mut rollback_rx = feed.subscribe_rollback();
-        let pubr = feed.publisher();
-
-        pubr.announce_apply(TipInfo {
-            slot: 100,
-            hash: [1u8; 32],
-            block_number: 5,
+    fn block(slot: u64) -> TipInfo {
+        TipInfo {
+            slot,
+            hash: [slot as u8; 32],
+            block_number: slot,
             era: Era::Conway,
-        });
-        pubr.announce_rollback(TipRollback {
-            slot: 90,
-            hash: [2u8; 32],
-        });
+        }
+    }
 
-        let applied = apply_rx.recv().await.unwrap();
-        assert_eq!(applied.slot, 100);
-        let rolled = rollback_rx.recv().await.unwrap();
-        assert_eq!(rolled.slot, 90);
+    #[tokio::test]
+    async fn a_subscriber_gets_the_events_in_the_order_they_happened() {
+        let (feed, host) = TipFeed::new();
+        let mut events = feed.subscribe();
+        host.announce_apply(block(100));
+        let to = TipRollback {
+            slot: 90,
+            hash: [2; 32],
+        };
+        host.announce_rollback(to.clone());
+        host.announce_apply(block(95));
+
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            seen.push(match events.recv().await.unwrap() {
+                TipEvent::Apply(tip) => ("apply", tip.slot),
+                TipEvent::Rollback(ev) => {
+                    assert_eq!(ev, to);
+                    ("rollback", ev.slot)
+                }
+            });
+        }
+        assert_eq!(seen, [("apply", 100), ("rollback", 90), ("apply", 95)]);
     }
 
     #[tokio::test]
     async fn no_subscribers_is_not_an_error() {
-        let feed = TipFeed::with_capacity(4, 4);
-        let pubr = feed.publisher();
-        pubr.announce_apply(TipInfo {
-            slot: 1,
-            hash: [0u8; 32],
-            block_number: 1,
-            era: Era::Conway,
-        });
-        pubr.announce_rollback(TipRollback {
-            slot: 0,
-            hash: [0u8; 32],
-        });
+        let (_feed, host) = TipFeed::with_capacity(4);
+        for slot in 0..10 {
+            host.announce_apply(block(slot));
+        }
+    }
+
+    #[tokio::test]
+    async fn without_the_host_a_subscription_is_closed() {
+        let (feed, host) = TipFeed::new();
+        let mut events = feed.subscribe();
+        host.clone().announce_apply(block(1));
+        drop(host);
+        assert!(events.recv().await.is_ok());
+        for mut events in [events, feed.subscribe()] {
+            let next = events.try_recv();
+            assert!(matches!(next, Err(broadcast::error::TryRecvError::Closed)));
+        }
     }
 }

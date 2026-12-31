@@ -182,7 +182,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let context = Arc::new(DemoContext {
         params: Arc::new(ProtocolParameters::mainnet_defaults()),
     });
-    let tip_feed = TipFeed::new();
+    let (tip_feed, _publisher) = TipFeed::new();
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
     let mempool_feed = MempoolFeed::new(mempool.tx_events());
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
