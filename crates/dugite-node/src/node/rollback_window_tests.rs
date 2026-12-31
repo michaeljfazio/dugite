@@ -1680,13 +1680,12 @@ async fn a_halt_during_the_replay_leaves_the_pool_and_costs_no_later_start() {
 
 /// F1: a slow-path fork switch must cost a submitter at most `MAX_STALE_BASIS_RETRIES`
 /// attempts. A rollback BELOW the in-memory window (here: after a restart, whose window is
-/// empty) takes the snapshot slow path, whose atomic revalidation advances the mempool's
-/// generation once; the wrapper then forgets the basis WITHOUT a second advance, and the next
-/// applied block's re-run advances it once more. Two advances in all, so a submitter overtaken
-/// by each of them is still admitted on its third attempt. Through the real wrapper
-/// (`handle_ledger_rollback`) on a real node, with a pooled tx so the pass runs.
+/// empty) takes the snapshot slow path. The pass over the pool that follows runs the scripts again
+/// and advances the mempool's generation once, so a submitter overtaken by it is admitted on its
+/// next attempt. Through the real wrapper (`handle_ledger_rollback`) on a real node, with a pooled
+/// tx.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_admitted() {
+async fn a_slow_path_switch_advances_the_generation_once_and_an_honest_tx_is_admitted() {
     crate::node::era_tag_tests::retain_volatile_blocks(2);
     let storage = lsm_storage();
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
@@ -1740,27 +1739,8 @@ async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_ad
         !h.node.mempool.contains(&pooled_hash),
         "the revalidation pass ran and evicted the tx that is invalid on the rolled-back ledger"
     );
-    assert!(
-        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
-        "the basis is forgotten"
-    );
-    let after_rollback = h.node.mempool.phase2_generation();
-
-    // The next applied block re-runs Phase-2 once: one more advance.
-    let params = h
-        .node
-        .ledger_state
-        .read()
-        .await
-        .epochs
-        .protocol_params
-        .clone();
-    let rerun = {
-        let mut recorded = h.node.mempool_phase2_basis.lock().unwrap();
-        super::observe_phase2_basis(&mut recorded, &h.node.mempool, &params)
-    };
-    assert!(rerun, "the next block re-runs Phase-2");
     let events = h.node.mempool.phase2_generation() - before;
+    assert_eq!(events, 1, "the scripts run again once");
 
     // A submitter overtaken by each of them is still admitted: `events` stale attempts, then
     // one that stands.
@@ -1842,22 +1822,11 @@ async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_ad
         admitted.is_ok(),
         "an honest tx survives a slow-path switch: {admitted:?}"
     );
-    assert_eq!(
-        after_rollback - before,
-        1,
-        "the rollback advances once (its pass), not once more for the forgotten basis"
-    );
-    assert_eq!(events, 2, "a slow-path switch is two advances in all");
 }
 
-/// A rollback inside the in-memory window runs no revalidation pass and so opens no sync
-/// window, but it forgets the Phase-2 basis and advances the mempool's generation. That
-/// advance waits for the submitter that is judging a tx, as a sync does: Haskell's `doAddTx`
-/// judges a tx and adds it under the mempool's one state lock, and no change of the ledger
-/// makes it judge the tx again or refuse it (ouroboros-consensus 5.5.0.0 `Mempool/Update.hs`
-/// L207-317). Before, the generation moved under the submitter, whose insert was then stale;
-/// three such rollbacks in a row had a valid tx refused with "ledger changed during
-/// validation, resubmit".
+/// A rollback inside the in-memory window, as a fork switch makes it, does not wait for a submitter
+/// that is judging a tx. The pool is judged again, with its scripts, when the switch has ended, and
+/// that waits: Haskell's `doAddTx` judges a tx and adds it under the mempool's one state lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_inside_the_window_waits_for_the_submitter_that_is_judging() {
     let mut h = Harness::new_with(PV, 2, in_memory()).await;
@@ -1879,39 +1848,32 @@ async fn a_rollback_inside_the_window_waits_for_the_submitter_that_is_judging() 
     );
     assert_eq!(h.ledger_tip_point().await, at(points[2]), "control");
 
-    // The rollback of a fork switch: it runs no pass over the pool (the switch syncs once at
-    // its end), so the wait that is seen below is that of the basis's advance alone. Outside a
-    // switch the pass's own window waits for the submitter before that.
-    h.node.switching_fork.begin();
+    // The rollback of a fork switch: no pass over the pool follows before the switch ends.
+    let switching = h.node.switching_fork.clone();
+    switching.begin();
     let before = h.node.mempool.phase2_generation();
     // A submitter that has read its stamp and is judging its tx.
     let judging = h.node.mempool.lock_state().await;
-    let stamp = h.node.mempool.phase2_generation();
-    {
-        let mut rollback = std::pin::pin!(h.node.handle_ledger_rollback(&target));
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(500), &mut rollback)
-                .await
-                .is_err(),
-            "the rollback does not finish while a submitter is judging"
-        );
-        assert_eq!(
-            h.node.mempool.phase2_generation(),
-            stamp,
-            "the generation has not moved under the submitter: its insert is not stale"
-        );
-        // The submitter inserts, and is done.
-        drop(judging);
-        assert!(rollback.await, "the rollback then completes");
-    }
+    let rolled_back = h.node.handle_ledger_rollback(&target);
+    let rolled_back = tokio::time::timeout(std::time::Duration::from_secs(20), rolled_back).await;
+    assert!(rolled_back.expect("it does not wait for the submitter"));
     assert_eq!(h.ledger_tip_point().await, target);
-    assert_eq!(
-        h.node.mempool.phase2_generation(),
-        before + 1,
-        "the rollback advances the generation once, after the submitter"
-    );
     assert!(
-        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
-        "the basis is forgotten"
+        h.node.pool_sync.basis().is_none(),
+        "the scripts are to run again"
     );
+    assert_eq!(h.node.mempool.phase2_generation(), before, "not yet");
+
+    // The switch ends. The pass waits for the submitter, whose insert is not stale.
+    switching.end();
+    {
+        let mut pass = std::pin::pin!(h.node.pool_sync.resume());
+        let early = tokio::time::timeout(std::time::Duration::from_millis(300), &mut pass).await;
+        assert!(early.is_err(), "the pass does not overtake a submitter");
+        assert_eq!(h.node.mempool.phase2_generation(), before);
+        drop(judging);
+        pass.await;
+    }
+    assert_eq!(h.node.mempool.phase2_generation(), before + 1);
+    assert!(h.node.pool_sync.basis().is_some());
 }

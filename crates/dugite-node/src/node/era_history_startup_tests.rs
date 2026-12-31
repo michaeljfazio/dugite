@@ -804,84 +804,23 @@ async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
     }
 }
 
-/// At a hard fork the mempool is re-decoded in the new era (consensus `rematchValidatedTxs`)
-/// and every re-decoded tx is judged by the FULL validation (`ApplyTxs` -> `applyTx`, Phase-2
-/// included), so every `GenTxId` announced under the new era names a tx that era reads and
-/// accepts. A pooled Babbage tx Conway also decodes and validates is kept as a Conway object;
-/// one only Babbage's decoder reads, one validation refuses, and one with no raw bytes to
-/// re-decode are evicted.
+/// After a hard fork a pooled tx is read again by the new era's decoder. One that only the old
+/// era's decoder reads, or that has no bytes, is not of the new era, and leaves the pool.
 #[test]
-fn a_hard_fork_re_decodes_and_fully_validates_the_mempool_in_the_new_era() {
-    let (babbage, conway) = (
-        Era::Babbage.to_era_index() as u16,
-        Era::Conway.to_era_index() as u16,
-    );
-    let mempool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
-    // Distinct inputs, so the txs do not conflict in the pool.
-    let tx_bytes = |update: bool, input: u8| {
-        let mut b = alonzo_family_tx(update);
-        b[7] = input;
-        b
+fn a_hard_fork_reads_a_pooled_tx_again_in_the_new_era() {
+    use crate::node::serve::read_in_era;
+    let read = |update: bool| {
+        let bytes = alonzo_family_tx(update);
+        let babbage = Era::Babbage.to_era_index() as u16;
+        dugite_serialization::decode_transaction(babbage, &bytes).unwrap()
     };
-    let admit = |bytes: &[u8], strip_raw: bool| {
-        let mut tx = dugite_serialization::decode_transaction(babbage, bytes).unwrap();
-        if strip_raw {
-            tx.raw_cbor = None;
-        }
-        let hash = tx.hash;
-        mempool
-            .add_tx(hash, tx, bytes.len())
-            .expect("admitted as a Babbage tx");
-        hash
-    };
-    let readable = admit(&tx_bytes(false, 0x11), false);
-    let babbage_only = admit(&tx_bytes(true, 0x12), false);
-    let fails_validation = admit(&tx_bytes(false, 0x13), false);
-    let no_raw_bytes = admit(&tx_bytes(false, 0x14), true);
-    assert_eq!(mempool.get_tx(&readable).unwrap().era, Era::Babbage);
-
-    let validated = std::cell::RefCell::new(Vec::new());
-    let validate = |tx: &mut dugite_primitives::transaction::Transaction| {
-        validated.borrow_mut().push(tx.hash);
-        tx.hash != fails_validation
-    };
-
-    // Nothing changes while the ledger is still in Babbage (and nothing is validated).
-    assert_eq!(
-        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, babbage, validate),
-        0
-    );
-    assert_eq!(mempool.len(), 4);
-    assert!(validated.borrow().is_empty());
-
-    assert_eq!(
-        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, conway, validate),
-        3
-    );
-    assert!(!mempool.contains(&babbage_only), "Conway cannot read it");
-    assert!(
-        !mempool.contains(&fails_validation),
-        "full validation refuses it"
-    );
-    assert!(!mempool.contains(&no_raw_bytes), "nothing to re-decode");
-    let kept = mempool
-        .get_tx(&readable)
-        .expect("Conway reads and accepts it");
-    assert_eq!(kept.era, Era::Conway, "stored as the new era's decode");
-    assert_eq!(
-        mempool.get_tx_size(&readable),
-        Some(alonzo_family_tx(false).len())
-    );
-    // Only txs the new era decoded reached the validation.
-    let validated = validated.borrow();
-    assert_eq!(validated.len(), 2);
-    assert!(validated.contains(&readable) && validated.contains(&fails_validation));
-    drop(validated);
-    // And a second pass is a no-op.
-    assert_eq!(
-        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, conway, validate),
-        0
-    );
+    let mut tx = read(false);
+    let again = read_in_era(&tx, Era::Conway).expect("Conway reads it");
+    assert_eq!((again.era, again.hash), (Era::Conway, tx.hash));
+    assert_eq!(again.raw_cbor, tx.raw_cbor);
+    assert!(read_in_era(&read(true), Era::Conway).is_none());
+    tx.raw_cbor = None;
+    assert!(read_in_era(&tx, Era::Conway).is_none());
 }
 
 /// A Byron `GenTx` over N2C (`[0, [tag, payload]]`, golden `GenTx_Byron` in ouroboros-consensus

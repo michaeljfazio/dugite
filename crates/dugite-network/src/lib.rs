@@ -335,6 +335,27 @@ pub struct TimedJudgement {
     pub judged_era: Option<u16>,
 }
 
+/// Blocks the thread until a judgement is worth another try, see [`AdmissionBlock::Busy`].
+#[derive(Clone)]
+pub struct Wait(std::sync::Arc<dyn Fn(std::time::Duration) -> bool + Send + Sync>);
+
+impl Wait {
+    pub fn new(wait: impl Fn(std::time::Duration) -> bool + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(wait))
+    }
+
+    /// Wait for `limit` at most. Whether it is worth another try.
+    pub fn up_to(&self, limit: std::time::Duration) -> bool {
+        (self.0)(limit)
+    }
+}
+
+impl std::fmt::Debug for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wait")
+    }
+}
+
 /// Why a tx judged for admission is not admitted yet.
 #[derive(Debug, Clone)]
 pub enum AdmissionBlock {
@@ -344,14 +365,15 @@ pub enum AdmissionBlock {
     /// The tx is refused, with the error the submitter is told.
     Rejected(TxValidationError),
     /// Nothing was judged: the judgement needs something that another thread of the process has
-    /// for a while. The submitter gives the pool's state back, calls this function, which
+    /// for a while, or the pool is about to be synced with a new ledger. The submitter gives the
+    /// pool's state back, calls this function, which
     /// blocks the thread until it is worth another try, and judges the tx again. It blocks for
     /// the given time at most, and says whether it is worth another try by then; if not, it is
     /// to be called again.
     ///
     /// The wait comes with the answer, and is not made inside the judgement, because a ledger
     /// sync waits for the state that the judging submitter holds.
-    Busy(fn(std::time::Duration) -> bool),
+    Busy(Wait),
 }
 
 impl From<TxValidationError> for AdmissionBlock {
@@ -444,11 +466,11 @@ struct BusyWait {
 impl BusyWait {
     /// Wait until it is worth another try. The wait is logged after every [`PARKED_LONG`] of
     /// it: the submitter holds the head of the queue all the while.
-    fn wait(&mut self, path: &'static str, wait: fn(std::time::Duration) -> bool) {
+    fn wait(&mut self, path: &'static str, wait: Wait) {
         loop {
             let limit = (self.logged + PARKED_LONG).saturating_sub(self.waited);
             let from = std::time::Instant::now();
-            let free = wait(limit);
+            let free = wait.up_to(limit);
             self.waited += if free { from.elapsed() } else { limit };
             if self.waited >= self.logged + PARKED_LONG {
                 self.logged = self.waited;
@@ -456,8 +478,8 @@ impl BusyWait {
                     path,
                     waited_secs = self.waited.as_secs(),
                     "a submitter has been waiting for a long time, because another thread is \
-                     decoding or running a very large script; the submissions queued behind it \
-                     wait too"
+                     decoding or running a very large script, or because the mempool is not in \
+                     step with the ledger; the submissions queued behind it wait too"
                 );
             }
             if free {

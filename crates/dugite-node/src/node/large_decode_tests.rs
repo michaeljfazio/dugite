@@ -18,7 +18,7 @@ use dugite_primitives::value::{Lovelace, Value};
 use dugite_uplc::term::{Constant, Term, TypeTag};
 use dugite_uplc::Program;
 
-use super::forge_snapshot::{mempool_slot, rematch_pool, sweep_pool_after_block};
+use super::forge_snapshot::{mempool_slot, sync_pool};
 use super::mempool_capacity_tests::{
     always_succeeds, env_over, key_address, ledger_with_funds, output, params, sk, tx_bytes,
     tx_bytes_with_script, txin, Fixture, Shape, CONWAY,
@@ -469,8 +469,7 @@ async fn all_at_once() {
         // As after a change of the protocol version now and then.
         let rerun_phase2 = blocks.is_multiple_of(3);
         let config = &f.validator.slot_config;
-        rematch_pool(&f.mempool, &ls, CONWAY, slot, config);
-        let evicted = sweep_pool_after_block(&f.mempool, &ls, slot, config, rerun_phase2);
+        let evicted = sync_pool(&f.mempool, &ls, ls.era, slot, config, rerun_phase2);
         assert_eq!(evicted, [], "nothing it needs has changed");
         drop(ls);
         drop(window);

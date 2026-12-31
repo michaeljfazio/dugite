@@ -1491,7 +1491,7 @@ mod wake {
     }
 
     /// Block inclusion, through the node's real block-apply path: the block carries a pooled
-    /// tx, `sync_mempool_with_ledger` removes it as `Mined` (the removal that skips the
+    /// tx, the sync after it removes it as `Mined` (the removal that skips the
     /// cascade), and nothing else frees room: the other pooled tx is still valid.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_block_that_includes_a_pooled_tx_wakes_the_parked_submitter() {
@@ -2344,9 +2344,8 @@ mod sync_stress {
                         let pool = f.mempool.clone();
                         let slot_config = f.validator.slot_config;
                         tokio::task::spawn_blocking(move || {
-                            crate::node::forge_snapshot::revalidate_pool_after_rollback(
+                            crate::node::forge_snapshot::sync_pool(
                                 &pool,
-                                &window,
                                 &ledger,
                                 era,
                                 1_000,

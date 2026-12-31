@@ -835,9 +835,6 @@ change of epoch, restarts. Try a mainnet upgrade on one relay first.
   check whether it leads a slot while it applies the first block of the epoch. A block that was
   due in one of these slots is lost. The figures come from an artificial ledger state of mainnet's
   size. `dugite_forge_slots_missed_total` counts such slots.
-- **A full mempool can delay the next block** (issue #1790). After each block the node checks the
-  waiting transactions again before it goes on, and after a hard fork it checks them in full. How
-  long that takes has not been measured.
 
 **For relays**
 

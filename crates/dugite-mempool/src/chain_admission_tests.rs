@@ -627,3 +627,52 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
     );
     assert!(cascade < Duration::from_secs(2), "cascade took {cascade:?}");
 }
+
+/// A sync removes the txs it judged and refused, and only those: a tx that spends an output of a
+/// removed one was judged too, and stays if the block made that output. It can leave later, and
+/// nothing of either is left then.
+#[test]
+fn a_sync_removes_what_it_refused_and_no_descendant() {
+    let mempool = Mempool::new(MempoolConfig::default());
+    let ids = admit_chain(&mempool, 4, 4, 300).expect("chain admitted");
+    let refused = [
+        (ids[0], MempoolRemoveReason::Mined),
+        (ids[2], MempoolRemoveReason::Evicted),
+        (hash(0xee, 1), MempoolRemoveReason::Evicted),
+    ];
+    assert_eq!(mempool.remove_judged(refused), 2, "one was not pooled");
+    assert_eq!(mempool.tx_hashes_ordered(), [ids[1], ids[3]]);
+    // The first comes back with a rollback. The second is not taken for its child any more.
+    let input = out0(hash(0xff, 4));
+    let again = tx_spending(ids[0], input);
+    mempool
+        .add_tx(ids[0], again, 300)
+        .expect("its input is free");
+    mempool.remove_tx_with_reason(&ids[0], MempoolRemoveReason::Evicted);
+    assert_eq!(mempool.tx_hashes_ordered(), [ids[1], ids[3]]);
+    mempool.remove_judged([ids[1], ids[3]].map(|id| (id, MempoolRemoveReason::Evicted)));
+    assert_eq!(mempool.total_bytes(), 0);
+    assert_eq!(mempool.virtual_utxo_count(), 0);
+    assert_eq!(mempool.claimed_inputs_count(), 0);
+}
+
+/// The selection for a block judges no tx after its time is up. What it had by then stays.
+#[test]
+fn the_selection_ends_when_its_time_is_up() {
+    let mempool = Mempool::new(MempoolConfig::default());
+    let ids = admit_chain(&mempool, 5, 4, 300).expect("chain admitted");
+    let take = |limit: Duration, each: Duration| {
+        let until = Some(Instant::now() + limit);
+        let max = u64::MAX;
+        let accept = |_: &std::sync::Arc<Transaction>| {
+            std::thread::sleep(each);
+            Some(0)
+        };
+        let txs = mempool.get_txs_for_block_filtered(9, 1 << 20, max, max, max, until, accept);
+        txs.iter().map(|tx| tx.hash).collect::<Vec<_>>()
+    };
+    assert_eq!(take(Duration::ZERO, Duration::ZERO), []);
+    let one = take(Duration::from_millis(50), Duration::from_millis(60));
+    assert_eq!(one, ids[..1]);
+    assert_eq!(take(Duration::from_secs(600), Duration::ZERO), ids);
+}

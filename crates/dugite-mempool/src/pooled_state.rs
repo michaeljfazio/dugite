@@ -10,33 +10,33 @@
 //!
 //! The pool keeps that state here. Each tx is applied to it once, by whoever needs the state after
 //! it. It is judged first, unless it was just admitted: its admission judged it in this very
-//! state. One that is refused is left out, as it leaves the pool in the next sync. The state is made anew, from the ledger and the whole pool, only if one of these has
-//! happened since:
+//! state. One that is refused is left out, as it leaves the pool in the next sync. The state is
+//! made anew, from the ledger and the whole pool, only if one of these has happened since:
 //!
-//! * the ledger has another tip: a block was applied or undone. A sync ([`PoolPass`]) leaves the
-//!   state it made for the submitters. A submitter that comes between the two makes one, once;
+//! * a sync ([`PoolPass`]) has moved the pool to another ledger. It leaves the state it made;
 //! * a tx left the pool outside of a sync. (The node has no such removal: those of a block it
 //!   forged and refused leave in a sync of their own.)
 //!
 //! A submission changes neither, whatever becomes of it, so no number of submissions causes
 //! the pool to be applied again.
 //!
-//! The state shares its persistent maps with the ledger it was made from. Whoever changes the
-//! ledger gives it up first ([`Mempool::forget_pooled_state`]), or every changed map would be
-//! copied for its sake.
+//! The pool also keeps the ledger that its last sync judged it on ([`Mempool::ledger`]), a copy.
+//! A submitter is judged on that one, not on the node's, as in cardano-node (`isLedgerState`):
+//! blocks are applied meanwhile and it neither waits for them nor holds them up. A sync that
+//! finds the pool empty leaves none, so that a node that only follows the chain does not copy its
+//! ledger for every block; the first submitter then brings one ([`Mempool::begins_on`]).
 //!
-//! Lock order: the ledger, then this. Everyone who takes this lock has the ledger's guard, so a
-//! writer of the ledger never waits for it. Nobody waits for anything else while he has it: the
+//! Lock order: the ledger, then this. Nobody waits for anything else while he has it: the
 //! caller's judgement of a pooled tx may not decode a script, which can wait for the permit of a
 //! large decode (`dugite_uplc::big_decode`), whose holder may want this lock.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use dugite_ledger::state::block_sequence::{Base, SequenceState};
-use dugite_ledger::state::LedgerError;
+use dugite_ledger::state::{LedgerError, LedgerState};
 use dugite_ledger::utxo::{UtxoLookup, UtxoSet};
 use dugite_ledger::validation::ValidationContext;
 use dugite_primitives::block::Point;
@@ -47,6 +47,15 @@ use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionO
 use tracing::debug;
 
 use crate::Mempool;
+
+/// What the pool keeps for its submitters.
+#[derive(Default)]
+pub(crate) struct Kept {
+    ledger: Option<Arc<LedgerState>>,
+    /// There is no ledger because the last sync found the pool empty.
+    was_empty: bool,
+    state: Option<PooledState>,
+}
 
 pub(crate) struct PooledState {
     made_from: MadeFrom,
@@ -98,26 +107,30 @@ impl AfterTxs {
     /// state as it is.
     fn reapply<E: From<LedgerError>>(
         &mut self,
-        pool: &Mempool,
+        base: Base<'_>,
+        tx: &Arc<Transaction>,
+        judge: impl FnOnce(&KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.judge(base, tx, judge)?;
+        self.apply(base, tx)?;
+        Ok(())
+    }
+
+    /// `judge` a tx in this state.
+    fn judge<E>(
+        &mut self,
         base: Base<'_>,
         tx: &Transaction,
         judge: impl FnOnce(&KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
     ) -> Result<(), E> {
-        let view = self.utxo.view(&base.ledger.utxo.utxo_set, pool);
+        let view = self.utxo.view(&base.ledger.utxo.utxo_set);
         // The context goes before the state changes: they share what is copied otherwise.
-        judge(&view, &self.rest.context(base.ledger, tx))?;
-        self.apply(pool, base, tx)?;
-        Ok(())
+        judge(&view, &self.rest.context(base.ledger, tx))
     }
 
     /// Add a tx that was judged in this state.
-    fn apply(
-        &mut self,
-        pool: &Mempool,
-        base: Base<'_>,
-        tx: &Transaction,
-    ) -> Result<(), LedgerError> {
-        let view = self.utxo.view(&base.ledger.utxo.utxo_set, pool);
+    fn apply(&mut self, base: Base<'_>, tx: &Arc<Transaction>) -> Result<(), LedgerError> {
+        let view = self.utxo.view(&base.ledger.utxo.utxo_set);
         self.rest.accept(base, tx, &view)?;
         self.utxo.record(tx);
         Ok(())
@@ -127,33 +140,23 @@ impl AfterTxs {
 /// The UTxO that a sequence of txs has produced and consumed, on top of the ledger's.
 #[derive(Default)]
 pub struct UtxoDelta {
-    produced: HashSet<TransactionInput>,
+    /// Each output, by the tx that made it.
+    produced: HashMap<TransactionInput, Arc<Transaction>>,
     consumed: HashSet<TransactionInput>,
 }
 
 impl UtxoDelta {
-    /// The first input of `tx` that the ledger's UTxO plus these txs does not hold.
-    pub fn unresolved<'t>(
-        &self,
-        tx: &'t Transaction,
-        on_chain: &impl Fn(&TransactionInput) -> bool,
-    ) -> Option<&'t TransactionInput> {
-        tx.all_inputs()
-            .find(|i| self.consumed.contains(i) || !(self.produced.contains(i) || on_chain(i)))
-    }
-
     /// Record the UTxO effect of `tx`, the next one.
-    pub fn record(&mut self, tx: &Transaction) {
+    pub fn record(&mut self, tx: &Arc<Transaction>) {
         self.consumed.extend(tx.spent_inputs().cloned());
         self.produced
-            .extend(tx.created_outputs().map(|(input, _)| input));
+            .extend(tx.created_outputs().map(|(input, _)| (input, tx.clone())));
     }
 
-    /// The ledger's UTxO with this on top. `pool` holds the outputs of the txs recorded.
-    pub fn view<'a>(&'a self, on_chain: &'a UtxoSet, pool: &'a Mempool) -> KeptSoFarView<'a> {
+    /// The ledger's UTxO with this on top.
+    pub fn view<'a, U>(&'a self, on_chain: &'a U) -> KeptSoFarView<'a, U> {
         KeptSoFarView {
             on_chain,
-            pool,
             kept: self,
         }
     }
@@ -180,14 +183,13 @@ impl UtxoDelta {
 ///
 /// What a kept tx makes and spends is what the pool records for it ([`UtxoDelta::record`]:
 /// a phase-2-invalid tx spends its collateral and makes only its collateral return). The
-/// outputs themselves are read from the pool, which holds those of every tx still in it.
-pub struct KeptSoFarView<'a> {
-    on_chain: &'a UtxoSet,
-    pool: &'a Mempool,
+/// pool itself is not read: it may change meanwhile.
+pub struct KeptSoFarView<'a, U = UtxoSet> {
+    on_chain: &'a U,
     kept: &'a UtxoDelta,
 }
 
-impl UtxoLookup for KeptSoFarView<'_> {
+impl<U: UtxoLookup> UtxoLookup for KeptSoFarView<'_, U> {
     fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
         // Defence, not a case the pool can be in today: a pooled tx that needs an input which
         // a tx before it spent. The pool has one insert (`Mempool::add_tx_inner`), which
@@ -201,20 +203,17 @@ impl UtxoLookup for KeptSoFarView<'_> {
         if self.kept.consumed.contains(input) {
             return None;
         }
-        UtxoLookup::lookup(self.on_chain, input).or_else(|| {
-            self.kept
-                .produced
-                .contains(input)
-                .then(|| self.pool.lookup_virtual_utxo(input))
-                .flatten()
+        self.on_chain.lookup(input).or_else(|| {
+            let mut outputs = self.kept.produced.get(input)?.created_outputs();
+            let (_, output) = outputs.find(|(made, _)| made == input)?;
+            Some(output.clone())
         })
     }
 
     /// Asks for the key only, as the node's `LivePoolView` does.
     fn contains(&self, input: &TransactionInput) -> bool {
         !self.kept.consumed.contains(input)
-            && (UtxoLookup::contains(self.on_chain, input)
-                || (self.kept.produced.contains(input) && self.pool.contains_virtual_utxo(input)))
+            && (self.on_chain.contains(input) || self.kept.produced.contains_key(input))
     }
 }
 
@@ -229,16 +228,25 @@ impl Mempool {
     ///
     /// `admitting`: the caller alone may add to the pool, will judge `tx` in this context and the
     /// pool's UTxO, and adds it only if it is valid. Then `tx` is not judged again.
+    ///
+    /// `None`: `base` is not of the pool's ledger ([`Self::ledger`]) any more. That happens only
+    /// to a caller that does not hold the pool's state. It begins again.
     pub fn context_after_pool<E: From<LedgerError> + Display>(
         &self,
         base: Base<'_>,
         tx: &Transaction,
         admitting: bool,
         judge: impl Fn(&Transaction, &KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
-    ) -> ValidationContext {
+    ) -> Option<ValidationContext> {
         let mut kept = self.pooled_state.lock();
+        if let Some(ours) = &kept.ledger {
+            if !std::ptr::eq(&**ours, base.ledger) {
+                return None;
+            }
+        }
         let made_from = MadeFrom::now(self, base);
-        let usable = kept.take().filter(|state| state.made_from == made_from);
+        let usable = kept.state.take();
+        let usable = usable.filter(|state| state.made_from == made_from);
         let mut state = usable.unwrap_or_else(|| PooledState {
             made_from,
             through: 0,
@@ -251,12 +259,12 @@ impl Mempool {
             self.applied_to_pooled_state.fetch_add(1, Ordering::Relaxed);
             let admitted = state.admitting.take() == Some(pooled.hash) && !state.lacks_one;
             let applied = if admitted {
-                state.after.apply(self, base, &pooled).map_err(E::from)
+                state.after.apply(base, &pooled).map_err(E::from)
             } else {
                 #[cfg(any(test, feature = "test-support"))]
                 self.judged_for_pooled_state.fetch_add(1, Ordering::Relaxed);
                 let judge = |view: &KeptSoFarView<'_>, ctx: &_| judge(&pooled, view, ctx);
-                state.after.reapply(self, base, &pooled, judge)
+                state.after.reapply(base, &pooled, judge)
             };
             if let Err(error) = applied {
                 debug!(tx_hash = %pooled.hash, %error, "Mempool: a pooled tx no longer applies");
@@ -268,8 +276,8 @@ impl Mempool {
             state.admitting = Some(tx.hash);
         }
         let context = state.after.rest.context(base.ledger, tx);
-        *kept = Some(state);
-        context
+        kept.state = Some(state);
+        Some(context)
     }
 
     /// The state kept for submitters.
@@ -277,14 +285,42 @@ impl Mempool {
     #[doc(hidden)]
     pub fn inspect_pooled_state<T>(&self, f: impl FnOnce(&SequenceState, &UtxoDelta) -> T) -> T {
         let kept = self.pooled_state.lock();
-        let after = &kept.as_ref().expect("a state is kept").after;
+        let after = &kept.state.as_ref().expect("a state is kept").after;
         f(&after.rest, &after.utxo)
     }
 
-    /// Give up the state that the pooled txs leave. For the holder of the ledger's write guard,
-    /// before it changes the ledger.
+    /// Give up the state that the pooled txs leave.
     pub fn forget_pooled_state(&self) {
-        *self.pooled_state.lock() = None;
+        self.pooled_state.lock().state = None;
+    }
+
+    /// The ledger that the last sync judged the pool on, for the judgement of a submitted tx.
+    /// `None` before the first sync, and after one that found the pool empty.
+    pub fn ledger(&self) -> Option<Arc<LedgerState>> {
+        self.pooled_state.lock().ledger.clone()
+    }
+
+    /// Whether [`Self::begins_on`] is to be called before a tx is added.
+    pub fn needs_a_ledger(&self) -> bool {
+        self.pooled_state.lock().was_empty
+    }
+
+    /// The pool was empty at the last sync and has `ledger` from now on. For an admission, which
+    /// holds the pool's state, or for the start of a fork switch, under the guard of the ledger that
+    /// this is a copy of.
+    pub fn begins_on(&self, ledger: Arc<LedgerState>) {
+        *self.pooled_state.lock() = Kept {
+            ledger: Some(ledger),
+            ..Kept::default()
+        };
+    }
+
+    /// A sync found the pool empty. Inside a [`crate::SyncWindow`].
+    pub fn synced_empty(&self) {
+        *self.pooled_state.lock() = Kept {
+            was_empty: true,
+            ..Kept::default()
+        };
     }
 
     /// The pooled txs with a later ticket than `through`, in the pool's order. It reads those and
@@ -325,55 +361,85 @@ impl Mempool {
 }
 
 /// A pass over the whole pool, in its order, against a new ledger state: each tx is judged in what
-/// the txs kept before it leave. Take it inside a [`crate::SyncWindow`].
+/// the txs kept before it leave. Submitters may add to the pool meanwhile ([`Self::added`]); only
+/// [`Self::finish`] is for a [`crate::SyncWindow`].
 pub struct PoolPass<'a> {
     pool: &'a Mempool,
     base: Base<'a>,
-    /// The pool's counters when the pass began.
+    /// The pool's counter when the pass began.
     removals: u64,
-    last_ticket: u64,
+    /// The ticket of the last tx that [`Self::added`] gave.
+    through: u64,
     after: AfterTxs,
 }
 
 impl<'a> PoolPass<'a> {
     pub fn new(pool: &'a Mempool, base: Base<'a>) -> Self {
-        // What the pool has kept shares its maps with the state this pass changes.
-        pool.forget_pooled_state();
         PoolPass {
             pool,
             base,
             removals: pool.removals.load(Ordering::SeqCst),
-            last_ticket: pool.last_ticket.load(Ordering::SeqCst),
+            through: 0,
             after: AfterTxs::none(base),
         }
+    }
+
+    /// The pooled txs that this has not given yet: at first the whole pool.
+    pub fn added(&mut self) -> Vec<Arc<Transaction>> {
+        let added = self.pool.added_since(self.through);
+        if let Some((ticket, _)) = added.last() {
+            self.through = *ticket;
+        }
+        added.into_iter().map(|(_, tx)| tx).collect()
+    }
+
+    /// Whether no tx has left the pool since the pass began. If one has, the pass is of no use.
+    pub fn is_of_this_pool(&self) -> bool {
+        self.pool.removals.load(Ordering::SeqCst) == self.removals
     }
 
     /// `judge` `tx`, the next of the pool, and add it to the state if it stays. On an error, which
     /// may be one of the era rules that apply it, it goes.
     pub fn reapply<E: From<LedgerError>>(
         &mut self,
+        tx: &Arc<Transaction>,
+        judge: impl FnOnce(&KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
+    ) -> Result<(), E> {
+        self.after.reapply(self.base, tx, judge)
+    }
+
+    /// The first half of [`Self::reapply`]: `tx` can still change before [`Self::apply`].
+    pub fn judge<E>(
+        &mut self,
         tx: &Transaction,
         judge: impl FnOnce(&KeptSoFarView<'_>, &ValidationContext) -> Result<(), E>,
     ) -> Result<(), E> {
-        self.after.reapply(self.pool, self.base, tx, judge)
+        self.after.judge(self.base, tx, judge)
     }
 
-    /// The pass is over and removed `removed` txs: submitters are judged in the state it leaves.
-    pub fn finish(self, removed: usize) {
+    /// The second half of [`Self::reapply`].
+    pub fn apply(&mut self, tx: &Arc<Transaction>) -> Result<(), LedgerError> {
+        self.after.apply(self.base, tx)
+    }
+
+    /// The pass is over and removed `removed` txs: submitters are judged in the state it leaves,
+    /// and on `ledger`, a copy that it was made on. `None` in tests that sync with a ledger at
+    /// hand.
+    pub fn finish(self, removed: usize, ledger: Option<Arc<LedgerState>>) {
         let made_from = MadeFrom::now(self.pool, self.base);
-        let last_ticket = self.pool.last_ticket.load(Ordering::SeqCst);
-        // Nobody else changes the pool in a sync window. Without one, this state may hold a tx
-        // that has left, or lack one that was added.
-        if made_from.removals != self.removals + removed as u64 || last_ticket != self.last_ticket {
-            return;
-        }
-        *self.pool.pooled_state.lock() = Some(PooledState {
+        let whole = made_from.removals == self.removals + removed as u64;
+        let state = whole.then_some(PooledState {
             made_from,
-            through: last_ticket,
+            through: self.through,
             after: self.after,
             // Every tx it refused has left the pool.
             lacks_one: false,
             admitting: None,
         });
+        *self.pool.pooled_state.lock() = Kept {
+            ledger,
+            state,
+            was_empty: false,
+        };
     }
 }

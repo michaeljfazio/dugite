@@ -15,7 +15,7 @@ use dugite_primitives::transaction::{Transaction, TransactionInput, VKeyWitness}
 use super::body_binding_tests::forge_with;
 use super::empty_witness_field_tests::{offer_n2n, wire, with_field};
 use super::era_tag_tests::Harness;
-use super::forge_snapshot::revalidate_pool_after_rollback;
+use super::forge_snapshot::sync_pool;
 use super::forge_snapshot::tests::{block_on, forge_and_apply, with_tip_in_epoch_4};
 use super::mempool_capacity_tests::{fixture, ledger_with_funds, params, txin};
 use super::startup_replay_tests::{output_to, signed_spend, spender};
@@ -249,10 +249,9 @@ async fn a_33_byte_pool_metadata_hash_is_valid_until_protocol_version_4_1() {
         let f = fixture(ls);
         let ls = f.validator.ledger.read().await;
         f.mempool.add_tx(tx.hash, tx.clone(), 400).expect("pooled");
-        let window = f.mempool.begin_sync().await;
-        let removed = revalidate_pool_after_rollback(
+        let _window = f.mempool.begin_sync().await;
+        let removed = sync_pool(
             &f.mempool,
-            &window,
             &ls,
             Era::Mary,
             slot,

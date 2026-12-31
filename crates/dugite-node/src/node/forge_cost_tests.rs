@@ -363,7 +363,7 @@ const KINDS: [Kind; 11] = [
 ];
 
 /// The bytes the process has allocated and not freed.
-fn heap_in_use() -> Option<usize> {
+pub(super) fn heap_in_use() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         let mut stats: libc::malloc_statistics_t = unsafe { std::mem::zeroed() };
@@ -420,6 +420,7 @@ fn selection_cost_on_a_mainnet_sized_ledger() {
                     SlotNo(slot),
                     Some(&basis),
                     count,
+                    &Default::default(),
                 );
                 times.push(start.elapsed());
             }
@@ -819,7 +820,7 @@ const DIJKSTRA_POOL: usize = 25_294_848;
 #[test]
 #[ignore = "a measurement on a pool of 25 MB, meaningful in release only"]
 fn revalidation_cost_of_a_dijkstra_sized_pool() {
-    use super::forge_snapshot::{revalidate_pool_after_rollback, sweep_pool_after_block};
+    use super::forge_snapshot::sync_pool;
     let mut ls = mainnet_sized_ledger();
     let slot = with_tip_in_epoch_4(&mut ls);
     let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
@@ -856,7 +857,7 @@ fn revalidation_cost_of_a_dijkstra_sized_pool() {
 
         for _ in 0..3 {
             let start = Instant::now();
-            assert!(sweep_pool_after_block(&pool, &ls, slot, &config, false).is_empty());
+            assert!(sync_pool(&pool, &ls, ls.era, slot, &config, false).is_empty());
             println!("COST sweep after a block {:>8.0} ms", ms(start));
         }
         let start = Instant::now();
@@ -871,6 +872,7 @@ fn revalidation_cost_of_a_dijkstra_sized_pool() {
             SlotNo(slot),
             Some(&basis),
             usize::MAX,
+            &Default::default(),
         );
         println!(
             "COST selection of {} txs {:>8.0} ms",
@@ -879,8 +881,7 @@ fn revalidation_cost_of_a_dijkstra_sized_pool() {
         );
         let window = futures::executor::block_on(pool.begin_sync());
         let start = Instant::now();
-        let gone =
-            revalidate_pool_after_rollback(&pool, &window, &ls, ls.era, slot, &config, false);
+        let gone = sync_pool(&pool, &ls, ls.era, slot, &config, false);
         println!("COST pass after a rollback {:>8.0} ms", ms(start));
         assert!(gone.is_empty());
         drop(window);
@@ -889,7 +890,7 @@ fn revalidation_cost_of_a_dijkstra_sized_pool() {
             ls.utxo.utxo_set.remove(&txin(j, 0x10));
         }
         let start = Instant::now();
-        let gone = sweep_pool_after_block(&pool, &ls, slot, &config, false);
+        let gone = sync_pool(&pool, &ls, ls.era, slot, &config, false);
         println!(
             "COST sweep that removes {} {:>8.0} ms",
             gone.len(),

@@ -111,12 +111,12 @@ pub(super) fn wire_block_no(position: u64) -> BlockNo {
     BlockNo(position - 1)
 }
 
-/// Every "mempool tx dropped" event of the process: (emitting thread, tx hash). Filled by the
+/// Every line that names the txs a pass removed: (emitting thread, the txs). Filled by the
 /// capture layer of [`install_test_subscriber`].
 pub(super) static DROPPED_TX_EVENTS: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
     std::sync::Mutex::new(Vec::new());
 
-/// Records which thread emitted each rollback-revalidation drop, and for which tx.
+/// Records which thread removed txs from a pool, and which.
 struct DroppedTxCapture;
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DroppedTxCapture {
@@ -128,24 +128,24 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DroppedTxCapture {
         #[derive(Default)]
         struct Fields {
             message: String,
-            tx_hash: String,
+            txs: String,
         }
         impl tracing::field::Visit for Fields {
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
                 match field.name() {
                     "message" => self.message = format!("{value:?}"),
-                    "tx_hash" => self.tx_hash = format!("{value:?}"),
+                    "txs" => self.txs = format!("{value:?}"),
                     _ => {}
                 }
             }
         }
         let mut f = Fields::default();
         event.record(&mut f);
-        if f.message.contains("mempool tx dropped") {
+        if f.message.contains("no longer valid") {
             DROPPED_TX_EVENTS
                 .lock()
                 .unwrap()
-                .push((std::thread::current().id(), f.tx_hash));
+                .push((std::thread::current().id(), f.txs));
         }
     }
 }

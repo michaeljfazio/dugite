@@ -19,9 +19,13 @@ use dugite_ledger::state::LedgerState;
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::validation::{ValidationContext, ValidationError};
 use dugite_mempool::capacity::{block_capacity, TxMeasure};
-use dugite_mempool::{PoolPass, UtxoDelta};
+use dugite_mempool::{KeptSoFarView, MempoolRemoveReason, PoolPass, UtxoDelta};
+use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The verdict on one pooled transaction at `slot` under `params`: the MEMPOOL rule's own
 /// refusals, then the ledger's mempool reapplication (every state-dependent predicate; Phase-2
@@ -141,56 +145,203 @@ impl UtxoLookup for AfterPoolView<'_> {
     }
 }
 
-/// Revalidate the pool against the ledger a snapshot-slow-path rollback restored, with every
-/// insert excluded for the pass ([`dugite_mempool::Mempool::revalidate_atomically`], whose doc
-/// gives the exact scope: a submission validated before the pass is inserted after it
-/// unjudged, and the LedgerSeq fast-path rollback does not call this at all): the capacity is
-/// recomputed from `ledger` in the same critical section, every tx [`pooled_tx_verdict`]
-/// refuses leaves
-/// (with its in-pool descendants), and every other tx stays, whatever the capacity. Returns
-/// every hash that left the pool, cascaded descendants included (its length is the eviction
-/// count).
+/// A pass over the whole pool: each pooled tx judged in the pool's order, against a ledger with
+/// the txs kept before it applied (`revalidateTxsFor`, ouroboros-consensus 12.0.1
+/// `Mempool/Impl/Common.hs`: every tx goes to `reapplyTxs`, or after a hard fork through
+/// `applyTx` of the new era). The pool is not changed before [`Self::commit`], so a pass over a
+/// ledger that is no longer ours can be dropped.
 ///
-/// Each tx is judged, in the pool's order, against the ledger's UTxO as the txs kept before it
-/// leave it ([`KeptSoFarView`], the UTxO part of `reapplyTxs`' state threading): a tx chained
-/// on an earlier pooled tx stays; one that spends, reads or posts as collateral an output of
-/// a tx the pass removed, of a tx that comes after it, or one a kept tx before it spent, goes.
-/// It blocks for the whole pass: call it off the runtime's workers.
-///
-/// `_window` is the proof that the pass runs inside a sync window ([`dugite_mempool::
-/// Mempool::begin_sync`]): no submitter judges or inserts while it prunes the pool, and the
-/// waiters are woken when the window closes, not at the first eviction.
-pub(crate) fn revalidate_pool_after_rollback(
+/// The ledger decides alone. Do not refuse a tx here for what a block contained or for a validity
+/// bound: it would be a second model of the ledger's rules, and could refuse a tx that the ledger
+/// keeps. A tx that a block included finds its inputs spent.
+pub(super) struct JudgedPool<'a> {
+    pass: PoolPass<'a>,
+    pool: &'a dugite_mempool::Mempool,
+    ledger: &'a LedgerState,
+    /// In the pool's order.
+    refused: Vec<(TransactionHash, PooledTxRefusal)>,
+    /// The kept txs that were decoded again for a new era.
+    read_again: Vec<Arc<Transaction>>,
+}
+
+/// What a pass judges by, besides the ledger.
+pub(super) struct JudgeBy {
+    /// [`mempool_slot`].
+    pub(super) slot: u64,
+    /// [`with_horizon`].
+    pub(super) slot_config: dugite_ledger::plutus::SlotConfig,
+    /// The era that the pooled txs are to be of. The era history's: it can be ahead of a ledger
+    /// that was rolled back over a hard fork, and no tx is read back into an old era.
+    pub(super) era: dugite_primitives::era::Era,
+    /// Run the scripts and check the signatures again.
+    pub(super) rerun_phase2: bool,
+    /// These go, valid or not.
+    pub(super) evict: HashSet<TransactionHash>,
+}
+
+/// The txs whose scripts and signatures were checked again under `basis`, by a pass that came to
+/// nothing. They depend on nothing else that a block or a rollback changes, so the next pass does
+/// not check them again.
+#[derive(Default)]
+pub(super) struct CheckedAgain {
+    basis: Option<dugite_ledger::validation::Phase2Basis>,
+    pub(super) txs: HashMap<TransactionHash, Arc<Transaction>>,
+}
+
+impl CheckedAgain {
+    /// Keep what is of `basis`.
+    pub(super) fn under(&mut self, basis: dugite_ledger::validation::Phase2Basis) {
+        if basis.invalidates(self.basis.as_ref()) {
+            self.txs.clear();
+            self.basis = Some(basis);
+        }
+    }
+
+    /// The same object: another with this hash can have other witnesses.
+    fn has(&self, tx: &Arc<Transaction>) -> bool {
+        self.txs.get(&tx.hash).is_some_and(|t| Arc::ptr_eq(t, tx))
+    }
+}
+
+impl<'a> JudgedPool<'a> {
+    /// A pass that has judged nothing yet.
+    pub(super) fn new(
+        pool: &'a dugite_mempool::Mempool,
+        ledger: &'a LedgerState,
+        slot: u64,
+    ) -> Self {
+        JudgedPool {
+            pass: PoolPass::new(pool, pool_base(ledger, slot)),
+            pool,
+            ledger,
+            refused: Vec::new(),
+            read_again: Vec::new(),
+        }
+    }
+
+    /// Whether [`Self::commit`] is still right for the pool.
+    pub(super) fn is_of_this_pool(&self) -> bool {
+        self.pass.is_of_this_pool()
+    }
+
+    #[cfg(test)]
+    pub(super) fn refused(&self) -> Vec<TransactionHash> {
+        self.refused.iter().map(|(hash, _)| *hash).collect()
+    }
+
+    /// Judge the pooled txs that this has not judged yet, and say how many. `None` if `stop` said
+    /// so between two txs: then this is of no use any more.
+    ///
+    /// Off the runtime's workers.
+    pub(super) fn judge_added(
+        &mut self,
+        by: &JudgeBy,
+        checked: &mut CheckedAgain,
+        stop: impl Fn() -> bool,
+    ) -> Option<usize> {
+        let added = self.pass.added();
+        for tx in &added {
+            if stop() {
+                return None;
+            }
+            let outcome = if by.evict.contains(&tx.hash) {
+                Err(PooledTxRefusal::Leaving)
+            } else if tx.era == by.era {
+                let rerun = by.rerun_phase2 && !checked.has(tx);
+                let judged = reapplied(tx, &mut self.pass, self.ledger, by, rerun);
+                if rerun && judged.is_ok() {
+                    checked.txs.insert(tx.hash, tx.clone());
+                }
+                judged
+            } else {
+                read_in_new_era(tx, &mut self.pass, self.ledger, by)
+                    .map(|tx| self.read_again.push(tx))
+            };
+            if let Err(refusal) = outcome {
+                self.refused.push((tx.hash, refusal));
+            }
+        }
+        Some(added.len())
+    }
+}
+
+impl JudgedPool<'_> {
+    /// Change the pool accordingly, inside a sync window ([`dugite_mempool::Mempool::begin_sync`]).
+    /// `mined`: the txs of blocks applied since the last sync, which leave as such. `ledger`: the
+    /// one that this was judged on, for the submitters ([`PoolPass::finish`]). Returns how many
+    /// left, besides those.
+    pub(super) fn commit(
+        self,
+        mined: &HashSet<TransactionHash>,
+        ledger: Option<Arc<LedgerState>>,
+    ) -> usize {
+        let read_again = self.read_again.len();
+        for tx in self.read_again {
+            self.pool.replace_tx_object(tx);
+        }
+        let reason = |hash: &TransactionHash| match mined.contains(hash) {
+            true => MempoolRemoveReason::Mined,
+            false => MempoolRemoveReason::Evicted,
+        };
+        let refused = self.refused.iter();
+        let left = self
+            .pool
+            .remove_judged(refused.map(|(hash, _)| (*hash, reason(hash))));
+        self.pass.finish(left, ledger);
+        if read_again > 0 {
+            tracing::info!(
+                read_again,
+                "Mempool: read the pooled transactions again in the new ledger era"
+            );
+        }
+        let invalid = self
+            .refused
+            .iter()
+            .filter(|(hash, _)| !mined.contains(hash));
+        let texts: Vec<_> = invalid
+            .map(|(hash, why)| format!("{hash}: {why}"))
+            .collect();
+        if !texts.is_empty() {
+            // As cardano-node does (`TraceMempoolRemoveTxs`, one trace for each sync, `Info`):
+            // to lose a tx to a block or to time is normal.
+            tracing::info!(
+                removed = texts.len(),
+                remaining = self.pool.len(),
+                txs = %texts.join(", "),
+                "Mempool: removed the transactions that are no longer valid"
+            );
+        }
+        texts.len()
+    }
+}
+
+/// A pass and its commit, for tests that have a ledger at hand. Returns every hash that
+/// left.
+#[cfg(test)]
+pub(super) fn sync_pool(
     pool: &dugite_mempool::Mempool,
-    _window: &dugite_mempool::SyncWindow,
     ledger: &LedgerState,
-    ledger_era: dugite_primitives::era::Era,
+    era: dugite_primitives::era::Era,
     slot: u64,
     slot_config: &dugite_ledger::plutus::SlotConfig,
     rerun_phase2: bool,
-) -> Vec<dugite_primitives::hash::TransactionHash> {
-    // The accounts, proposals and the rest come from the ROLLED-BACK ledger, as the txs kept
-    // before a tx leave them: a vote whose proposal was undone goes, unless the tx that proposed
-    // it is in the pool before it (`GovActionsDoNotExist`).
-    let mut pass = PoolPass::new(pool, pool_base(ledger, slot));
-    let (capacity_params, capacity_era, endorser_block) = mempool_params(ledger, ledger_era);
-    pool.follow_ledger(slot, &capacity_params, capacity_era, endorser_block);
-    let removed = pool.revalidate_atomically(
-        Some((&capacity_params, capacity_era, endorser_block)),
-        |tx: &Transaction| match reapplied(tx, &mut pass, ledger, slot, slot_config, rerun_phase2) {
-            Ok(()) => true,
-            Err(refusal) => {
-                tracing::info!(
-                    tx_hash = %tx.hash.to_hex(),
-                    %refusal,
-                    "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
-                );
-                false
-            }
-        },
-    );
-    pass.finish(removed.len());
-    removed
+) -> Vec<TransactionHash> {
+    let by = JudgeBy {
+        slot,
+        slot_config: *slot_config,
+        era,
+        rerun_phase2,
+        evict: HashSet::new(),
+    };
+    let (params, _, endorser_block) = mempool_params(ledger, era);
+    pool.follow_ledger(slot, &params, era, endorser_block);
+    let mut judged = JudgedPool::new(pool, ledger, slot);
+    judged
+        .judge_added(&by, &mut CheckedAgain::default(), || false)
+        .expect("not stopped");
+    let left = judged.refused.iter().map(|(hash, _)| *hash).collect();
+    judged.commit(&HashSet::new(), None);
+    left
 }
 
 /// What the state of the pool is threaded over: the tip's ledger, with the parameters and the era
@@ -216,64 +367,56 @@ pub(super) fn pool_base(ledger: &LedgerState, slot: u64) -> Base<'_> {
 
 /// `reapplyTxs` for one pooled tx: judge it in what the txs kept before it leave, and add it.
 fn reapplied(
-    tx: &Transaction,
+    tx: &Arc<Transaction>,
     pass: &mut PoolPass<'_>,
     ls: &LedgerState,
-    slot: u64,
-    slot_config: &dugite_ledger::plutus::SlotConfig,
-    rerun_phase2: bool,
+    by: &JudgeBy,
+    rerun: bool,
 ) -> Result<(), PooledTxRefusal> {
     let params = &ls.epochs.protocol_params;
     pass.reapply(tx, |view, ctx| {
-        pooled_tx_verdict(tx, view, params, slot, slot_config, ctx, rerun_phase2)
+        pooled_tx_verdict(tx, view, params, by.slot, &by.slot_config, ctx, rerun)
     })
 }
 
-/// Re-decode the pool after a hard fork ([`super::serve::rematch_mempool_to_ledger_era`]). A
-/// re-decoded tx is judged by the FULL validation, Phase-2 included (consensus sends it through
-/// `applyTx`), in what the txs before it leave. Those already of the new era are only reapplied,
-/// and none leaves here for it: the sweep that follows judges them.
-pub(super) fn rematch_pool(
-    pool: &dugite_mempool::Mempool,
+/// After a hard fork: read a pooled tx again in the new era ([`super::serve::read_in_era`]),
+/// judge it by the full validation, scripts included (consensus sends it through `applyTx`,
+/// `HardFork/Combinator/Mempool.hs` `foldApplyTxs`), in what the txs before it leave, and add it.
+///
+/// That is done with `DoNotIntervene`, whoever sent the tx: its scripts give it its `is_valid`.
+/// Every `GenTxId` is announced under the era of the pool, so one that the new era's decoder
+/// refuses goes.
+fn read_in_new_era(
+    tx: &Transaction,
+    pass: &mut PoolPass<'_>,
     ls: &LedgerState,
-    ledger_era: u16,
-    slot: u64,
-    slot_config: &dugite_ledger::plutus::SlotConfig,
-) -> usize {
-    // Only a pool with txs of another era needs the state.
-    let mut pass = None;
-    super::serve::rematch_mempool_to_ledger_era(pool, ledger_era, |tx| {
-        let (pass, order) = pass.get_or_insert_with(|| {
-            let pass = PoolPass::new(pool, pool_base(ls, slot));
-            (pass, pool.tx_hashes_ordered().into_iter())
-        });
-        let before = order.by_ref().take_while(|hash| *hash != tx.hash);
-        for earlier in before.filter_map(|hash| pool.get_tx(&hash)) {
-            // One that was re-decoded is behind the last `tx`, which `order` has passed.
-            let _ = reapplied(&earlier, pass, ls, slot, slot_config, false);
-        }
-        let only_a_script_failed = |refusal: &PooledTxRefusal| match refusal {
-            PooledTxRefusal::Invalid(errors) => {
-                dugite_ledger::validation::only_a_script_failed(errors)
-            }
-            _ => false,
-        };
-        let judge = |tx: &Transaction| {
-            pass.reapply(tx, |view, ctx| {
-                dugite_ledger::validation::validate_transaction_with_context(
-                    tx,
-                    view,
-                    &ls.epochs.protocol_params,
-                    slot,
-                    tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64),
-                    Some(slot_config),
-                    ctx.clone().of_a_pooled_tx(),
-                )
-                .map_err(PooledTxRefusal::Invalid)
-            })
-        };
-        dugite_ledger::validation::judge_by_its_scripts(tx, only_a_script_failed, judge).is_ok()
-    })
+    by: &JudgeBy,
+) -> Result<Arc<Transaction>, PooledTxRefusal> {
+    let mut tx = super::serve::read_in_era(tx, by.era).ok_or(PooledTxRefusal::NotOfThisEra)?;
+    let only_a_script_failed = |refusal: &PooledTxRefusal| match refusal {
+        PooledTxRefusal::Invalid(errors) => dugite_ledger::validation::only_a_script_failed(errors),
+        _ => false,
+    };
+    dugite_ledger::validation::judge_by_its_scripts(&mut tx, only_a_script_failed, |tx| {
+        pass.judge(tx, |view, ctx| {
+            dugite_ledger::validation::validate_transaction_with_context(
+                tx,
+                view,
+                &ls.epochs.protocol_params,
+                by.slot,
+                tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64),
+                Some(&by.slot_config),
+                ctx.clone().of_a_pooled_tx(),
+            )
+            .map_err(PooledTxRefusal::Invalid)
+        })
+    })?;
+    if !tx.is_valid {
+        tx = dugite_serialization::with_validity(tx, false);
+    }
+    let tx = Arc::new(tx);
+    pass.apply(&tx)?;
+    Ok(tx)
 }
 
 /// The slot the mempool judges txs at, for a ledger whose tip is `tip`: the one after the tip's.
@@ -350,83 +493,6 @@ pub(crate) fn with_horizon(
     config
 }
 
-/// The sweep after a block: every pooled tx is judged again, in FIFO order, against `ls`, the
-/// ledger with the block applied, as the pooled txs kept before it leave its UTxO
-/// ([`KeptSoFarView`]) and the rest of it ([`PoolPass`]), and leaves the pool if it is refused.
-///
-/// The ledger decides alone, as in Haskell. `revalidateTxsFor'` (ouroboros-consensus 5.5.0.0
-/// `Mempool/Impl/Common.hs` L485-496) hands every pooled tx to `reapplyTxs` over the new
-/// ledger state; it is not told what the block contained. Do not refuse a tx here for what the
-/// block contained or for a validity bound: it would be a second model of the ledger's rules,
-/// and could refuse a tx that the ledger keeps.
-///
-/// The caller has removed the block's own txs from the pool, so an output that the block both
-/// made and spent is neither in `ls` nor in the pool. Returns every hash that left the pool:
-/// each tx the sweep refused, followed by the in-pool descendants that left with it. `slot` is
-/// the mempool's, [`mempool_slot`].
-///
-/// A sweep that removed something logs one info line that names every tx with its reason, as
-/// cardano-node does (`TraceMempoolRemoveTxs`, one trace per sync, `Info`): losing a tx to a
-/// block or to time is normal. Haskell judges a descendant for itself; here it leaves with the
-/// tx it depends on, which is its reason.
-pub(crate) fn sweep_pool_after_block(
-    pool: &dugite_mempool::Mempool,
-    ls: &LedgerState,
-    slot: u64,
-    slot_config: &dugite_ledger::plutus::SlotConfig,
-    rerun_phase2: bool,
-) -> Vec<dugite_primitives::hash::TransactionHash> {
-    let mut pass = PoolPass::new(pool, pool_base(ls, slot));
-    let mut refusals = Vec::new();
-    let removed = pool.revalidate_all(|tx| {
-        // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
-        // `defaultReapplyValidatedTx @"MEMPOOL"`; its own checks are not
-        // `lblStatic`), then every state-dependent predicate: the one verdict the
-        // forge-time snapshot uses as well ([`pooled_tx_verdict`]).
-        match reapplied(tx, &mut pass, ls, slot, slot_config, rerun_phase2) {
-            Ok(()) => true,
-            Err(refusal) => {
-                refusals.push((tx.hash, refusal));
-                false
-            }
-        }
-    });
-    pass.finish(removed.len());
-    if !removed.is_empty() {
-        tracing::info!(
-            removed = removed.len(),
-            remaining = pool.len(),
-            txs = %removed_txs(&removed, &refusals),
-            "Mempool: removed the transactions that are not valid after the new block"
-        );
-    }
-    removed
-}
-
-/// The txs a sweep removed, each with its reason. `removed` lists each refused tx followed by
-/// the descendants that left with it, and `refusals` the refused ones in the same order.
-fn removed_txs(
-    removed: &[dugite_primitives::hash::TransactionHash],
-    refusals: &[(dugite_primitives::hash::TransactionHash, PooledTxRefusal)],
-) -> String {
-    let mut refusals = refusals.iter().peekable();
-    let mut refused = None;
-    let txs: Vec<String> = removed
-        .iter()
-        .map(
-            |hash| match (refusals.next_if(|(tx, _)| tx == hash), refused) {
-                (Some((_, refusal)), _) => {
-                    refused = Some(hash);
-                    format!("{hash}: {refusal}")
-                }
-                (None, Some(parent)) => format!("{hash}: depends on {parent}"),
-                (None, None) => hash.to_string(),
-            },
-        )
-        .collect();
-    txs.join(", ")
-}
-
 #[derive(Debug)]
 pub(crate) enum PooledTxRefusal {
     AllInputsSpent,
@@ -435,6 +501,10 @@ pub(crate) enum PooledTxRefusal {
     Invalid(Vec<ValidationError>),
     /// The era rules did not apply it after the txs before it.
     NotApplied(dugite_ledger::state::LedgerError),
+    /// The decoder of the ledger's era does not read it.
+    NotOfThisEra,
+    /// It is to leave the pool whether or not it is valid.
+    Leaving,
 }
 
 impl From<dugite_ledger::state::LedgerError> for PooledTxRefusal {
@@ -453,6 +523,8 @@ impl std::fmt::Display for PooledTxRefusal {
                 f.write_str(&errors.join("; "))
             }
             Self::NotApplied(error) => error.fmt(f),
+            Self::NotOfThisEra => f.write_str("it is not a transaction of the ledger's era"),
+            Self::Leaving => f.write_str("it was in a block of ours that was refused"),
         }
     }
 }
@@ -500,6 +572,12 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
 /// modelled for the PARAMETER change only; a governance enactment other than a parameter
 /// update, a committee change, and the re-decode of pooled txs in a new era at a hard fork are
 /// not applied at the tick. The era sweep after the fork block handles the last.
+///
+/// The pool may be behind the ledger: it is synced by a task of its own ([`super::pool_sync`]).
+/// Nothing here relies on its being in step. Every tx taken is judged on `base`, and what a tx
+/// before it made is read from that tx. The scripts run again as `recorded_basis` says.
+///
+/// Txs in `leaving` are not taken.
 pub(crate) fn forge_snapshot(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
@@ -507,6 +585,7 @@ pub(crate) fn forge_snapshot(
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
+    leaving: &HashSet<TransactionHash>,
 ) -> Vec<Transaction> {
     if mempool.is_empty() {
         return Vec::new();
@@ -529,8 +608,17 @@ pub(crate) fn forge_snapshot(
         forge_slot,
         recorded_basis,
         max_count,
+        leaving,
     )
 }
+
+/// How long the forger looks for transactions (`unpreparedTimeLimit`, ouroboros-consensus 12.0.1
+/// `NodeKernel/Forge.hs`). What it has by then goes into the block. An unoptimized build may take
+/// longer in the tests that count what a block takes.
+const SELECT_FOR: Duration = match cfg!(all(test, debug_assertions)) {
+    true => Duration::from_secs(30),
+    false => Duration::from_millis(100),
+};
 
 /// [`forge_snapshot`] without the rule for the first block of an epoch.
 fn snapshot_at(
@@ -540,12 +628,12 @@ fn snapshot_at(
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
+    leaving: &HashSet<TransactionHash>,
 ) -> Vec<Transaction> {
     let ls = base.state();
     let ticked = ls.protocol_params_after_tick(forge_slot.0);
     let mut sequence =
         dugite_ledger::state::block_sequence::BlockSequence::new(ls, &ticked, forge_slot.0);
-    let view = dugite_ledger::utxo::CompositeUtxoView::new(base, mempool.virtual_utxo_snapshot());
     let era = ls.era_at_slot_after_tick(forge_slot.0);
     forge_snapshot_by(
         mempool,
@@ -553,18 +641,28 @@ fn snapshot_at(
         forge_slot,
         recorded_basis,
         max_count,
-        |tx, params, rerun| {
+        |tx, view, params, rerun| {
+            if leaving.contains(&tx.hash) {
+                return Err(PooledTxRefusal::Leaving);
+            }
+            if tx.era != era {
+                // Known difference: cardano-node reads it in the new era here too
+                // (`rematchValidatedTxs`, `HardFork/Combinator/Mempool.hs`). The sync does that
+                // ([`read_in_new_era`]), so between the first block of a new era and the end of
+                // the sync with it a block of ours lacks the txs from before.
+                return Err(PooledTxRefusal::NotOfThisEra);
+            }
             let ctx = sequence.context(tx);
-            pooled_tx_verdict(tx, &view, params, forge_slot.0, slot_config, &ctx, rerun)?;
+            pooled_tx_verdict(tx, view, params, forge_slot.0, slot_config, &ctx, rerun)?;
             drop(ctx);
             sequence
-                .accept(tx, &view)
+                .accept(tx, view)
                 .map_err(PooledTxRefusal::NotApplied)?;
             // `txNonDistinctRefScriptsSize` over the state the tx applies to: every input of an
             // accepted tx resolves in `view`, and an outpoint names one output for ever, so this
             // is what the block rule counts (or, below PV 11, no less: that rule does not see
             // the outputs of the block's own txs). `0` before Conway.
-            Ok(dugite_mempool::capacity::ref_scripts_bytes(tx, &view, era))
+            Ok(dugite_mempool::capacity::ref_scripts_bytes(tx, view, era))
         },
     )
 }
@@ -595,6 +693,7 @@ fn forge_snapshot_by(
     max_count: usize,
     verdict: impl FnMut(
         &Transaction,
+        &KeptSoFarView<'_, LedgerView<'_>>,
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
     ) -> Result<u64, PooledTxRefusal>,
@@ -603,7 +702,6 @@ fn forge_snapshot_by(
     let ls = base.state();
     let recorded_basis = recorded_basis.filter(|_| !base.is_parent());
     let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
-    let on_chain = |i: &TransactionInput| base.contains(i);
     let capacity = block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0));
     let (txs, dropped) = select(
         mempool,
@@ -612,7 +710,8 @@ fn forge_snapshot_by(
         rerun_phase2,
         max_count,
         capacity,
-        on_chain,
+        base,
+        started + SELECT_FOR,
         verdict,
     );
     let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -653,9 +752,11 @@ fn select(
     rerun_phase2: bool,
     max_count: usize,
     capacity: TxMeasure,
-    on_chain: impl Fn(&TransactionInput) -> bool,
+    base: &LedgerView<'_>,
+    until: Instant,
     mut verdict: impl FnMut(
         &Transaction,
+        &KeptSoFarView<'_, LedgerView<'_>>,
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
     ) -> Result<u64, PooledTxRefusal>,
@@ -663,28 +764,20 @@ fn select(
     // The UTxO the block being assembled has produced and consumed so far, on top of the ledger's.
     //
     // `computeSnapshot` threads the ledger state through `reapplyTxs`, so every tx is judged
-    // against the outputs of the txs ACCEPTED before it. The verdict here reads the pool's virtual
-    // UTxO instead, which still lists the outputs of a tx this snapshot left out (a TTL expired at
-    // the forging slot, a fee the new parameters refuse), and of a tx that left the pool after the
-    // view was taken. So every input, reference input and collateral input of a candidate must
-    // resolve against the ledger's UTxO or an output of an earlier accepted tx, and not be spent
-    // by one; a tx that fails this is left out, and with it everything that spends its outputs.
+    // against the outputs of the txs ACCEPTED before it. One that this snapshot left out made
+    // nothing, and everything that needs its outputs is left out with it.
     let mut block = UtxoDelta::default();
     let mut dropped = 0usize;
-    let accept = |tx: &Transaction| {
-        if let Some(input) = block.unresolved(tx, &on_chain) {
-            tracing::warn!(
-                target: "forge",
-                tx = %tx.hash,
-                slot = forge_slot.0,
-                input = %format!("{}#{}", input.transaction_id, input.index),
-                "TraceForgeDropUnresolvedInput: an input is neither on chain nor produced by an \
-                 earlier tx of the block — left out of the block (kept in the pool)"
-            );
-            dropped += 1;
-            return None;
-        }
-        match verdict(tx, ticked, rerun_phase2) {
+    let accept = |tx: &Arc<Transaction>| {
+        let view = block.view(base);
+        let missing = tx.all_inputs().find(|input| !view.contains(input));
+        let verdict = match missing {
+            Some(input) => Err(PooledTxRefusal::Invalid(vec![
+                ValidationError::BadInputsUTxO(vec![input.clone()]),
+            ])),
+            None => verdict(tx, &view, ticked, rerun_phase2),
+        };
+        match verdict {
             Ok(ref_scripts) => {
                 // Accepted before the budget check: a tx that does not fit ends the selection
                 // (a strict prefix), so nothing after it reads this record.
@@ -692,13 +785,15 @@ fn select(
                 Some(ref_scripts)
             }
             Err(why) => {
-                tracing::warn!(
+                // Not a warning: until the pool is synced with a new block, it still has the
+                // txs of that block and those it made invalid.
+                tracing::debug!(
                     target: "forge",
                     tx = %tx.hash,
                     slot = forge_slot.0,
-                    ?why,
-                    "TraceForgeDropInvalidAtTick: tx no longer applies to the ledger ticked \
-                     to the forging slot — left out of the block (kept in the pool)"
+                    %why,
+                    "TraceForgeDropInvalidAtTick: the transaction does not apply to the ledger \
+                     ticked to the forging slot, and is left out of the block"
                 );
                 dropped += 1;
                 None
@@ -711,6 +806,7 @@ fn select(
         capacity.ex_mem,
         capacity.ex_steps,
         capacity.ref_scripts_bytes,
+        Some(until),
         accept,
     );
     (txs, dropped)
@@ -849,8 +945,8 @@ pub(super) mod tests {
         ls: &LedgerState,
         slot: u64,
     ) -> Vec<Hash32> {
-        let window = futures::executor::block_on(pool.begin_sync());
-        revalidate_pool_after_rollback(pool, &window, ls, Era::Conway, slot, &slot_config(), false)
+        let _window = futures::executor::block_on(pool.begin_sync());
+        sync_pool(pool, ls, ls.era, slot, &slot_config(), false)
     }
 
     fn snapshot(pool: &dugite_mempool::Mempool, ls: &LedgerState, slot: u64) -> Vec<Hash32> {
@@ -862,6 +958,7 @@ pub(super) mod tests {
             SlotNo(slot),
             Some(&basis),
             500,
+            &Default::default(),
         )
         .iter()
         .map(|t| t.hash)
@@ -934,17 +1031,8 @@ pub(super) mod tests {
         let slot = ls.first_slot_of_epoch(4) + 10;
         for rerun_phase2 in [false, true] {
             let began = std::time::Instant::now();
-            let window = pool.begin_sync().await;
-            let removed = revalidate_pool_after_rollback(
-                &pool,
-                &window,
-                &ls,
-                Era::Conway,
-                slot,
-                &slot_config(),
-                rerun_phase2,
-            );
-            drop(window);
+            let _window = pool.begin_sync().await;
+            let removed = sync_pool(&pool, &ls, ls.era, slot, &slot_config(), rerun_phase2);
             eprintln!(
                 "MEASURED rollback pass over a full pool: {n} txs, rerun_phase2={rerun_phase2}, \
                  {} evicted, window held {:?}",
@@ -971,17 +1059,8 @@ pub(super) mod tests {
         let pool = Arc::new(pool(vec![valid, vanished, child]));
 
         let slot = ls.first_slot_of_epoch(4) + 10;
-        let window = pool.begin_sync().await;
-        let removed = revalidate_pool_after_rollback(
-            &pool,
-            &window,
-            &ls,
-            Era::Conway,
-            slot,
-            &slot_config(),
-            false,
-        );
-        drop(window);
+        let _window = pool.begin_sync().await;
+        let removed = sync_pool(&pool, &ls, ls.era, slot, &slot_config(), false);
         assert_eq!(removed, vec![vanished_h]);
         assert_eq!(pool.tx_hashes_ordered(), vec![valid_h, child_h]);
         assert_eq!(
@@ -1068,6 +1147,7 @@ pub(super) mod tests {
             SlotNo(slot),
             Some(&basis),
             500,
+            &Default::default(),
         );
         let hashes = forged.iter().map(|t| t.hash).collect();
         let verdict = ls.clone().apply_block(
@@ -1473,8 +1553,6 @@ pub(super) mod tests {
         let of_p = outpoint(0x01, 0);
         let s = tx(0x03, of_p.clone(), 9_600_000, 400_000);
         for (before, spender, spent) in [(vec![], &p, on_chain), (vec![&p], &s, of_p)] {
-            let pooled = before.iter().copied().chain([spender]).cloned().collect();
-            let pool = pool(pooled);
             for how in [Use::Spend, Use::Read, Use::Collateral] {
                 let mut user = user_of(0x02, spent.clone(), how);
                 if matches!(how, Use::Spend) {
@@ -1483,13 +1561,13 @@ pub(super) mod tests {
                 }
                 let mut kept = UtxoDelta::default();
                 for t in &before {
-                    kept.record(t);
+                    kept.record(&Arc::new((*t).clone()));
                 }
-                let view = kept.view(&ls.utxo.utxo_set, &pool);
+                let view = kept.view(&ls.utxo.utxo_set);
                 assert!(view.contains(&spent), "{how:?}: control, not spent yet");
                 assert!(view.lookup(&spent).is_some(), "{how:?}: control");
-                kept.record(spender);
-                let view = kept.view(&ls.utxo.utxo_set, &pool);
+                kept.record(&Arc::new(spender.clone()));
+                let view = kept.view(&ls.utxo.utxo_set);
                 assert!(!view.contains(&spent), "{how:?}");
                 assert!(view.lookup(&spent).is_none(), "{how:?}");
                 let params = &ls.epochs.protocol_params;
@@ -1602,7 +1680,7 @@ pub(super) mod tests {
         let mut made = UtxoDelta::default();
         let by_the_rules = copy.revalidate_all(|tx| {
             let major = params.protocol_version_major;
-            let view = made.view(&ls.utxo.utxo_set, &copy);
+            let view = made.view(&ls.utxo.utxo_set);
             let kept = dugite_tx_admission::mempool_only_refusal(tx, &ctx, major, &view).is_none()
                 && dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
                     tx,
@@ -1616,11 +1694,11 @@ pub(super) mod tests {
                 )
                 .is_ok();
             if kept {
-                made.record(tx);
+                made.record(&Arc::new(tx.clone()));
             }
             kept
         });
-        let removed = sweep_pool_after_block(pool, ls, slot, &slot_config(), false);
+        let removed = sync_pool(pool, ls, ls.era, slot, &slot_config(), false);
         assert_eq!(removed, by_the_rules, "refused by the whole rules");
         assert_eq!(pool.tx_hashes_ordered(), copy.tx_hashes_ordered());
         removed
@@ -1759,7 +1837,7 @@ pub(super) mod tests {
             let pool = pool(vec![a]);
             let slot = ls.first_slot_of_epoch(4) + 10;
             let swept = catch_unwind(AssertUnwindSafe(|| {
-                sweep_pool_after_block(&pool, &ls, slot, &slot_config(), false)
+                sync_pool(&pool, &ls, ls.era, slot, &slot_config(), false)
             }));
             if kind == "none" {
                 assert_eq!(swept.expect("control: every output decodes"), vec![]);
@@ -1798,7 +1876,10 @@ pub(super) mod tests {
                     tracing::Level::INFO => {
                         let mut fields = Fields(Default::default());
                         event.record(&mut fields);
-                        seen.infos.push(fields.0);
+                        // Not the line on the pool's capacity.
+                        if fields.0.contains_key("removed") {
+                            seen.infos.push(fields.0);
+                        }
                     }
                     _ => {}
                 }
@@ -1818,10 +1899,12 @@ pub(super) mod tests {
         let subscriber = tracing_subscriber::registry().with(Record(seen.clone()));
         crate::test_log::keep_callsites_live();
         let removed = tracing::subscriber::with_default(subscriber, || {
-            sweep_pool_after_block(&pool, &ls, slot, &slot_config(), false)
+            sync_pool(&pool, &ls, ls.era, slot, &slot_config(), false)
         });
         assert_eq!(pool.len(), 1);
-        assert_eq!(removed, hashes, "each refused tx, then its descendants");
+        let [lost_h, child_h, grandchild_h, expired_h] = hashes;
+        let in_order = [lost_h, child_h, expired_h, grandchild_h];
+        assert_eq!(removed, in_order, "in the pool's order");
 
         let seen = seen.lock().unwrap();
         assert_eq!(seen.warnings, 0);
@@ -1842,8 +1925,8 @@ pub(super) mod tests {
         );
         for dependent in [child, grandchild] {
             assert!(
-                reason_of(dependent).starts_with(&format!("depends on {lost}")),
-                "{txs}"
+                reason_of(dependent).starts_with(dugite_tx_admission::ALL_INPUTS_SPENT_TEXT),
+                "judged like the others: {txs}"
             );
         }
         assert!(reason_of(expired).contains("TTL expired"), "{txs}");
@@ -1957,7 +2040,7 @@ pub(super) mod tests {
             let left = |pool: &dugite_mempool::Mempool| (pool.len() == 1, ends);
 
             let swept = pool(vec![t.clone()]);
-            sweep_pool_after_block(&swept, &ls, slot, &slot_config(), false);
+            sync_pool(&swept, &ls, ls.era, slot, &slot_config(), false);
             assert_eq!(left(&swept), (stays, ends));
 
             let rolled_back = Arc::new(pool(vec![t.clone()]));
@@ -2267,6 +2350,7 @@ pub(super) mod tests {
             SlotNo(slot),
             Some(&basis),
             500,
+            &Default::default(),
         );
         let forged_hashes: Vec<Hash32> = forged.iter().map(|t| t.hash).collect();
 
@@ -2414,7 +2498,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 Some(&basis),
                 500,
-                |_, _, rerun| {
+                |_, _, _, rerun| {
                     seen.push(rerun);
                     Ok(0)
                 },
@@ -2450,7 +2534,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 recorded,
                 500,
-                |_, params, rerun| {
+                |_, _, params, rerun| {
                     calls.push((params.protocol_version_major, rerun));
                     Ok(0)
                 },
@@ -2569,7 +2653,7 @@ pub(super) mod tests {
             SlotNo(ls.first_slot_of_epoch(4) + 10),
             Some(&basis),
             500,
-            |_, _, _| Ok(0),
+            |_, _, _, _| Ok(0),
         )
         .iter()
         .map(|t| t.hash)
@@ -2705,6 +2789,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 recorded,
                 500,
+                &Default::default(),
             )
             .iter()
             .map(|t| t.hash)
@@ -2734,46 +2819,29 @@ pub(super) mod tests {
     /// and produces only its collateral return, at index `|outputs|`.
     #[test]
     fn the_block_delta_records_the_ledger_effect_of_each_validity_tag() {
-        let on_chain = |i: &TransactionInput| i.transaction_id == Hash32::from_bytes([0xA1; 32]);
-        let spend = |tag: u8, input: TransactionInput| tx(tag, input, 10_000_000, 600_000);
+        let mut on_chain = dugite_ledger::utxo::UtxoSet::new();
+        for index in 0..3 {
+            on_chain.insert(outpoint(0xA1, index), output(10_000_000));
+        }
+        let spend =
+            |tag: u8, input: TransactionInput| Arc::new(tx(tag, input, 10_000_000, 600_000));
 
         let mut block = UtxoDelta::default();
-        let valid = spend(0x01, outpoint(0xA1, 0));
-        assert!(block.unresolved(&valid, &on_chain).is_none());
-        block.record(&valid);
-        let again = spend(0x02, outpoint(0xA1, 0));
-        assert_eq!(
-            block.unresolved(&again, &on_chain),
-            Some(&outpoint(0xA1, 0)),
-            "spent by an earlier tx of the block"
-        );
-        assert!(block
-            .unresolved(&spend(0x03, outpoint(0x01, 0)), &on_chain)
-            .is_none());
+        block.record(&spend(0x01, outpoint(0xA1, 0)));
+        let there = |block: &UtxoDelta, input| block.view(&on_chain).contains(&input);
+        assert!(!there(&block, outpoint(0xA1, 0)), "spent by the block");
+        assert!(there(&block, outpoint(0xA1, 1)));
+        assert!(there(&block, outpoint(0x01, 0)), "made by the block");
 
         let mut block = UtxoDelta::default();
-        let mut invalid = spend(0x04, outpoint(0xA1, 1));
+        let mut invalid = tx(0x04, outpoint(0xA1, 1), 10_000_000, 600_000);
         invalid.is_valid = false;
         invalid.body.collateral = vec![outpoint(0xA1, 2)];
         invalid.body.collateral_return = Some(output(1_000_000));
-        block.record(&invalid);
-        assert!(
-            block
-                .unresolved(&spend(0x05, outpoint(0xA1, 1)), &on_chain)
-                .is_none(),
-            "the inputs of a phase-2-invalid tx are not spent"
-        );
-        assert!(block
-            .unresolved(&spend(0x06, outpoint(0xA1, 2)), &on_chain)
-            .is_some());
-        assert!(
-            block
-                .unresolved(&spend(0x07, outpoint(0x04, 1)), &on_chain)
-                .is_none(),
-            "the collateral return is output |outputs|"
-        );
-        assert!(block
-            .unresolved(&spend(0x08, outpoint(0x04, 0)), &on_chain)
-            .is_some());
+        block.record(&Arc::new(invalid));
+        assert!(there(&block, outpoint(0xA1, 1)), "its inputs are not spent");
+        assert!(!there(&block, outpoint(0xA1, 2)));
+        assert!(there(&block, outpoint(0x04, 1)), "output |outputs|");
+        assert!(!there(&block, outpoint(0x04, 0)));
     }
 }

@@ -571,9 +571,7 @@ async fn pool_a_failing_script_and_a_payment(h: &Harness) -> Hash32 {
         }
         ls.epochs.protocol_params.cost_models = cost_models.clone();
         // The pool's verdicts stand on the tip's basis (PV9, these cost models).
-        *h.node.mempool_phase2_basis.lock().unwrap() = Some(
-            dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params),
-        );
+        h.node.pool_sync.set_basis(&ls.epochs.protocol_params);
     }
     let failing = signed_failing_mint(&sk, input(0x6a), input(0x6b), &cost_models);
     let payment = signed_spend(&sk, input(0x6c), 10_000_000);

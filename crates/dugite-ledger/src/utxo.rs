@@ -4,6 +4,7 @@ use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
 use dugite_primitives::value::Lovelace;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::utxo_store::UtxoStore;
 
@@ -108,7 +109,7 @@ impl<U: UtxoLookup> UtxoLookup for CompositeUtxoView<'_, U> {
 /// managed separately during snapshot save/load.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UtxoSet {
-    utxos: HashMap<TransactionInput, TransactionOutput>,
+    utxos: Entries,
     /// Secondary index: address → set of TransactionInputs at that address.
     /// Skipped during serialization and rebuilt on load via `rebuild_address_index()`.
     #[serde(skip)]
@@ -141,12 +142,82 @@ pub struct UtxoSet {
     /// This state has no UTxO set, see [`Self::absent`]. Never persisted.
     #[serde(skip)]
     absent: bool,
+    /// What lookups are answered from, see [`Self::of_view`]. Never persisted.
+    #[serde(skip)]
+    view: Option<std::sync::Arc<crate::utxo_store::UtxoReadView>>,
+}
+
+/// The entries of a set without a store. It is saved as a map, whichever it is.
+#[derive(Debug, Clone)]
+enum Entries {
+    Own(HashMap<TransactionInput, TransactionOutput>),
+    /// See [`UtxoSet::share`].
+    Shared(imbl::HashMap<TransactionInput, Arc<TransactionOutput>>),
+}
+
+impl Default for Entries {
+    fn default() -> Self {
+        Entries::Own(HashMap::new())
+    }
+}
+
+impl Entries {
+    fn get(&self, input: &TransactionInput) -> Option<&TransactionOutput> {
+        match self {
+            Entries::Own(entries) => entries.get(input),
+            Entries::Shared(entries) => entries.get(input).map(|output| &**output),
+        }
+    }
+
+    fn insert(&mut self, input: TransactionInput, output: TransactionOutput) {
+        match self {
+            Entries::Own(entries) => drop(entries.insert(input, output)),
+            Entries::Shared(entries) => drop(entries.insert(input, Arc::new(output))),
+        }
+    }
+
+    fn remove(&mut self, input: &TransactionInput) -> Option<TransactionOutput> {
+        match self {
+            Entries::Own(entries) => entries.remove(input),
+            Entries::Shared(entries) => entries.remove(input).map(Arc::unwrap_or_clone),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Entries::Own(entries) => entries.len(),
+            Entries::Shared(entries) => entries.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn iter(&self) -> Box<dyn Iterator<Item = (&TransactionInput, &TransactionOutput)> + '_> {
+        match self {
+            Entries::Own(entries) => Box::new(entries.iter()),
+            Entries::Shared(entries) => Box::new(entries.iter().map(|(i, o)| (i, &**o))),
+        }
+    }
+}
+
+impl Serialize for Entries {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.iter())
+    }
+}
+
+impl<'de> Deserialize<'de> for Entries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        HashMap::deserialize(deserializer).map(Entries::Own)
+    }
 }
 
 impl UtxoSet {
     pub fn new() -> Self {
         UtxoSet {
-            utxos: HashMap::new(),
+            utxos: Entries::default(),
             address_index: HashMap::new(),
             indexing_enabled: true,
             store: None,
@@ -154,6 +225,7 @@ impl UtxoSet {
             store_paired: false,
             drained_at_attach: false,
             absent: false,
+            view: None,
         }
     }
 
@@ -165,6 +237,44 @@ impl UtxoSet {
         UtxoSet {
             absent: true,
             ..Self::new()
+        }
+    }
+
+    /// The set of a state that was copied from the live ledger, whose store `view` is of: it
+    /// answers lookups from there. Anything else panics, as on [`Self::absent`].
+    pub fn of_view(view: crate::utxo_store::UtxoReadView) -> Self {
+        UtxoSet {
+            view: Some(std::sync::Arc::new(view)),
+            ..Self::absent()
+        }
+    }
+
+    /// The set as it is now, to look outputs up in while blocks are applied to this one. It has no
+    /// index of addresses. Without a store it is a full copy unless [`Self::share`] was called.
+    pub fn as_it_is(&self) -> Self {
+        if let Some(view) = &self.view {
+            return UtxoSet {
+                view: Some(view.clone()),
+                ..Self::absent()
+            };
+        }
+        match self.read_view() {
+            Some(view) => Self::of_view(view),
+            None => UtxoSet {
+                utxos: self.utxos.clone(),
+                indexing_enabled: false,
+                ..Self::new()
+            },
+        }
+    }
+
+    /// Make [`Self::as_it_is`] cheap for a set in memory, for a node that runs: from here on
+    /// a copy shares its entries. A change costs more then, so a replay goes without. Nothing to
+    /// do with a store.
+    pub fn share(&mut self) {
+        if let Entries::Own(entries) = &mut self.utxos {
+            let entries = std::mem::take(entries).into_iter();
+            self.utxos = Entries::Shared(entries.map(|(i, o)| (i, Arc::new(o))).collect());
         }
     }
 
@@ -227,8 +337,7 @@ impl UtxoSet {
         self.store = Some(store);
         self.absent = false;
         // Clear in-memory data to free RAM
-        self.utxos.clear();
-        self.utxos.shrink_to_fit();
+        self.utxos = Entries::default();
     }
 
     /// Detach and return the LSM-backed store, reverting to in-memory mode.
@@ -316,7 +425,7 @@ impl UtxoSet {
             return;
         }
         self.address_index.clear();
-        for (input, output) in &self.utxos {
+        for (input, output) in self.utxos.iter() {
             visit(input, output);
             self.address_index
                 .entry(output.address.clone())
@@ -350,6 +459,9 @@ impl UtxoSet {
     /// Look up a UTxO by input reference.
     /// Returns an owned value (cloned from HashMap or deserialized from LSM).
     pub fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
+        if let Some(view) = &self.view {
+            return view.lookup(input);
+        }
         self.assert_present();
         if let Some(ref store) = self.store {
             return store.lookup(input);
@@ -449,7 +561,7 @@ impl UtxoSet {
             return Vec::new();
         }
         let mut out: Vec<(TransactionInput, TransactionOutput)> = Vec::new();
-        for (input, output) in &self.utxos {
+        for (input, output) in self.utxos.iter() {
             if out.len() >= max_items {
                 break;
             }
@@ -519,11 +631,14 @@ impl UtxoSet {
 
     /// Check if a UTxO exists
     pub fn contains(&self, input: &TransactionInput) -> bool {
+        if let Some(view) = &self.view {
+            return view.contains(input);
+        }
         self.assert_present();
         if let Some(ref store) = self.store {
             return store.contains(input);
         }
-        self.utxos.contains_key(input)
+        self.utxos.get(input).is_some()
     }
 
     /// Apply a transaction: consume inputs, produce outputs
@@ -593,7 +708,7 @@ impl UtxoSet {
         if let Some(ref store) = self.store {
             return store.total_lovelace();
         }
-        self.utxos.values().fold(Lovelace(0), |acc, output| {
+        self.utxos.iter().fold(Lovelace(0), |acc, (_, output)| {
             Lovelace(acc.0.saturating_add(output.value.coin.0))
         })
     }
@@ -664,7 +779,7 @@ impl UtxoSet {
             store.scan_all(|input, output| f(&input, &output));
             return;
         }
-        for (k, v) in &self.utxos {
+        for (k, v) in self.utxos.iter() {
             f(k, v);
         }
     }
@@ -700,6 +815,7 @@ impl Clone for UtxoSet {
             store_paired: false,
             drained_at_attach: false,
             absent: self.absent,
+            view: self.view.clone(),
         }
     }
 }
@@ -1102,6 +1218,57 @@ mod tests {
         // A rollback with no open journal is a no-op.
         set.rollback_journal();
         assert!(set.contains(&input(3)));
+    }
+
+    /// A copy to look outputs up in stays as it was, with a set in memory, shared or not, and with
+    /// a store. The saved form of a shared set is that of any other.
+    #[test]
+    fn a_copy_of_the_set_stays_as_it_was() {
+        let made = |i: u32| {
+            let input = TransactionInput {
+                transaction_id: Hash32::from_bytes([7; 32]),
+                index: i,
+            };
+            (input, make_output(1_000_000 + u64::from(i)))
+        };
+        let outputs: Vec<_> = (0..100).map(made).collect();
+        let dir = tempfile::tempdir().unwrap();
+        for (share, store) in [(false, false), (true, false), (true, true)] {
+            let mut set = UtxoSet::new();
+            if store {
+                set.attach_store(UtxoStore::open(dir.path().join("utxo")).unwrap());
+            }
+            for (input, output) in &outputs[1..] {
+                set.insert(input.clone(), output.clone());
+            }
+            if share {
+                set.share();
+            }
+            let copy = set.as_it_is();
+            let again = copy.as_it_is();
+            let (new, output) = outputs[0].clone();
+            set.insert(new.clone(), output);
+            for (input, _) in &outputs[1..50] {
+                assert!(set.remove(input).is_some());
+            }
+            assert_eq!(set.len(), 51);
+            for copy in [copy, again] {
+                assert!(!copy.contains(&new));
+                for (input, output) in &outputs[1..] {
+                    assert_eq!(copy.lookup(input).as_ref(), Some(output));
+                }
+            }
+            if !store {
+                let saved = bincode::serialize(&set).unwrap();
+                let read: UtxoSet = bincode::deserialize(&saved).unwrap();
+                let sorted = |set: &UtxoSet| {
+                    let mut all = set.iter();
+                    all.sort_by(|a, b| a.0.cmp(&b.0));
+                    all
+                };
+                assert_eq!(sorted(&read), sorted(&set));
+            }
+        }
     }
 
     #[test]

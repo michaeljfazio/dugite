@@ -198,6 +198,12 @@ pub struct UtxoReadView {
     failures: Arc<Failures>,
 }
 
+impl std::fmt::Debug for UtxoReadView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UtxoReadView").finish_non_exhaustive()
+    }
+}
+
 impl UtxoLookup for UtxoReadView {
     fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
         let value = self.view().get(&encode_key(input));
