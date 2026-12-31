@@ -65,8 +65,7 @@ impl Program {
     }
 
     /// As [`Program::from_cbor`], applying the decoder checks plutus makes
-    /// for `major_pv` WHILE decoding: from protocol version 11 a constant whose
-    /// type is larger than 32 is refused before its value is built
+    /// for `major_pv` WHILE decoding: a constant whose type is larger than 32 is refused before its value is built
     /// ([`crate::flat::term::decode_term_for_pv`]). `None` applies none.
     pub fn from_cbor_for_pv(bytes: &[u8], major_pv: Option<u32>) -> Result<Self, UplcError> {
         use minicbor::Decoder;

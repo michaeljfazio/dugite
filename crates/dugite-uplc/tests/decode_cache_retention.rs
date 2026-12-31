@@ -1,9 +1,8 @@
 //! What the per-thread script decode cache keeps alive after phase 1.
 //!
-//! Before PV11 plutus bounds neither a constant's type nor how deeply its
-//! value nests, so a few KiB of script can decode to hundreds of MiB of
-//! constants (`list (pair^d bool)` is `n * d` nodes from `20 d + 2 n` bits;
-//! see `constant_decode_work_bound.rs`). plutus builds that value while it
+//! Plutus bounds a constant's type at size 32, which lets pairs nest 7 deep, so
+//! a script of a transaction's size can decode to tens of MiB of constants
+//! (`list (pair^d bool)` is `n * (d + 1)` nodes from `20 d + 2 n` bits; see `constant_decode_work_bound.rs`). plutus builds that value while it
 //! deserialises the script and keeps it no longer than the transaction
 //! (`isValidPlutus v = isValidPlutusRunnable . decodePlutusRunnable v`,
 //! cardano-ledger `95b369053fd3`, `Plutus/Language.hs` L237-238; the
@@ -121,13 +120,13 @@ fn on_node_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> 
         .expect("must not overflow the stack")
 }
 
-/// Four distinct scripts of the reported shape, each about 3 KB, each 100
-/// bool-leaf pair levels by 3,000 elements (300,000 nodes, about 25 MB of
-/// constants). Phase 1 accepts all four at PV10, as plutus does. Afterwards
+/// Four distinct scripts, each about 14 KB, each 7 bool-leaf pair levels (the
+/// most the type bound lets through) by 55,000 elements (440,000 nodes, over
+/// 20 MB of constants). Phase 1 accepts all four at PV10, as plutus does. Afterwards
 /// the thread must not still hold them.
 #[test]
 fn phase_1_does_not_leave_decoded_constants_resident() {
-    let scripts: Vec<Vec<u8>> = (0..4).map(|i| list_of_bool_pairs(100, 3000 + i)).collect();
+    let scripts: Vec<Vec<u8>> = (0..4).map(|i| list_of_bool_pairs(7, 55_000 + i)).collect();
     for s in &scripts {
         assert!(s.len() < 16_384, "{} bytes", s.len());
     }
@@ -143,7 +142,7 @@ fn phase_1_does_not_leave_decoded_constants_resident() {
         "the decode really was large: peak {} MiB",
         peak / MIB
     );
-    // Only small bookkeeping may remain, nowhere near the 4 x 25 MB of
+    // Only small bookkeeping may remain, nowhere near the 4 x 20 MB of
     // constants.
     assert!(
         live < 2 * MIB,
@@ -161,7 +160,7 @@ fn an_oversize_script_is_decoded_again_for_phase_2_and_still_evaluates() {
     use dugite_uplc::eval_redeemer::eval_script_bytes_gated;
     use dugite_uplc::machine::ExBudget;
 
-    let bytes = list_of_bool_pairs(100, 3000);
+    let bytes = list_of_bool_pairs(7, 55_000);
     let (outcome, live, peak) = on_node_thread(move || {
         validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, 10).expect("phase 1");
         let models = CostModels {

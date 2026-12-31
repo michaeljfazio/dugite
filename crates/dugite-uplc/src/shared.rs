@@ -676,6 +676,9 @@ impl std::fmt::Debug for Garbage {
     }
 }
 
+/// How many entries the emptied [`GARBAGE`] keeps room for.
+const GARBAGE_ROOM_KEPT: usize = 1_024;
+
 thread_local! {
     static GARBAGE: RefCell<Vec<Garbage>> = const { RefCell::new(Vec::new()) };
     static FREEING: Cell<bool> = const { Cell::new(false) };
@@ -702,6 +705,9 @@ impl Garbage {
         while let Some(next) = GARBAGE.with(|g| g.borrow_mut().pop()) {
             drop(next);
         }
+        // A wide list leaves room for all its elements: several MiB, for the
+        // life of the thread, if it were kept.
+        GARBAGE.with(|g| g.borrow_mut().shrink_to(GARBAGE_ROOM_KEPT));
         FREEING.set(false);
     }
 }

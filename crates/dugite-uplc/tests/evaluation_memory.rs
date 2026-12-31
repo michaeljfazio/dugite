@@ -171,8 +171,10 @@ fn a_value_nested_until_the_budget_ends_allocates_per_step() {
 /// holds of a term or value as wide as the script is a reference to it.
 #[test]
 fn a_frame_does_not_copy_what_it_waits_on() {
-    let wide = |first: Term| {
-        let rest = std::iter::repeat_with(|| Rc::new(Term::Error)).take(9_000);
+    // A `constr` has at most 1,024 fields; the branches of a `case` have no bound.
+    const FIELDS: usize = 1_024;
+    let wide = |first: Term, n: usize| {
+        let rest = std::iter::repeat_with(|| Rc::new(Term::Error)).take(n - 1);
         std::iter::once(Rc::new(first))
             .chain(rest)
             .collect::<Vec<_>>()
@@ -186,18 +188,21 @@ fn a_frame_does_not_copy_what_it_waits_on() {
     };
     let units = Term::Constr {
         tag: 0,
-        args: (0..9_000).map(|_| Rc::new(unit())).collect(),
+        args: (0..FIELDS).map(|_| Rc::new(unit())).collect(),
     };
-    // The branch recurses, so none of the 9,000 fields is ever applied.
+    // The branch recurses, so none of the fields is ever applied.
     let wide_value = app(
         lam(forever(case(Term::Var(2), vec![Rc::new(again(1))]))),
         units,
     );
     for (name, term) in [
-        ("fields of a constr term", forever(constr(wide(again(1))))),
+        (
+            "fields of a constr term",
+            forever(constr(wide(again(1), FIELDS))),
+        ),
         (
             "branches of a case term",
-            forever(case(again(1), wide(unit()))),
+            forever(case(again(1), wide(unit(), 9_000))),
         ),
         ("fields of a constr value", wide_value),
     ] {

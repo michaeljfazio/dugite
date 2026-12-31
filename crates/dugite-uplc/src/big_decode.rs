@@ -1,9 +1,8 @@
 //! One large decode at a time, process-wide.
 //!
-//! Below protocol version 11 plutus bounds neither the size of a constant's type nor how deeply
-//! its values nest, so a script of a few KiB can decode to gigabytes of constants:
-//! `list (pair^d bool)` builds `n * d` value nodes from about `20 d + 2 n` bits, about 107
-//! million nodes for 16 KiB. Such a program is too large for the decode cache
+//! Plutus bounds the size of a constant's type at 32, which lets pairs nest 7 deep:
+//! `list (pair^d bool)` builds `n * (d + 1)` value nodes from about `20 d + 2 n` bits, about half
+//! a million nodes and tens of MiB for 16 KiB of script. Such a program is too large for the decode cache
 //! ([`crate::eval_redeemer`]), so every use decodes it again, and the transactions of a block
 //! are evaluated in parallel: several threads would each hold one. cardano-node evaluates a
 //! block's scripts one after another and holds one.

@@ -180,23 +180,23 @@ fn phase_1(bytes: Vec<u8>, major_pv: u32) -> Measured {
 
 const MIB: usize = 1024 * 1024;
 
-/// The reported shape: 3,009 bytes, d = 200, n = 20,000. 4 million nodes
-/// without sharing (657 MiB); with it, one `n`-element vector of shared
-/// pairs.
+/// Pairs nested 7 deep, the most the type bound of 32 lets through, and as
+/// many elements as fit in a transaction: 960,000 nodes without sharing (over
+/// 100 MiB); with it, one `n`-element vector of shared pairs.
 #[test]
-fn list_of_all_unit_pairs_is_built_once_and_shared_below_pv11() {
-    let bytes = list_of_unit_pairs(200, 20_000);
+fn list_of_all_unit_pairs_is_built_once_and_shared() {
+    let bytes = list_of_unit_pairs(7, 120_000);
     assert!(bytes.len() < 16_384, "{} bytes", bytes.len());
     let m = phase_1(bytes, 10);
     eprintln!(
-        "all-unit d=200 n=20000 PV10: {:?}, peak {} KiB, {} allocations",
+        "all-unit d=7 n=120000 PV10: {:?}, peak {} KiB, {} allocations",
         m.time,
         m.peak / 1024,
         m.allocs
     );
     assert!(m.ok, "Haskell accepts this at PV10");
     assert!(m.peak < 16 * MIB, "peak {} MiB", m.peak / MIB);
-    // Built once and shared: the work does not scale with n * d (4 million
+    // Built once and shared: the work does not scale with n * d (960,000
     // nodes), not even with n.
     assert!(m.allocs < ALL_UNIT_MAX_ALLOCS, "{} allocations", m.allocs);
 }
@@ -206,27 +206,29 @@ fn list_of_all_unit_pairs_is_built_once_and_shared_below_pv11() {
 /// makes about 8 million.
 const ALL_UNIT_MAX_ALLOCS: usize = 5_000;
 
-/// The same bytes from PV11 are refused on the TYPE (size 803 > 32), before a
-/// single element is read: no value work at all.
+/// A type over the bound (size 803 > 32) is refused at every protocol version
+/// before a single element is read: no value work at all.
 #[test]
-fn oversized_type_is_refused_before_its_value_is_decoded_from_pv11() {
-    let bytes = list_of_unit_pairs(200, 20_000);
-    let m = phase_1(bytes.clone(), 11);
-    eprintln!(
-        "all-unit d=200 n=20000 PV11: {:?}, peak {} KiB",
-        m.time,
-        m.peak / 1024
-    );
-    assert!(!m.ok, "mbHeader = 32 refuses a type of size 803");
-    // The script bytes are cloned into the thread; the decode itself is tiny.
-    assert!(m.peak < MIB, "peak {} KiB", m.peak / 1024);
-    // And for a type that is NOT all-unit, whose value would be expensive.
-    let m = phase_1(list_of_bool_pairs(200, 20_000), 11);
-    assert!(!m.ok);
-    assert!(m.peak < MIB, "peak {} KiB", m.peak / 1024);
-    // A type at the bound is still accepted: `list (pair unit unit)` is 8 atoms.
-    let m = phase_1(list_of_unit_pairs(1, 5), 11);
-    assert!(m.ok);
+fn oversized_type_is_refused_before_its_value_is_decoded() {
+    for pv in [7, 10, 11, 12] {
+        let m = phase_1(list_of_unit_pairs(200, 20_000), pv);
+        eprintln!(
+            "all-unit d=200 n=20000 PV{pv}: {:?}, peak {} KiB",
+            m.time,
+            m.peak / 1024
+        );
+        assert!(!m.ok, "PV{pv}: a type of size 803 is over the bound");
+        // The script bytes move into the thread; the decode itself is tiny.
+        assert!(m.peak < MIB, "PV{pv}: peak {} KiB", m.peak / 1024);
+        // And for a type that is NOT all-unit, whose value would be expensive.
+        let m = phase_1(list_of_bool_pairs(200, 20_000), pv);
+        assert!(!m.ok);
+        assert!(m.peak < MIB, "PV{pv}: peak {} KiB", m.peak / 1024);
+        // The largest pair nesting within the bound (size 31) is accepted, one
+        // level more (35) is not.
+        assert!(phase_1(list_of_unit_pairs(7, 5), pv).ok, "PV{pv}");
+        assert!(!phase_1(list_of_unit_pairs(8, 5), pv).ok, "PV{pv}");
+    }
 }
 
 /// A type that is not all-unit: plutus does per-element work here too
@@ -234,7 +236,7 @@ fn oversized_type_is_refused_before_its_value_is_decoded_from_pv11() {
 /// The test pins how much dugite spends on it, so a regression shows.
 #[test]
 fn list_of_pairs_with_a_non_unit_leaf_costs_per_node_and_per_element() {
-    let (d, n) = (50usize, 2_000usize);
+    let (d, n) = (7usize, 14_000usize);
     let m = phase_1(list_of_bool_pairs(d, n), 10);
     let nodes = d * n;
     eprintln!(

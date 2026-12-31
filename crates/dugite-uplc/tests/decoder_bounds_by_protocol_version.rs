@@ -1,5 +1,5 @@
-//! Which protocol versions bound a script's `constr` field count, and which
-//! check a script's scope.
+//! The bounds on a script's `constr` field count and constant types, which hold at
+//! every protocol version, and which versions check a script's scope.
 //!
 //! Every assertion here goes through the two entry points the node uses on
 //! on-chain script bytes: [`validate_script_well_formed`] (the ledger's
@@ -9,24 +9,19 @@
 //!
 //! # The reference
 //!
-//! * `constr` field count: `IntersectMBO/plutus` @ `1.71.0.0` (cardano-node
-//!   11.2.x), `plutus-ledger-api/src/PlutusLedgerApi/Common/Versions.hs`
-//!   L397-402:
+//! * `constr` field count and constant type size: `IntersectMBO/plutus` @
+//!   `1.73.0.0` (cardano-node 12.0.1),
+//!   `plutus-ledger-api/src/PlutusLedgerApi/Common/Versions.hs` L390-394:
 //!
 //!   ```haskell
-//!   maxBoundsByPV :: MajorProtocolVersion -> MaxBounds
-//!   maxBoundsByPV pv =
-//!     if pv >= vanRossemPV
-//!       then MaxBounds {mbHeader = 32, mbConstr = 1024}
-//!       else MaxBounds {mbHeader = maxBound, mbConstr = maxBound}
+//!   maxHeaderSize = 32
+//!   maxConstrFields = 1024
 //!   ```
 //!
-//!   `SerialisedScript.hs` L201-205 and L227-234 feed those into the flat
-//!   decoder (`checkConstr n | n <= maxBoundConstr = Nothing`), so the field
-//!   count is bounded from PV11 and from no earlier protocol version. From
-//!   plutus `1.72.0.0`, so also in cardano-node 12.0.1, the same two numbers
-//!   are unconditional constants (`maxHeaderSize`, `maxConstrFields`). These
-//!   tests still pin the 1.71 rule for versions below 11, where the two differ.
+//!   which `scriptCBORDecoder` (`SerialisedScript.hs`) applies whatever the
+//!   protocol version is. Before plutus 1.72 (cardano-node 11.2.x) they began
+//!   at version 11. The changelog of 1.72.0.0 says no script ever submitted
+//!   on-chain exceeds them, so blocks from before version 11 stay valid.
 //!
 //! * scope: `plutus-core/untyped-plutus-core/src/UntypedPlutusCore/Check/Scope.hs`
 //!   @ `1.73.0.0` (cardano-node 12.0.1). `checkScope` recurses through `Var`,
@@ -40,6 +35,7 @@ use dugite_uplc::eval_redeemer::{
 };
 use dugite_uplc::machine::ExBudget;
 use dugite_uplc::redeemer_resolve::ScriptLanguage;
+use dugite_uplc::term::TypeTag;
 use dugite_uplc::{Constant, Program, Term, UplcError};
 use std::rc::Rc;
 
@@ -86,31 +82,12 @@ fn phase_2(bytes: &[u8], pv: u32) -> Result<(), ProgramEvalError> {
     eval_script_bytes_gated(bytes, ScriptLanguage::PlutusV3, pv, &v3_models(), budget()).map(|_| ())
 }
 
-/// No protocol version below 11 bounds the field count: 1025 fields (and far
-/// more) are well-formed and evaluate. This is the case a 1.72-style
-/// unconditional bound would break on every PV9 and PV10 block that carries
-/// such a script.
+/// More than 1024 fields is refused, in phase 1 and again in phase 2, at every
+/// protocol version, also those before 11.
 #[test]
-fn constr_field_count_is_unbounded_below_pv11() {
-    for n in [1025, 4096] {
-        let bytes = constr_with_fields(n);
-        for pv in [9, 10] {
-            assert!(
-                phase_1_accepts(&bytes, pv),
-                "{n} fields must be well-formed at PV{pv}"
-            );
-            phase_2(&bytes, pv)
-                .unwrap_or_else(|e| panic!("{n} fields must evaluate at PV{pv}: {e:?}"));
-        }
-    }
-}
-
-/// From PV11 more than 1024 fields is refused, in phase 1 and again in phase
-/// 2, at every protocol version at and above 11.
-#[test]
-fn constr_field_count_over_1024_is_refused_from_pv11() {
+fn constr_field_count_over_1024_is_refused_at_every_pv() {
     let bytes = constr_with_fields(1025);
-    for pv in [11, 12] {
+    for pv in [9, 10, 11, 12] {
         assert!(
             !phase_1_accepts(&bytes, pv),
             "1025 fields must be ill-formed at PV{pv}"
@@ -121,6 +98,56 @@ fn constr_field_count_over_1024_is_refused_from_pv11() {
             }
             other => panic!("PV{pv}: expected a decode refusal, got {other:?}"),
         }
+    }
+}
+
+/// An empty list whose type has size `2 * levels + 1`: `list^levels integer`.
+fn constant_with_type_levels(levels: usize) -> Vec<u8> {
+    let mut elem_type = TypeTag::Integer;
+    for _ in 1..levels {
+        elem_type = TypeTag::List(Rc::new(elem_type));
+    }
+    Program {
+        version: Program::version_triple(1, 0, 0),
+        term: Term::Const(Constant::ProtoList {
+            elem_type,
+            elements: vec![].into(),
+        }),
+    }
+    .to_cbor()
+    .expect("encode")
+}
+
+/// A constant whose type is larger than 32 is refused at every protocol
+/// version of every ledger language. Type sizes are odd, so 31 is the largest
+/// accepted and 33 the smallest refused.
+#[test]
+fn constant_type_size_over_32_is_refused_at_every_pv_of_every_language() {
+    let at_the_bound = constant_with_type_levels(15);
+    let over = constant_with_type_levels(16);
+    for (language, introduced) in [
+        (ScriptLanguage::PlutusV1, 5),
+        (ScriptLanguage::PlutusV2, 7),
+        (ScriptLanguage::PlutusV3, 9),
+        (ScriptLanguage::PlutusV4, 12),
+    ] {
+        for pv in introduced..=12 {
+            validate_script_well_formed(&at_the_bound, language, pv)
+                .unwrap_or_else(|e| panic!("{language:?} PV{pv}, type size 31: {e:?}"));
+            match validate_script_well_formed(&over, language, pv) {
+                Err(UplcError::FlatDecode(msg)) => {
+                    assert!(msg.contains("33"), "names the type size: {msg}")
+                }
+                other => panic!("{language:?} PV{pv}, type size 33: got {other:?}"),
+            }
+        }
+    }
+    for pv in [9, 10, 11, 12] {
+        phase_2(&at_the_bound, pv).unwrap_or_else(|e| panic!("PV{pv} phase 2: {e:?}"));
+        assert!(
+            matches!(phase_2(&over, pv), Err(ProgramEvalError::Decode(_))),
+            "PV{pv}: phase 2 must refuse it at the decode"
+        );
     }
 }
 
