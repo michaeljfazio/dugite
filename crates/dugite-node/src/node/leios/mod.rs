@@ -68,7 +68,7 @@ const ANNOUNCEMENTS_PER_ELECTION: usize = 2;
 /// What the runs of the two protocols share.
 pub(crate) struct LeiosNet {
     pub(super) store: Arc<LeiosDb>,
-    shadow: Arc<HeaderShadow>,
+    pub(super) shadow: Arc<HeaderShadow>,
     consensus: Arc<OuroborosPraos>,
     chain_db: Arc<SharedChainDb>,
     mempool: Arc<Mempool>,
@@ -78,7 +78,7 @@ pub(crate) struct LeiosNet {
     passed_on: Mutex<HashMap<Election, Vec<Hash32>>>,
     /// Something changed that a decision of [`Fetch`] depends on.
     changed: Notify,
-    votes: votes::Votes,
+    pub(super) votes: votes::Votes,
     /// The headers that came by ChainSync since our last final block.
     headers: Arc<Mutex<Headers>>,
     /// The stored blocks whose certificate was judged.
@@ -131,7 +131,7 @@ impl LeiosNet {
             tokio::select! {
                 _ = prune.tick() => {
                     self.log.prune(Utc::now());
-                    self.votes.prune(Utc::now());
+                    self.votes.prune_votes(Utc::now());
                     let tip = self.chain_db.read().await.get_immutable_tip_point();
                     let slot = tip.and_then(|tip| tip.slot()).unwrap_or(SlotNo(0));
                     if self.last_final.swap(slot.0, Ordering::Relaxed) == slot.0 {
@@ -139,6 +139,7 @@ impl LeiosNet {
                     }
                     self.fetch.lock().prune(slot);
                     self.headers.lock().prune(slot);
+                    self.votes.prune_certificates(slot);
                     self.passed_on.lock().retain(|election, _| election.slot >= slot);
                 }
                 _ = retry.tick() => self.fetch.lock().ask_again(),

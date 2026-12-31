@@ -161,16 +161,16 @@ impl Notified {
                 return Err(offence("a vote for a block before our last final block"));
             }
             let view = net.shadow.endorser_block_committee(*slot);
-            let (Some((limits, committee)), Some(onset)) = (view, net.onset_of(*slot).await) else {
+            let (Some(committee), Some(onset)) = (view, net.onset_of(*slot).await) else {
                 if said.not_judged.contains(&announcing) {
                     continue;
                 }
                 return Err(offence("a vote for a slot past the range of our forecast"));
             };
-            let window = Window::of(onset, &limits);
+            let window = Window::of(onset, &committee.limits);
             let wrong_time = |why| offence(format!("a vote {why}"));
             window.admits(arrived_at).map_err(wrong_time)?;
-            if committee.len() <= usize::from(seat) {
+            if committee.seats.len() <= usize::from(seat) {
                 return Err(offence(format!(
                     "a vote of seat {seat}, which does not exist"
                 )));

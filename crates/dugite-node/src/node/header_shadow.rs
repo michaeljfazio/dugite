@@ -68,6 +68,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::leios::EndorserBlockLimits;
 use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
+use dugite_primitives::transaction::Rational;
 use dugite_storage::SharedChainDb;
 
 use super::header_check::{
@@ -468,6 +469,15 @@ impl Shared {
     }
 }
 
+/// Who votes on the endorser blocks that are announced in an epoch, and when it is decided.
+#[derive(Clone)]
+pub(crate) struct Committee {
+    pub(crate) limits: EndorserBlockLimits,
+    pub(crate) seats: Arc<Vec<LeiosSeat>>,
+    /// `quorumStakeThreshold`: the share of the active stake that certifies.
+    pub(crate) quorum: Rational,
+}
+
 impl HeaderShadow {
     pub(crate) fn new(metrics: Arc<NodeMetrics>) -> Self {
         Self {
@@ -866,16 +876,17 @@ impl HeaderShadow {
 
     /// What an endorser block announced at `slot` is held to, and who votes on it. `None` as
     /// [`Self::endorser_block_limits`].
-    pub(crate) fn endorser_block_committee(
-        &self,
-        slot: SlotNo,
-    ) -> Option<(EndorserBlockLimits, Arc<Vec<LeiosSeat>>)> {
+    pub(crate) fn endorser_block_committee(&self, slot: SlotNo) -> Option<Committee> {
         let limits = self.endorser_block_limits(slot)?;
         let own = self.shared.own.load();
         let own = own.as_ref()?;
         let epoch = own.clock.epoch_of_slot(slot);
         match own.views.lookup(epoch, epoch, epoch) {
-            ViewLookup::Known(view) => Some((limits, Arc::clone(view.leios_committee()))),
+            ViewLookup::Known(view) => Some(Committee {
+                limits,
+                seats: Arc::clone(view.leios_committee()),
+                quorum: view.leios_quorum.clone()?,
+            }),
             _ => None,
         }
     }
