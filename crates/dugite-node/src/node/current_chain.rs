@@ -170,7 +170,11 @@ impl CurrentChainCheck {
             return false;
         }
         let db = self.chain_db.read().await;
-        let tip = db.get_tip_info().map(|(slot, hash, _)| (slot.0, hash));
+        let tip = db.visible_tip();
+        let tip = tip
+            .slot()
+            .zip(tip.hash())
+            .map(|(slot, hash)| (slot.0, *hash));
         let tip_hash = tip.map(|(_, hash)| hash);
         if self.met_at == Some(tip_hash) {
             return true;
@@ -213,13 +217,10 @@ impl CurrentChainCheck {
         }
     }
 
-    /// Wait until our chain no longer meets the peer's. `changes` fires whenever our
-    /// ledger has a new tip. Holds nothing across a wait, so it can be dropped. Our
-    /// chain may need a block that is lost, so those are looked for too.
-    pub(super) async fn no_longer_intersects(
-        &mut self,
-        mut changes: watch::Receiver<Option<dugite_primitives::time::SlotNo>>,
-    ) {
+    /// Wait until our chain no longer meets the peer's. Holds nothing across a wait, so it
+    /// can be dropped. Our chain may need a block that is lost, so those are looked for too.
+    pub(super) async fn no_longer_intersects(&mut self) {
+        let mut changes = self.chain_db.read().await.followers().changes();
         // Most headers do not wait: nothing is looked for before the first tick.
         let mut look = lost_blocks_ticker();
         loop {
@@ -228,11 +229,8 @@ impl CurrentChainCheck {
                 return;
             }
             tokio::select! {
-                changed = changes.changed() => {
-                    if changed.is_err() {
-                        std::future::pending::<()>().await;
-                    }
-                }
+                // `self` has the ChainDB, and it the sender, so there is always one.
+                _ = changes.changed() => {}
                 _ = look.tick() => self.look_for_lost_blocks().await,
             }
         }

@@ -19,6 +19,11 @@
 //! (`ChainSel.hs`, `switchTo`). It can answer with the old chain while it validates; dugite,
 //! whose ledger is on its way then, lets the client wait.
 //!
+//! One case differs. With `DUGITE_DEFER_PHASE2_WINDOW`, which is off by default and has no
+//! counterpart in cardano-node, the ledger is ahead of the visible chain by the blocks whose
+//! Plutus scripts are still to be run, and a client is given the ledger's state. That is only so
+//! for blocks that are older than the stability window (36 hours on mainnet).
+//!
 //! A client may ask for an older block of the volatile window as well, or for the immutable
 //! tip, which is the window's oldest state. Its ledger state is rebuilt from the `LedgerSeq`
 //! ([`LedgerSeq::rebuild_before`]) and walked in the same way. It is kept only as long as a

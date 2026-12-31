@@ -645,16 +645,25 @@ async fn a_block_with_a_wrong_certificate_is_not_on_the_chain_after_a_restart() 
     assert_eq!(h.node.chain_db.read().await.volatile_block_count(), 0);
 }
 
-/// From the adoption of a block to its header at a peer that waits for it, over a socket.
+/// From the adoption of a block to its header at a peer that waits for it, over a socket, while a
+/// chain grows to 10,000 blocks and is copied to the ImmutableDB as on a running node.
 /// `cargo test --release -- --ignored --nocapture the_time_to_a_waiting_peer`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement"]
 async fn the_time_to_a_waiting_peer() {
-    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let long_epoch = |genesis: String| {
+        let (short, long) = (format!("{EPOCH_LENGTH},"), "1000000,");
+        genesis.replace(
+            &format!("\"epochLength\": {short}"),
+            &format!("\"epochLength\": {long}"),
+        )
+    };
+    let storage = dugite_storage::StorageConfig::default();
+    let mut h = Harness::new_with_genesis(10, 2_160, storage, long_epoch).await;
     let mut tip = h.bootstrap(Era::Conway, 10).await;
     let mut peer = Follower::at(&h.node.chain_db, Wire::N2n, tip).await;
     let mut times = vec![];
-    for number in 2..300 {
+    for number in 2..=10_000 {
         peer.send(ChainSyncMessage::MsgRequestNext).await;
         assert_eq!(peer.reply().await, Reply::Await);
         let waits = tokio::spawn(async move {
@@ -667,8 +676,24 @@ async fn the_time_to_a_waiting_peer() {
         assert!(matches!(reply, Reply::Forward { .. }));
         times.push(got - h.node.visible_chain.times.lock()[0].0);
         peer = back;
+        if number % 256 == 0 {
+            h.node.run_background_maintenance().await;
+        }
+        if number % 1_000 == 0 {
+            times.sort();
+            let of = |part| times[(times.len() - 1) * part / 100];
+            let (median, late, worst) = (of(50), of(95), of(100));
+            println!(
+                "adoption to header at a peer, up to block {number}: median {median:?}, \
+                 95% {late:?}, worst {worst:?}"
+            );
+            times.clear();
+        }
     }
-    times.sort();
-    let [median, late, worst] = [50, 95, 100].map(|part| times[(times.len() - 1) * part / 100]);
-    println!("adoption to header at a peer: median {median:?}, 95% {late:?}, worst {worst:?}");
+    let db = h.node.chain_db.read().await;
+    let immutable = db.get_immutable_tip().block_number.0;
+    assert!(
+        immutable >= 7_000,
+        "control: copied up to block {immutable}"
+    );
 }

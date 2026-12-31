@@ -200,6 +200,7 @@ impl Net {
                 )
                 .unwrap());
         }
+        db.shown();
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
@@ -391,6 +392,7 @@ impl Net {
                 )
                 .await
                 .expect("chain selection answers");
+            self.chain_db.write().await.shown();
         }
     }
 
@@ -528,6 +530,7 @@ async fn a_fork_is_compared_with_the_chain_we_have_now() {
             .await
             .unwrap();
         assert_eq!(net.our_tip().await, b.hash());
+        net.chain_db.write().await.shown();
     }
     let worse = Leader {
         pool: 9,
@@ -570,6 +573,7 @@ async fn a_peer_that_goes_on_from_the_tip_we_left_is_followed() {
         .await
         .unwrap();
     assert_eq!(net.our_tip().await, sibling.hash(), "we left the old tip");
+    net.chain_db.write().await.shown();
 
     let next = chain(Some(&old_tip), 2, US);
     for b in &next {

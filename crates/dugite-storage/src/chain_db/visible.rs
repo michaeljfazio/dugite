@@ -37,6 +37,60 @@ impl ChainDB {
         }
     }
 
+    /// Whether the block `hash` is on the visible chain.
+    pub fn is_visible(&self, hash: &Hash32) -> bool {
+        self.volatile.is_visible(hash) || self.immutable.has_block(hash)
+    }
+
+    /// The visible blocks after the immutable tip, newest first.
+    fn visible_newest_first(&self) -> impl Iterator<Item = Point> + '_ {
+        let blocks = self.volatile.visible_blocks().rev();
+        blocks.map_while(|hash| {
+            let block = self.volatile.get_block(hash)?;
+            Some(Point::Specific(SlotNo(block.slot), *hash))
+        })
+    }
+
+    /// The slots and hashes of the visible blocks after the immutable tip, oldest first.
+    pub fn visible_volatile_points(&self) -> Vec<(u64, [u8; 32])> {
+        let blocks = self.volatile.visible_blocks();
+        let points = blocks.filter_map(|hash| {
+            let block = self.volatile.get_block(hash)?;
+            Some((block.slot, *hash.as_bytes()))
+        });
+        points.collect()
+    }
+
+    /// The points on which a ChainSync intersection may land, newest first: the last `k` visible
+    /// blocks and the one before them, or, if fewer are volatile, all of those and the immutable
+    /// tip (`Origin` without one).
+    ///
+    /// This is the list `ps` of Haskell's `selectPointsSpec` (`(blockPoint <$> toNewestFirst c)
+    /// <> [anchorPoint c]`) on `getCurrentChain`. [`super::select_intersection_points`] makes
+    /// the offer of `MsgFindIntersect` from it.
+    pub fn intersection_window(&self, k: u64) -> Vec<Point> {
+        let k = usize::try_from(k).unwrap_or(usize::MAX);
+        let newest = self.visible_newest_first().take(k.saturating_add(1));
+        let mut window: Vec<Point> = newest.collect();
+        if window.len() <= k {
+            window.push(self.visible_anchor());
+        }
+        window
+    }
+
+    /// The last point of [`Self::intersection_window`], without the others: where Haskell's
+    /// current chain is anchored (`getCurrentChain`, `takeVolatileSuffix`).
+    pub fn oldest_rollback_point(&self, k: u64) -> Point {
+        let k = usize::try_from(k).unwrap_or(usize::MAX);
+        let before = self.visible_newest_first().nth(k);
+        before.unwrap_or_else(|| self.visible_anchor())
+    }
+
+    /// The block before the first visible one that is volatile.
+    fn visible_anchor(&self) -> Point {
+        self.get_immutable_tip_point().unwrap_or(Point::Origin)
+    }
+
     /// The bytes of the block `hash` if it is on the visible chain.
     pub fn visible_block(&self, hash: &Hash32) -> Result<Option<Vec<u8>>, ChainDBError> {
         match self.visible_slot_of(hash)? {

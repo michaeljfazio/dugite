@@ -40,6 +40,7 @@ impl Us {
         let mut db = self.db.write().await;
         db.add_block(block, SlotNo(n), BlockNo(n), parent, b"block".to_vec())
             .unwrap();
+        db.shown();
         drop(db);
         show_our_chain(&self.lc);
     }
@@ -70,6 +71,7 @@ impl Us {
         }
         let mut db = self.db.write().await;
         db.switch_to_fork(&on(len), true).expect("a switch");
+        db.shown();
         drop(db);
         show_our_chain(&self.lc);
         assert_eq!(self.tip().await, on(len));
@@ -493,6 +495,7 @@ async fn a_switch_that_ends_the_wait_is_noticed() {
         db.add_block(hash(0, n), SlotNo(n), BlockNo(n), parent, b"block".to_vec())
             .unwrap();
     }
+    db.shown();
     header_shadow_of(&us.lc).show_chain(&up_to_90);
     tokio::time::sleep(Duration::from_millis(200)).await;
     drop(db);
@@ -537,6 +540,43 @@ async fn a_candidate_from_a_block_that_is_gone_does_not_meet_our_chain() {
     peer.set_anchor(FragAnchor::Point(90, *hash(9, 90).as_bytes()));
     assert!(check.intersects().await);
     check.start_again();
+    assert!(!check.intersects().await);
+}
+
+/// Our chain is the visible one, as cardano-node's is: blocks that are selected and not
+/// validated yet may still turn out invalid, and end no session.
+#[tokio::test(start_paused = true)]
+async fn a_block_counts_as_ours_once_it_is_validated() {
+    let us = Us::at(100);
+    let snapshot = GsmSnapshot {
+        state: GenesisSyncState::CaughtUp,
+        loe_slot: None,
+        genesis_mode: true,
+    };
+    let at = FragAnchor::Point(90, *hash(0, 90).as_bytes());
+    let peer = us.registry.register(peer_addr(), at);
+    let gsm = tokio::sync::watch::channel(snapshot).1;
+    let mut check = check_on(&us, peer.clone(), gsm.clone());
+    assert!(check.intersects().await);
+    let mut db = us.db.write().await;
+    for n in 101..=91 + K {
+        let (block, parent) = (hash(0, n), hash(0, n - 1));
+        db.add_block(block, SlotNo(n), BlockNo(n), parent, b"block".to_vec())
+            .unwrap();
+    }
+    assert_eq!(db.get_tip_info().unwrap().1, hash(0, 91 + K), "control");
+    drop(db);
+    assert!(check.intersects().await);
+    assert!(check_on(&us, peer, gsm).intersects().await);
+    {
+        let ended = check.no_longer_intersects();
+        tokio::pin!(ended);
+        let soon = Duration::from_millis(100);
+        assert!(tokio::time::timeout(soon, &mut ended).await.is_err());
+        us.db.write().await.shown();
+        let ended = tokio::time::timeout(soon, ended).await;
+        ended.expect("it is woken, before it looks again by itself");
+    }
     assert!(!check.intersects().await);
 }
 
@@ -945,6 +985,7 @@ async fn the_header_list_of_a_peer_on_a_fork_starts_before_our_last_k_blocks() {
         parent = hash(7, n);
     }
     db.switch_to_fork(&parent, true).expect("a switch");
+    db.shown();
     drop(db);
     assert_eq!(us.tip().await, hash(7, 205));
 

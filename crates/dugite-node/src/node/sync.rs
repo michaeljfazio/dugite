@@ -1031,7 +1031,7 @@ impl Node {
             self.record_era_transition(&mut ls).await;
             if ls.epoch != epoch {
                 // Only a ledger in this epoch can give the header check its view.
-                self.header_shadow.publish(&ls);
+                self.publish_header_states(&ls);
             }
             drop(ls);
             replayed += 1;
@@ -3860,7 +3860,7 @@ async fn report_another_chain(
     let (our_tip_block, our_immutable_tip) = {
         let db = chain_db.read().await;
         let immutable_tip = db.get_immutable_tip_point().unwrap_or(Point::Origin);
-        (db.get_tip().block_number.0, immutable_tip)
+        (db.visible_tip_info().block_number.0, immutable_tip)
     };
     if peer_tip_block < our_tip_block {
         info!(
@@ -4012,8 +4012,6 @@ pub(crate) async fn chainsync_client_task(
     peer_addr: SocketAddr,
     candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
     chain_db: Arc<dugite_storage::SharedChainDb>,
-    // Fires on every change of our own chain.
-    ledger_tip_rx: watch::Receiver<Option<dugite_primitives::time::SlotNo>>,
     // The parameters of the header check and the checkpoints. Never written here.
     consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
     // The full check of each header.
@@ -4320,7 +4318,7 @@ pub(crate) async fn chainsync_client_task(
     // refreshed from the `tip_block_number` field every server message carries.
     let mut client_block_no: u64 = {
         let db = chain_db.read().await;
-        db.get_tip_info().map(|(_, _, bn)| bn.0).unwrap_or(0)
+        db.visible_tip_info().block_number.0
     };
     let mut peer_tip_block_no: u64 = 0;
     let known_gap = |client: u64, peer_tip: u64| peer_tip.saturating_sub(client);
@@ -4621,7 +4619,6 @@ pub(crate) async fn chainsync_client_task(
                         // that time, so the Limit on Patience is paused (`pauseBucket`); the
                         // loop-top reconcile pauses it again if the wire-level throttle is on.
                         lop_bucket.pause(std::time::Instant::now());
-                        let our_changes = ledger_tip_rx.clone();
                         let wait = super::header_wait::wait_for_header(
                             &mut shadow,
                             peer_addr,
@@ -4637,7 +4634,7 @@ pub(crate) async fn chainsync_client_task(
                         // ends.
                         let parked = tokio::select! {
                             biased;
-                            () = our_chain.no_longer_intersects(our_changes) => None,
+                            () = our_chain.no_longer_intersects() => None,
                             gate = wait => Some(gate),
                         };
                         lop_bucket.resume(std::time::Instant::now());
@@ -5256,8 +5253,7 @@ pub(crate) async fn chainsync_client_task(
                                 let chain_tip_slot = chain_db
                                     .read()
                                     .await
-                                    .get_tip()
-                                    .point
+                                    .visible_tip()
                                     .slot()
                                     .map(|s| s.0)
                                     .unwrap_or(0);
@@ -5669,6 +5665,7 @@ mod chainsync_task_tests {
             db.add_block(h(n), SlotNo(n), BlockNo(n), h(n - 1), vec![0])
                 .unwrap();
         }
+        db.shown();
         (dir, Arc::new(dugite_storage::SharedChainDb::new(db)))
     }
 

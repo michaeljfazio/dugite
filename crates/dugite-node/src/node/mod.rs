@@ -1604,7 +1604,9 @@ pub struct Node {
     /// DEFERS the Plutus drain, stashing `(block, work_items)` here; the run loop
     /// flushes the window via [`Self::flush_pending_phase2`] — pooling many
     /// blocks' redeemers into one rayon batch to fill all cores. State is
-    /// byte-identical; only when/where Plutus runs moves. Default OFF: the live
+    /// byte-identical; only when/where Plutus runs moves. Peers and the chain's
+    /// followers see the blocks after the flush; local state queries read the
+    /// ledger, and so see their state before it. Default OFF: the live
     /// apply path is unchanged until an operator opts in (the exposure-gating /
     /// fork-in-window gauntlet is the prerequisite for default-on).
     defer_phase2_window: usize,
@@ -4631,10 +4633,17 @@ impl Node {
     /// the slot and notifies the receivers, even when it is unchanged: the
     /// watch does not compare values. A woken task only re-checks its header,
     /// so a repeat costs one comparison.
+    ///
+    /// During a fork switch nothing is published: cardano-node changes its chain and its
+    /// ledger in one step, after it has validated the new chain (`switchTo`), so nobody
+    /// sees the ledger at the intersection or on its way. [`Self::follow_fork_switch`]
+    /// publishes where the switch has led.
     pub(crate) fn publish_ledger_view(&self, ls: &LedgerState) {
+        if !self.publish_header_states(ls) {
+            return;
+        }
         self.ledger_view
             .store(Arc::new(ledger_view::LedgerView::from_state(ls)));
-        self.header_shadow.publish(ls);
         self.set_ledger_tip_watch(ls.tip.point.slot());
         // #1057: chain selection lives in `dugite-storage`, which sits below the
         // ledger and cannot read it, but `switch_chain`'s genesis-anchor arm must
@@ -4652,6 +4661,18 @@ impl Node {
         // the ledger can no longer go back to Origin. `VolatileDB::switch_chain`
         // refuses such a switch by itself: it goes back at most k blocks, and to
         // genesis only while the ImmutableDB is empty.
+    }
+
+    /// The part of [`Self::publish_ledger_view`] that the header check reads. Returns whether
+    /// it was published.
+    pub(crate) fn publish_header_states(&self, ls: &LedgerState) -> bool {
+        let switching = &self.switching_fork;
+        if switching.load(std::sync::atomic::Ordering::SeqCst) {
+            self.header_shadow.hold(ls);
+            return false;
+        }
+        self.header_shadow.publish(ls);
+        true
     }
 
     /// Publish `slot` on `ledger_tip_slot_tx`, the tip the per-peer
@@ -6844,7 +6865,6 @@ impl Node {
                 .map(|cs| cs.ledger_can_reach_origin_flag())
                 .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
             self.ingestion_paused.clone(),
-            self.ledger_tip_slot_tx.clone(),
             // Only its parameters are read, so it need not follow `self.consensus`.
             Arc::new(self.consensus.clone()),
             self.header_shadow.clone(),
@@ -6968,15 +6988,8 @@ impl Node {
             // marker with a tip too old never shows as CaughtUp. A stale
             // marker is gone after this, so the actor decides the same.
             let gsm_initial_tip_age = {
-                let tip = self.chain_db.read().await.get_tip_info();
-                Some(
-                    selection_age_secs(
-                        &self.era_history,
-                        system_start.as_ref(),
-                        tip.map(|(slot, _, _)| slot),
-                    )
-                    .await,
-                )
+                let tip = self.chain_db.read().await.visible_tip();
+                Some(selection_age_secs(&self.era_history, system_start.as_ref(), tip.slot()).await)
             };
             let initial_state =
                 crate::gsm::initialization_gsm_state(&parts.config, gsm_initial_tip_age);
@@ -7071,18 +7084,18 @@ impl Node {
                         // HAA satisfaction as the count the GSM's `>= min` gate reads.
                         status_pm.read().await.gsm_active_blp_signal(status_min_blp)
                     };
-                    let tip = status_chain_db.read().await.get_tip_info();
+                    let tip = status_chain_db.read().await.visible_tip_info();
                     let tip_age_secs = selection_age_secs(
                         &status_era_history,
                         system_start.as_ref(),
-                        tip.map(|(slot, _, _)| slot),
+                        tip.point.slot(),
                     )
                     .await;
 
                     let event = crate::gsm::GsmEvent::SyncStatus {
                         active_blp_count: active_blp,
-                        selection_block_no: tip.map_or(0, |(_, _, bn)| bn.0),
-                        selection_hash: tip.map(|(_, hash, _)| *hash.as_bytes()),
+                        selection_block_no: tip.block_number.0,
+                        selection_hash: tip.point.hash().map(|hash| *hash.as_bytes()),
                         tip_age_secs,
                     };
                     if let Err(e) = status_event_tx.try_send(event) {
@@ -10260,26 +10273,8 @@ impl Node {
                             self.metrics
                                 .blocks_applied
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            self.metrics.set_slot(fork_slot.0);
-                            self.metrics.set_block_number(fork_block_no.0);
-                            {
-                                let ls = self.ledger_state.read().await;
-                                // Era-aware tip-age (see Node::slot_to_wallclock_ms).
-                                let slot_time_ms = self
-                                    .slot_to_wallclock_ms(fork_slot.0, &ls.slot_config)
-                                    .await;
-                                self.metrics.set_tip_slot_time_ms(slot_time_ms);
-                                self.metrics.set_epoch(ls.epoch.0);
-                                self.metrics.set_protocol_version(
-                                    ls.epochs.protocol_params.protocol_version_major,
-                                    ls.epochs.protocol_params.protocol_version_minor,
-                                );
-                            }
-                            // Authoritative era from the fork block's HFC tag
-                            // (not the Shelley-shaped ledger PV major).
-                            self.metrics.set_era(fork_block.era.to_era_index() as u64);
-                            self.update_sync_progress(fork_slot.0, &self.view().slot_config)
-                                .await;
+                            // The gauges follow when the switch has settled
+                            // (`post_block_apply_updates`): this fork can still be refused.
                             replay.last = Some(fork_block);
                         }
                         // The next block would be judged against a state that is
@@ -10386,6 +10381,7 @@ impl Node {
         let slot = slot.unwrap_or(dugite_primitives::time::SlotNo(0));
         self.post_block_apply_updates(era, slot, tip.block_number)
             .await;
+        self.publish_view_now().await;
         self.show_applied_chain(visible_chain::Step::Settled).await;
         // The transactions of EVERY replayed block are confirmed. A pooled tx that only
         // the last block's list would miss is refused as already spent, and its pooled

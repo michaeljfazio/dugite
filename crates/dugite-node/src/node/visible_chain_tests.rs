@@ -75,43 +75,133 @@ async fn a_refused_block_is_never_visible() {
     assert_all_at(&h, point(a)).await;
 }
 
+/// Our chain `a`-`x`, and a fork from `a` that the node switches to when it gets `last`: `valid`
+/// good blocks, then a refused one, then `last`.
+struct FailingSwitch {
+    x: (u64, Hash32),
+    last: Vec<u8>,
+    /// Where the switch ends.
+    tip: (u64, Hash32),
+}
+
+async fn failing_switch(h: &mut Harness, a: (u64, Hash32), valid: u64) -> FailingSwitch {
+    let x = extend(h, a.0 + 1, 2, a.1).await;
+    let (mut from, mut parent, mut tip) = (x.0 + 20, a.1, x);
+    for number in 2.. {
+        let (slot, good) = h
+            .honest_leader_block(Era::Conway, PV, from, from + 300, number, parent)
+            .await;
+        let cbor = match number == valid + 2 {
+            true => forge_with(h, slot, number, parent, vec![missing_input_spend()]).await,
+            false => good,
+        };
+        let block = h.decode(&cbor).unwrap();
+        if number == valid + 1 && valid >= 2 {
+            tip = (slot, *block.hash());
+        }
+        (from, parent) = (slot + 1, *block.hash());
+        if number == valid + 3 {
+            return FailingSwitch { x, last: cbor, tip };
+        }
+        // Stored without a selection.
+        let (at, no) = (block.slot(), block.block_number());
+        let mut db = h.node.chain_db.write().await;
+        let add = db.add_block(*block.hash(), at, no, *block.prev_hash(), cbor);
+        add.unwrap();
+    }
+    unreachable!()
+}
+
 /// A fork is refused in the middle. The old chain comes back, or the fork's valid part is the
 /// better one. In between the visible chain does not move: peers would be sent back for nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_switch_that_fails_shows_only_where_it_settles() {
     for valid in [1, 2] {
         let (mut h, a) = node().await;
-        let x = extend(&mut h, a.0 + 1, 2, a.1).await;
-        // `valid` good blocks, then a refused one, then one more.
-        let (mut from, mut parent, mut tip) = (x.0 + 20, a.1, x);
-        let mut last = vec![];
-        for number in 2..=valid + 3 {
-            let (slot, good) = h
-                .honest_leader_block(Era::Conway, PV, from, from + 300, number, parent)
-                .await;
-            let cbor = match number == valid + 2 {
-                true => forge_with(&mut h, slot, number, parent, vec![missing_input_spend()]).await,
-                false => good,
-            };
-            let block = h.decode(&cbor).unwrap();
-            if number == valid + 1 && valid == 2 {
-                tip = (slot, *block.hash());
-            }
-            (from, parent) = (slot + 1, *block.hash());
-            if number == valid + 3 {
-                last = cbor;
-                break;
-            }
-            // Stored without a selection.
-            let (at, no) = (block.slot(), block.block_number());
-            let mut db = h.node.chain_db.write().await;
-            let add = db.add_block(*block.hash(), at, no, *block.prev_hash(), cbor);
-            add.unwrap();
-        }
-        assert_all_at(&h, point(x)).await;
-        h.deliver(&last).await;
-        assert_all_at(&h, point(tip)).await;
+        let switch = failing_switch(&mut h, a, valid).await;
+        assert_all_at(&h, point(switch.x)).await;
+        h.deliver(&switch.last).await;
+        assert_all_at(&h, point(switch.tip)).await;
     }
+}
+
+/// While the ledger is on its way through a switch, whoever reads what the node publishes finds
+/// the old tip: with the chain, the header check and the waiting headers get the new one at the
+/// end, in one step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ledger_on_its_way_is_not_published() {
+    for valid in [1, 4] {
+        let (mut h, a) = node().await;
+        let switch = failing_switch(&mut h, a, valid).await;
+        let (ledger, headers) = (h.node.ledger_state.clone(), h.node.header_shadow.clone());
+        let slots = h.node.ledger_tip_slot_tx.subscribe();
+        let mut changes = headers.changes();
+        let published = move || (headers.own_tip().map(|tip| tip.slot.0), *slots.borrow());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let ends = [point(switch.x), point(switch.tip)];
+        // It is in the queue of the ledger's lock most of the time, and so gets it in between.
+        let watch = async {
+            let (mut on_the_way, mut woken) = (0, 0);
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let ledger = ledger.read().await;
+                if !ends.contains(&ledger.tip.point) {
+                    on_the_way += 1;
+                    woken += usize::from(changes.has_changed().unwrap());
+                    changes.borrow_and_update();
+                    let old = switch.x.0;
+                    assert_eq!(published(), (Some(old), Some(SlotNo(old))));
+                }
+                drop(ledger);
+                tokio::task::yield_now().await;
+            }
+            (on_the_way, woken)
+        };
+        let switched = async {
+            h.deliver(&switch.last).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let ((on_the_way, woken), ()) = tokio::join!(watch, switched);
+        assert!(on_the_way > 0, "control: it was seen on its way");
+        assert!(
+            woken > 0,
+            "a header that waits sees that the node is at work"
+        );
+        let new = switch.tip.0;
+        assert_eq!(published(), (Some(new), Some(SlotNo(new))));
+        assert_eq!(h.node.view().tip.point, point(switch.tip));
+    }
+}
+
+/// A switch over several epochs: headers in each of them can be checked afterwards, though the
+/// ledger at its end has the views of its own epoch and the next only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_over_epochs_keeps_their_views() {
+    let ((mut h, a), (mut twin, same)) = (node().await, node().await);
+    assert_eq!(a, same, "control");
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let mut parent = a.1;
+    for epoch in 1..=3 {
+        let from = epoch * EPOCH_LENGTH + 1;
+        let (slot, cbor) = twin
+            .honest_leader_block(Era::Conway, PV, from, from + 90, epoch + 1, parent)
+            .await;
+        let block = twin.deliver(&cbor).await;
+        if epoch == 3 {
+            assert_all_at(&h, point(x)).await;
+            assert!(!h.node.header_shadow.keeps_view(2), "control");
+            h.deliver(&cbor).await;
+            assert_all_at(&h, point((slot, *block.hash()))).await;
+            break;
+        }
+        // Stored without a selection.
+        let mut db = h.node.chain_db.write().await;
+        let (at, no) = (block.slot(), block.block_number());
+        db.add_block(*block.hash(), at, no, parent, cbor).unwrap();
+        parent = *block.hash();
+    }
+    let kept = (0..6).map(|epoch| h.node.header_shadow.keeps_view(epoch));
+    let kept: Vec<_> = kept.collect();
+    assert_eq!(kept, [true, true, true, true, true, false]);
 }
 
 /// Our own blocks, a good one and one that our ledger refuses.
