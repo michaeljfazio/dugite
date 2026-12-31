@@ -32,6 +32,8 @@ mod tests;
 
 // For the wire form of `NotAllowedSupplementalDatums` (`dugite-tx-admission`).
 pub use datum::supplied_supplemental_datums;
+// For the mempool and the forger: the limits on reference scripts.
+pub use dijkstra::{max_ref_script_size_per_block, max_ref_script_size_per_tx};
 pub(crate) use phase1::dijkstra_account_key;
 pub(crate) use phase1::{failing_native_scripts_among, native_scripts_provided};
 pub use scripts::evaluate_native_script;

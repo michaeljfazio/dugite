@@ -1199,6 +1199,64 @@ pub(super) mod tests {
         );
     }
 
+    /// Mempool, forger and ledger have one limit: a block whose reference scripts are exactly at it
+    /// is forged whole and applies; with one byte more the forger leaves the last transaction out,
+    /// and the ledger refuses the block that has it.
+    fn forged_up_to_the_limit_and_no_further(mut ls: LedgerState, sizes: &[usize]) {
+        let slot = with_tip_in_epoch_4(&mut ls);
+        let readers = six_readers(&mut ls, &outpoint(0xD0, 0));
+        for (excess, fit) in [(0, sizes.len()), (1, sizes.len() - 1)] {
+            let mut ls = ls.clone();
+            let mut txs = readers[..sizes.len()].to_vec();
+            for (n, (tx, size)) in txs.iter_mut().zip(sizes).enumerate() {
+                let size = size + if n + 1 == sizes.len() { excess } else { 0 };
+                let script_at = outpoint(0xD0 + n as u8, 0);
+                let script_ref = Some(ScriptRef::PlutusV2(vec![0x4d; size]));
+                let holder = TransactionOutput {
+                    script_ref,
+                    ..output(10_000_000)
+                };
+                ls.utxo.utxo_set.insert(script_at.clone(), holder);
+                tx.body.reference_inputs = vec![script_at];
+            }
+            let expected: Vec<_> = txs.iter().take(fit).map(|t| t.hash).collect();
+            let of_all = block_on(&ls, slot, txs.clone());
+            let (forged, verdict) = forge_and_apply(&pool(txs), &ls, slot);
+            verdict.expect("the forged block applies");
+            assert_eq!(forged, expected, "{excess} bytes above the limit");
+            let mode = dugite_ledger::state::BlockValidationMode::ValidateAll;
+            let verdict = ls.clone().apply_block(&of_all, mode);
+            if excess == 0 {
+                verdict.expect("a block at the limit applies");
+            } else {
+                let refused = format!("{:?}", verdict.expect_err("a block above the limit"));
+                assert!(refused.contains("BodyRefScriptsSizeTooBig"), "{refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conway_block_is_forged_up_to_the_reference_script_limit() {
+        const FULL: usize = SCRIPT_200_KIB;
+        let sizes = [FULL, FULL, FULL, FULL, FULL, 24 * 1024];
+        assert_eq!(sizes.iter().sum::<usize>(), 1024 * 1024);
+        forged_up_to_the_limit_and_no_further(ledger(), &sizes);
+    }
+
+    /// In Dijkstra the limit is a parameter: with another value than Conway's constant.
+    #[test]
+    fn a_dijkstra_block_is_forged_up_to_the_reference_script_limit() {
+        let mut ls = ledger();
+        ls.era = Era::Dijkstra;
+        let params = &mut ls.epochs.protocol_params;
+        params.protocol_version_major = 12;
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        let mut dijkstra = genesis.pparams;
+        dijkstra.max_ref_script_size_per_block = 10_000;
+        params.dijkstra = Some(dijkstra);
+        forged_up_to_the_limit_and_no_further(ls, &[4_000, 4_000, 2_000]);
+    }
+
     /// Babbage has reference scripts but no per-block limit on them (`TxMeasure` of the Babbage
     /// era is `AlonzoMeasure`), so none is applied to the selection.
     #[test]

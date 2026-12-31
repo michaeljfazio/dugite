@@ -543,21 +543,26 @@ fn every_native_script_of_the_conway_dataset_has_its_original_bytes() {
     count_dataset(Era::Conway, "conway", 6, Some(7));
 }
 
-/// The dataset's Dijkstra blocks are left out: they have the 12-field Leios header body,
-/// which cardano-node 11.2 does not have and our decoder refuses (#1274). Dijkstra is
-/// measured with the transactions and the witness sets.
+/// The dataset's Dijkstra is not that of cardano-node 12.0.1: it was made with cardano-ledger
+/// `6176e413`, whose transactions 12.0.1 refuses in the main. So its good classes cannot all
+/// decode here, and this test FAILS on the pinned dataset, after it has counted the scripts of
+/// what does decode. What differs:
 ///
-/// FAILS on the pinned dataset, after it has counted the scripts of the witness sets.
-///
-/// - Our decoder refuses all 102 good transactions, for gaps that #1165 lists. When these are
-///   closed 101 stay refused, and rightly: their balance intervals (body keys 26 and 27) are
-///   keyed by a credential, an array. cardano-ledger 8af7a3a915 has an `AccountAddress` there, a
-///   byte string (`AccountBalanceIntervals` in `Dijkstra/Scripts.hs`). The dataset is of a later
-///   ledger. Only `valid/00011` has no such key.
+/// - The balance intervals (body keys 26 and 27) of all but one of its 102 good transactions are
+///   keyed by a credential, an array. 12.0.1 has the bytes of an `AccountAddress`
+///   (`account_balance_intervals = {+ reward_account => account_balance_interval}`,
+///   `eras/dijkstra/impl/cddl/data/dijkstra.cddl:862`).
 /// - The witness set `manual-valid/bootstrap-witnesses-empty` has an empty set under key 2, which
-///   8af7a3a915 refuses as well (`addrWitsSetDecoder` in `Alonzo/TxWits.hs`).
+///   12.0.1 refuses (`addrWitsSetDecoder`, `Alonzo/TxWits.hs:637-648`).
+/// - Its byte strings may be of indefinite length, which cardano-ledger-binary 1.10.3.0 refuses
+///   (`cbor_dataset_header_path.rs` has the source).
+///
+/// Dijkstra transactions of 12.0.1 are counted by the test on stored blocks, if they are in its
+/// directories. This one is for a dataset made with the ledger of 12.0.1 or later. Blocks are left
+/// out of it, as their headers differ too.
 #[test]
-#[ignore = "dugite#1165; needs DUGITE_CBOR_DATASET, the `dataset` directory of the cardano-cbor-dataset"]
+#[ignore = "the pinned dataset has the Dijkstra transactions of another cardano-ledger than \
+            cardano-node 12.0.1's, which refuses them; for a newer one, set DUGITE_CBOR_DATASET"]
 fn every_native_script_of_the_dijkstra_dataset_has_its_original_bytes() {
     count_dataset(Era::Dijkstra, "dijkstra", 7, None);
 }

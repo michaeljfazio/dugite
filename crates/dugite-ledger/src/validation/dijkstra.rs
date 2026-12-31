@@ -45,14 +45,17 @@ type Pools = HashMap<Hash28, PoolRegistration>;
 // ---------------------------------------------------------------------------
 
 /// The most bytes of reference scripts a transaction may use, `ppMaxRefScriptSizePerTxG`:
-/// constant in Conway (`Conway/PParams.hs:983`), a parameter in Dijkstra (key 35).
-pub(crate) fn max_ref_script_size_per_tx(params: &ProtocolParameters) -> u64 {
+/// constant in Conway (`Conway/PParams.hs:982`), a parameter in Dijkstra (key 35).
+///
+/// This and [`max_ref_script_size_per_block`] are the only places the limits are decided: the
+/// mempool's measure and, through it, the forger's choice of transactions use them too.
+pub fn max_ref_script_size_per_tx(params: &ProtocolParameters) -> u64 {
     let of_dijkstra = params.dijkstra.as_ref();
     of_dijkstra.map_or(200 * 1024, |d| u64::from(d.max_ref_script_size_per_tx))
 }
 
-/// The same for a block, `ppMaxRefScriptSizePerBlockG` (`Conway/PParams.hs:982`; key 34).
-pub(crate) fn max_ref_script_size_per_block(params: &ProtocolParameters) -> u64 {
+/// The same for a block, `ppMaxRefScriptSizePerBlockG` (`Conway/PParams.hs:983`; key 34).
+pub fn max_ref_script_size_per_block(params: &ProtocolParameters) -> u64 {
     let of_dijkstra = params.dijkstra.as_ref();
     of_dijkstra.map_or(1024 * 1024, |d| u64::from(d.max_ref_script_size_per_block))
 }
