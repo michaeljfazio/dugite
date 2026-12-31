@@ -2198,6 +2198,13 @@ fn halt_for_stop(halt: &watch::Sender<Option<String>>, cause: &StopCause) {
     match cause {
         StopCause::Unreadable(failure) => halt_for_storage_failure(halt, failure),
         StopCause::WriteFailed(failure) => halt_for_write_failure(halt, failure),
+        StopCause::MissingEndorserBlock(_) => {
+            halt_for_ledger(
+                halt,
+                &format!("{cause}."),
+                refused::FINAL_WITHOUT_ITS_ENDORSER_BLOCK,
+            );
+        }
         StopCause::Refused(_) => {
             let remedy = "The disk is not the reason, and another start ends here again. \
                           Re-create the database with `dugite-node mithril-import`, or sync \
@@ -3022,7 +3029,11 @@ impl Node {
                          later Mithril snapshot (`dugite-node mithril-import`). Or delete the \
                          folder {} and restart: the node then starts from its own newest ledger \
                          snapshot or, without one, replays the stored blocks from genesis, which \
-                         can take very long on mainnet.",
+                         can take very long on mainnet. A Mithril snapshot does not contain the \
+                         endorser blocks that blocks of the Dijkstra era certify, and a start \
+                         cuts the stored blocks before one whose endorser block is not there. If \
+                         that was the reason, a later snapshot ends in the same way: delete the \
+                         folder.",
                         snapshot_dir.display(),
                         db.get_tip().point,
                         haskell_ledger_dir.display()

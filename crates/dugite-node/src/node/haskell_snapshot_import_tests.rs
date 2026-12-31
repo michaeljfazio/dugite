@@ -440,6 +440,7 @@ async fn an_imported_state_newer_than_the_stored_blocks_is_not_used() {
                     format!("the stored blocks end at {end}"),
                     super::start_point::NEWER_THAN_THE_CHAIN.to_string(),
                     "Import a later Mithril snapshot".to_string(),
+                    "before one whose endorser block is not there".to_string(),
                 ] {
                     assert!(error.contains(&part), "no {part} in {error}");
                 }

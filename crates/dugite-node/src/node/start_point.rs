@@ -457,7 +457,9 @@ pub(crate) fn warn_if_newer_than_the_chain(
         "The ledger snapshot is LATER than the last block of the chain this start goes on \
          from, so it cannot be used, and the ledger is replayed from genesis. On mainnet \
          that can take very long. If the snapshot came with a Mithril import, stop the node \
-         and import a LATER Mithril snapshot instead"
+         and import a LATER Mithril snapshot instead. Not if this or an earlier start cut the \
+         stored blocks because an endorser block is missing: no Mithril snapshot contains any, so \
+         let the replay go on"
     );
 }
 

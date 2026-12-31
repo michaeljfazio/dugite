@@ -353,6 +353,12 @@ impl LeiosDb {
         self.files.lock().volatile.certify(point);
     }
 
+    /// The ledger needs this endorser block for a block of the ImmutableDB, and it is not there.
+    /// Nothing is written from here on, and the next start checks all blocks.
+    pub fn is_missing_for_a_final_block(&self, point: LeiosPoint) {
+        self.stop.set(StopCause::MissingEndorserBlock(point));
+    }
+
     /// Copy endorser blocks, ascending, to those that are final. They are durable when this
     /// returns, and the blocks that certify them can be copied to the ImmutableDB.
     pub fn promote(&self, points: &[LeiosPoint]) -> Result<(), EbStoreError> {

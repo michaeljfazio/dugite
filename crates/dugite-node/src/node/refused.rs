@@ -67,14 +67,15 @@ pub(super) fn remedy_for(error: &LedgerError) -> Option<&'static str> {
 
 /// The store makes the endorser block final before the block, so somebody has deleted it, or the
 /// ImmutableDB is from elsewhere. A start cuts the ImmutableDB before the first such block that it
-/// checks, as cardano-node does (`certifiesPromotedEb`), and after a clean stop both check the last
-/// chunk alone. cardano-node dies at one before it.
-const FINAL_WITHOUT_ITS_ENDORSER_BLOCK: &str =
+/// checks (`certifiesPromotedEb`), and after a clean stop that is the last chunk alone. This stop
+/// is not a clean one ([`Node::recover_if_missing`]), so the next start checks all of them.
+pub(super) const FINAL_WITHOUT_ITS_ENDORSER_BLOCK: &str =
     "The ImmutableDB has the block, but the `leios` folder of the database does not have the \
-     endorser block. If the folder was deleted, restore it. A Mithril snapshot does not contain \
-     endorser blocks: import one whose ledger state is from after this block. Or delete the file \
-     `clean` in the `immutable` folder: the next start then checks all blocks, removes this one \
-     and those after it, and fetches them again with their endorser blocks.";
+     endorser block. A Mithril snapshot does not contain endorser blocks. Restart the node: that \
+     start checks all stored blocks, removes the first one whose endorser block is not there and \
+     those after it, and the node fetches them again with their endorser blocks. It cannot use a \
+     ledger snapshot from after that block, so it may replay the ledger from genesis. If somebody \
+     has deleted the `leios` folder, restore it before the restart instead.";
 
 /// Say it if the chain ends before `block` because its certificate is valid and the node does not
 /// have the endorser block. Returns whether that is so.
@@ -291,7 +292,19 @@ impl Node {
             ),
             remedy,
         );
+        self.recover_if_missing(error);
         true
+    }
+
+    /// `error` is of a block of the ImmutableDB. If its endorser block is missing, this run leaves
+    /// no clean marker.
+    pub(super) fn recover_if_missing(&self, error: &LedgerError) {
+        let LedgerError::EndorserBlockMissing { endorser_block, .. } = error else {
+            return;
+        };
+        if let Some(store) = &self.endorser_blocks {
+            store.is_missing_for_a_final_block(*endorser_block);
+        }
     }
 
     /// Halt because only a start can put the ledger on the selected chain. `remedy` is
