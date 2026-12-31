@@ -118,9 +118,6 @@ pub enum QueryResult {
     /// how the gap was found. Do not add fields to this list without
     /// diffing against a live node.
     DebugEpochState {
-        /// The ledger's current epoch: `msEpochNo` of the mark snapshot (the epoch
-        /// at the beginning of which the mark was taken).
-        epoch: u64,
         treasury: u64,
         reserves: u64,
         /// Mark snapshot (most recent epoch boundary)
@@ -486,6 +483,9 @@ pub struct PoolStakeSnapshotEntry {
 /// `query ledger-state` undecodable in its entirety — see `encode_snap_shot`.
 #[derive(Debug, Clone, Default)]
 pub struct SnapshotStakeData {
+    /// The epoch at the beginning of which the snapshot was taken, which the reply has for the
+    /// mark (`msEpochNo`). 0 without a snapshot, as in Haskell's `emptySnapShots`.
+    pub epoch: u64,
     /// One `activeStake` entry per delegated credential:
     /// (credential_type_byte, credential_hash_28B, stake_lovelace, delegated_pool_id_28B)
     ///

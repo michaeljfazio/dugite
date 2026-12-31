@@ -522,7 +522,6 @@ pub(crate) fn handle_account_state(state: &NodeStateSnapshot) -> QueryResult {
 pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: DebugEpochState");
     QueryResult::DebugEpochState {
-        epoch: state.epoch.0,
         treasury: state.treasury,
         reserves: state.reserves,
         snap_mark: Box::new(state.snap_mark.clone()),
