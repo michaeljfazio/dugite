@@ -605,3 +605,17 @@ fn the_endorser_block_of_the_last_final_block_goes_at_the_start() {
         .map(|eb| db.files.lock().immutable.holds(eb.point));
     assert_eq!(held, [Ok(true), Ok(false)]);
 }
+
+/// Final and volatile ones, whatever the tip was.
+#[test]
+fn a_copy_has_every_endorser_block() {
+    let ebs = [3, 5, 14, 17].map(|slot| example(slot, slot as u8, &[40, 90, 7]));
+    let dir = tempfile::tempdir().unwrap();
+    story(&open(dir.path(), 0), &ebs).unwrap();
+    for _ in 0..2 {
+        let copy = LeiosDb::open_copy(dir.path(), CHUNK).unwrap();
+        for eb in &ebs {
+            eb.assert_is_in(&*copy);
+        }
+    }
+}

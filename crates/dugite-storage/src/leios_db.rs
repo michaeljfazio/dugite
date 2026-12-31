@@ -268,6 +268,21 @@ impl Finals {
 }
 
 impl LeiosDb {
+    /// Open the store in `db_path`, a copy of a database with `chunk_slots` slots per chunk that no
+    /// node writes, to read what it has.
+    pub fn open_copy(db_path: &Path, chunk_slots: u64) -> Result<Arc<Self>, EbStoreError> {
+        // Nothing comes after this tip, so nothing is deleted.
+        let tip = Some(SlotNo(u64::MAX));
+        let finals = Finals::open(db_path, chunk_slots)?;
+        Self::open(
+            db_path,
+            tip,
+            finals,
+            Limits::default(),
+            StopState::new(),
+        )
+    }
+
     /// Open the store of the database in `db_path`, whose ImmutableDB ends at `immutable_tip`.
     ///
     /// A crash can leave final endorser blocks without the blocks that certify them. They are
