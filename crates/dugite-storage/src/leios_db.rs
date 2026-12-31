@@ -31,6 +31,7 @@ use dugite_primitives::leios::{EbReference, LeiosPoint};
 use dugite_primitives::time::SlotNo;
 use dugite_serialization::decode_endorser_block;
 use parking_lot::Mutex;
+use tracing::warn;
 
 use crate::immutable_db::sync_dir;
 use crate::stop::{StopCause, StopState};
@@ -390,6 +391,14 @@ impl LeiosDb {
 }
 
 impl Files {
+    /// For those who can wait for it: it counts as not there while that cannot be read.
+    fn is_final(&self, point: LeiosPoint) -> bool {
+        self.immutable.holds(point).unwrap_or_else(|e| {
+            warn!(endorser_block = %point, "It is not known whether an endorser block is stored: {e}");
+            false
+        })
+    }
+
     /// `Err` for what nothing can ask for any more.
     fn check_age(&self, point: LeiosPoint) -> Result<(), EbStoreError> {
         match point.slot < self.final_slot && !self.volatile.holds(point) {
@@ -456,7 +465,7 @@ impl EndorserBlocks for LeiosDb {
     fn missing(&self, point: LeiosPoint) -> Option<Vec<usize>> {
         let files = self.files.lock();
         let volatile = files.volatile.missing(point);
-        volatile.or_else(|| matches!(files.immutable.holds(point), Ok(true)).then(Vec::new))
+        volatile.or_else(|| files.is_final(point).then(Vec::new))
     }
 
     fn closure(&self, point: LeiosPoint) -> Result<Option<Closure>, EbStoreError> {
@@ -468,7 +477,7 @@ impl EndorserBlocks for LeiosDb {
 
     fn is_complete(&self, point: LeiosPoint) -> bool {
         let files = self.files.lock();
-        files.volatile.is_complete(point) || matches!(files.immutable.holds(point), Ok(true))
+        files.volatile.is_complete(point) || files.is_final(point)
     }
 
     fn complete_points(&self, from: SlotNo) -> Vec<LeiosPoint> {

@@ -134,12 +134,15 @@ impl Immutable {
     }
 
     /// Keep the entries up to the last one that is whole and that `keep` wants, which holds for
-    /// all before it. The index is cut first, so it never names what is gone.
+    /// all before it. All is read before anything is cut. After an error the tip is the old one.
     fn cut_after(&mut self, keep: impl Fn(&Entry) -> bool) -> Result<(), EbStoreError> {
-        self.tip = None;
+        let mut tip = None;
+        // The chunk, and how much of its index and its data stays.
+        let mut cuts = Vec::new();
         for chunk in self.chunks()?.into_iter().rev() {
-            let (index, data) = (self.file(chunk, "index"), self.file(chunk, "eb"));
-            let data_len = std::fs::metadata(&data).map_or(0, |meta| meta.len());
+            let data = self.file(chunk, "eb");
+            let data_len = len_of(&data).map_err(|e| read_error(&data, &e))?;
+            let data_len = data_len.unwrap_or(0);
             let mut entries = self.entries(chunk)?;
             entries.retain(|(_, entry)| entry.end() <= data_len && keep(entry));
             let (places, end) = match entries.last() {
@@ -148,20 +151,26 @@ impl Immutable {
             };
             if places > entries.len() {
                 warn!(
-                    index = %index.display(),
+                    index = %self.file(chunk, "index").display(),
                     damaged = places - entries.len(),
                     "The index of the final endorser blocks is damaged: some of them are not found"
                 );
             }
-            cut(&index, (places * ENTRY) as u64)
-                .and_then(|()| cut(&data, end))
-                .and_then(|()| sync_dir(&self.dir))
-                .map_err(|e| write_error("cut", &index, &e))?;
-            if let Some((_, last)) = entries.last() {
-                self.tip = Some(*last);
+            cuts.push((chunk, (places * ENTRY) as u64, end));
+            tip = entries.last().map(|(_, last)| *last);
+            if tip.is_some() {
                 break;
             }
         }
+        for (chunk, index_end, data_end) in cuts {
+            // The index first, so it never names what is gone.
+            let (index, data) = (self.file(chunk, "index"), self.file(chunk, "eb"));
+            cut(&index, index_end)
+                .and_then(|()| cut(&data, data_end))
+                .and_then(|()| sync_dir(&self.dir))
+                .map_err(|e| write_error("cut", &index, &e))?;
+        }
+        self.tip = tip;
         Ok(())
     }
 
@@ -229,8 +238,8 @@ impl Immutable {
         let before = self.tip;
         let result = self.append_all(endorser_blocks);
         if result.is_err() {
-            // What cannot be cut now is cut at the next start. Until then the index names what
-            // is durable, though no block certifies it.
+            // What cannot be cut now is cut at the next start. Until then it is after the tip.
+            self.tip = before;
             let slot = before.map_or(SlotNo(0), |tip| SlotNo(tip.point.slot.0 + 1));
             let _ = self.cut_after(|entry| entry.point.slot < slot);
         }
@@ -345,12 +354,19 @@ impl Chunk {
     }
 }
 
+/// `None`: there is no such file. Any other error says nothing about it.
+fn len_of(path: &Path) -> io::Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(Some(meta.len())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Shorten the file at `path` to `len`, and delete it if that is 0.
 fn cut(path: &Path, len: u64) -> io::Result<()> {
-    let old = match std::fs::metadata(path) {
-        Ok(meta) => meta.len(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
+    let Some(old) = len_of(path)? else {
+        return Ok(());
     };
     if len == 0 {
         step()?;

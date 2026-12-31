@@ -566,6 +566,74 @@ fn a_damaged_index_or_a_short_chunk_costs_only_what_is_damaged() {
     }
 }
 
+/// A file that is not to be read now, for whatever reason: a link to itself.
+fn make_unreadable(path: &Path) {
+    std::fs::rename(path, path.with_extension("aside")).unwrap();
+    std::os::unix::fs::symlink(path, path).unwrap();
+    let error = std::fs::metadata(path).unwrap_err();
+    assert_ne!(error.kind(), io::ErrorKind::NotFound, "control");
+}
+
+fn make_readable(path: &Path) {
+    std::fs::rename(path.with_extension("aside"), path).unwrap();
+}
+
+/// Only a file that is not there holds nothing. Any other error says nothing about it, and stops
+/// the start before it changes a file.
+#[test]
+fn a_file_that_cannot_be_read_now_costs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let ebs = [3, 5, 14].map(|slot| example(slot, slot as u8, &[40, 90, 7]));
+    let volatile = example(30, 30, &[8]);
+    let db = open(dir.path(), 0);
+    ebs.iter().for_each(|eb| eb.put_all(&*db));
+    db.promote(&ebs.each_ref().map(|eb| eb.point)).unwrap();
+    volatile.put_all(&*db);
+    drop(db);
+    let finals = dir.path().join("leios/immutable");
+    // What the start would cut in the newest chunk, had it not to stop at the one before.
+    std::fs::remove_file(finals.join("00001.eb")).unwrap();
+    let first = ["00000.eb", "00000.index"].map(|name| finals.join(name));
+    for path in first {
+        make_unreadable(&path);
+        let error = Finals::open(dir.path(), CHUNK).unwrap_err();
+        assert!(matches!(error, EbStoreError::Read(_)), "{error}");
+        assert!(finals.join("00001.index").exists(), "{}", path.display());
+        make_readable(&path);
+    }
+    let path = volatile_file(dir.path(), &volatile);
+    make_unreadable(&path);
+    let opened = Finals::open(dir.path(), CHUNK).unwrap();
+    let error = LeiosDb::open(dir.path(), Some(SlotNo(9)), opened, ROOM, StopState::new());
+    let error = error.unwrap_err();
+    assert!(matches!(error, EbStoreError::Read(_)), "{error}");
+    make_readable(&path);
+
+    let db = open(dir.path(), 9);
+    ebs[..2].iter().for_each(|eb| eb.assert_is_in(&*db));
+    volatile.assert_is_in(&*db);
+}
+
+/// What a promotion that failed has left cannot be cut either: the ones before it are still there.
+#[test]
+fn a_cut_that_fails_forgets_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let [a, b] = [3, 5].map(|slot| example(slot, slot as u8, &[40, 90]));
+    let db = open(dir.path(), 0);
+    a.put_all(&*db);
+    b.put_all(&*db);
+    db.promote(&[a.point]).unwrap();
+    fault::arm(Step::Leios, libc::EIO);
+    let promoted = db.promote(&[b.point]);
+    let truncated = db.files.lock().immutable.truncate(SlotNo(0));
+    fault::disarm();
+    assert!(matches!(promoted, Err(EbStoreError::Stopped(_))));
+    assert!(matches!(truncated, Err(EbStoreError::Stopped(_))));
+    let files = db.files.lock();
+    let held = [&a, &b].map(|eb| files.immutable.holds(eb.point));
+    assert_eq!(held, [Ok(true), Ok(false)]);
+}
+
 fn shorten(path: &Path) {
     let bytes = std::fs::read(path).unwrap();
     std::fs::write(path, &bytes[..bytes.len() - 1]).unwrap();

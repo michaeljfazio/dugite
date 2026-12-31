@@ -276,6 +276,40 @@ fn a_start_cuts_the_chain_before_a_block_without_its_endorser_block() {
     }
 }
 
+/// An endorser block that cannot be looked for now is not missing: the start stops, and neither the
+/// chain nor the endorser blocks lose anything.
+#[test]
+fn a_start_that_cannot_look_for_an_endorser_block_cuts_nothing() {
+    let _support = support_dijkstra();
+    let chain = chain();
+    for clean in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path(), &chain);
+        put(&db, &CERTIFIED);
+        add(&mut db, &chain);
+        copy(&mut db).unwrap();
+        let end = final_slot(&db);
+        db.persist().unwrap();
+        drop(db);
+        if !clean {
+            std::fs::remove_file(dir.path().join("immutable/clean")).unwrap();
+        }
+        let data = dir.path().join("leios/immutable/00001.eb");
+        let aside = data.with_extension("aside");
+        std::fs::rename(&data, &aside).unwrap();
+        std::os::unix::fs::symlink(&data, &data).unwrap();
+        let config = ImmutableConfig::default();
+        let parents = [chain[0].prev];
+        let error =
+            ChainDB::open_with_genesis_parents(dir.path(), &config, K, 50, &parents, |_, _| true);
+        let error = error.err().expect("the start stops").to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+        std::fs::rename(&aside, &data).unwrap();
+        let db = open(dir.path(), &chain);
+        assert_eq!((final_slot(&db), finals(&db)), (end, [true; 3]));
+    }
+}
+
 /// Which of [`CERTIFIED`] are not deleted to make room.
 fn certified(db: &ChainDB) -> [bool; 3] {
     let files = db.endorser_blocks().unwrap().files.lock();
