@@ -6,7 +6,7 @@
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
-use dugite_primitives::time::SlotNo;
+use dugite_primitives::time::{BlockNo, SlotNo};
 
 use super::announce_order_tests::pool_a_refused_block;
 use super::body_binding_tests::{forge_with, missing_input_spend, point};
@@ -484,5 +484,159 @@ async fn the_forge_waits_for_the_visible_chain() {
         h.node.ledger_state.write().await.epochs.snapshots = stake;
         let next = h.forge_first_block_in(end, EPOCH_LENGTH - 1).await;
         assert_all_at(&h, point(next.expect("it goes on"))).await;
+    }
+}
+
+/// The gRPC streams get what a peer gets, in this order: nothing of a block that is only
+/// selected or of a fork that fails, and a switch as one roll back and each block once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grpc_feed_follows_the_visible_chain() {
+    use dugite_rpc::{TipEvent, TipRollback};
+    let (mut h, a) = node().await;
+    let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let (feed, publisher) = crate::rpc_adapter::build_tip_feed();
+    let mut events = feed.subscribe();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let db = h.node.chain_db.clone();
+    let task = crate::rpc_adapter::spawn_tip_forwarder(db.clone(), publisher, stopped);
+    while db.read().await.followers().count() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let clients = db.read().await.followers().clients();
+    assert_eq!(
+        clients, 0,
+        "the feed does not hide that no peer follows the chain"
+    );
+
+    // Refused, and then a fork that wins.
+    let from = b.0 + 20;
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, from, from + 300, 3, b.1)
+        .await;
+    let bad = forge_with(&mut h, slot, 3, b.1, vec![missing_input_spend()]).await;
+    let bad = h.deliver(&bad).await;
+    assert!(h.is_marked_invalid(bad.hash()).await, "control");
+    let (slot, side) = h
+        .honest_leader_block(Era::Conway, PV, slot + 1, slot + 300, 2, a.1)
+        .await;
+    let side = (slot, *h.deliver(&side).await.hash());
+    let (slot, child) = h
+        .honest_leader_block(Era::Conway, PV, slot + 1, slot + 300, 3, side.1)
+        .await;
+    let child = (slot, *h.deliver(&child).await.hash());
+
+    let mut told = vec![];
+    for _ in 0..3 {
+        let wait = std::time::Duration::from_secs(20);
+        let event = tokio::time::timeout(wait, events.recv()).await;
+        told.push(match event.expect("an event").unwrap() {
+            TipEvent::Apply(tip) => (true, tip.slot, tip.hash, tip.block_number),
+            TipEvent::Rollback(TipRollback { slot, hash }) => (false, slot, hash, 0),
+        });
+    }
+    let bytes = |at: (u64, Hash32)| (at.0, *at.1.as_bytes());
+    let [a, side, child] = [a, side, child].map(bytes);
+    // The harness gives the first block of a chain number 0, as cardano-node does.
+    let wanted = [
+        (false, a.0, a.1, 0),
+        (true, side.0, side.1, 1),
+        (true, child.0, child.1, 2),
+    ];
+    assert_eq!(told, wanted);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(events.try_recv().is_err(), "nothing more");
+    task.abort();
+    let _ = task.await;
+    assert_eq!(db.read().await.followers().count(), 0, "it takes its leave");
+}
+
+/// The gRPC reads end where the visible chain does, though the blocks after it are stored and
+/// selected. A stream can still read a block that it has been told of.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_grpc_reads_end_with_the_visible_chain() {
+    use dugite_rpc::LedgerContext;
+    let (mut h, a) = node().await;
+    let b = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let c = extend(&mut h, b.0 + 1, 3, b.1).await;
+    let validator = std::sync::Arc::new(h.node.ledger_tx_validator());
+    let slots = validator.slot_config;
+    let rpc = crate::rpc_adapter::NodeRpcAdapter::new(
+        h.node.chain_db.clone(),
+        h.node.ledger_state.clone(),
+        h.node.mempool.clone(),
+        validator,
+        slots,
+        None,
+        h.node.era_history.clone(),
+    );
+    let slot = |block: Option<dugite_rpc::RawBlock>| block.map(|block| block.slot);
+    let state = rpc.ledger_state().await.unwrap().tip;
+    let at = (state.slot, state.hash, state.block_number);
+    assert_eq!(at, (c.0, *c.1.as_bytes(), 2));
+    for visible in [true, false] {
+        if !visible {
+            let hidden = h.node.chain_db.write().await.hide_blocks(&[c.1]);
+            assert_eq!(hidden, Some(c.1), "control");
+        }
+        let (tip, last) = if visible { (c, Some(c.0)) } else { (b, None) };
+        assert_eq!(rpc.tip().await.unwrap().hash, *tip.1.as_bytes());
+        assert_eq!(slot(rpc.block_by_hash(&c.1).await.unwrap()), last);
+        assert_eq!(slot(rpc.announced_block(&c.1).await.unwrap()), Some(c.0));
+        assert_eq!(slot(rpc.block_at_slot(c.0).await.unwrap()), last);
+        assert_eq!(slot(rpc.block_after(b.0).await.unwrap()), last);
+        assert_eq!(slot(rpc.block_after(a.0).await.unwrap()), Some(b.0));
+        let next = last.filter(|slot| *slot == b.0 + 1);
+        assert_eq!(slot(rpc.block_at_slot(b.0 + 1).await.unwrap()), next);
+        let points = [point(a), point(c), point(b)];
+        assert_eq!(rpc.intersect(&points).await.unwrap(), Some(point(tip)));
+        let wrong = Point::Specific(SlotNo(b.0 + 1), b.1);
+        assert_eq!(rpc.intersect(&[wrong]).await.unwrap(), None);
+        for (from, to, limit, wanted) in [
+            (0, u64::MAX, 10, vec![Some(a.0), Some(b.0), last]),
+            (a.0 + 1, b.0, 10, vec![Some(b.0)]),
+            (0, u64::MAX, 1, vec![Some(a.0)]),
+        ] {
+            let range = rpc.blocks_range(from, to, limit).await.unwrap();
+            let range: Vec<_> = range.iter().map(|block| block.slot).collect();
+            let wanted: Vec<_> = wanted.into_iter().flatten().collect();
+            assert_eq!(range, wanted);
+        }
+    }
+    // The state is that of one block, also while the selection ends elsewhere.
+    assert!(
+        h.node.handle_ledger_rollback(&point(b)).await,
+        "control: the ledger alone"
+    );
+    assert_eq!(h.chain_db_tip_point().await, point(c), "control");
+    let state = rpc.ledger_state().await.unwrap().tip;
+    let at = (state.slot, state.hash, state.block_number);
+    assert_eq!(at, (b.0, *b.1.as_bytes(), 1));
+}
+
+/// A chain that the feed cannot follow ends the streams, instead of leaving them to wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_that_cannot_go_on_is_closed() {
+    use tokio::sync::broadcast::error::RecvError;
+    let (h, a) = node().await;
+    let (feed, publisher) = crate::rpc_adapter::build_tip_feed();
+    let events = feed.subscribe();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let db = h.node.chain_db.clone();
+    let task = crate::rpc_adapter::spawn_tip_forwarder(db.clone(), publisher, stopped);
+    while db.read().await.followers().count() == 0 {
+        tokio::task::yield_now().await;
+    }
+    {
+        let mut db = db.write().await;
+        let (hash, slot) = (Hash32::from_bytes([1; 32]), SlotNo(a.0 + 1));
+        let undecodable = vec![0xff];
+        db.add_block(hash, slot, BlockNo(1), a.1, undecodable)
+            .unwrap();
+        db.show_chain_to(&Point::Specific(slot, hash));
+        assert_eq!(db.visible_tip().hash(), Some(&hash), "control");
+    }
+    task.await.unwrap();
+    for mut events in [events, feed.subscribe()] {
+        assert!(matches!(events.recv().await, Err(RecvError::Closed)));
     }
 }

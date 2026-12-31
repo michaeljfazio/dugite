@@ -371,7 +371,7 @@ impl TestServer {
         let handle = RpcServer::start(
             Arc::new(config),
             mock,
-            TipFeed::new(),
+            TipFeed::new().0,
             mempool_feed,
             noop_metrics(),
             shutdown_rx,

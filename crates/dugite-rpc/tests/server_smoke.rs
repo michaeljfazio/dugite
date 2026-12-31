@@ -265,9 +265,8 @@ async fn tip_feed_publisher_round_trips_through_server_owned_channels() {
     // M1.A pre-stubs FollowTip; this test exercises the underlying
     // broadcaster shape independent of the service. Confirms the
     // publish→subscribe contract that M1.B's FollowTip will rely on.
-    let feed = TipFeed::new();
-    let publisher = feed.publisher();
-    let mut rx = feed.subscribe_apply();
+    let (feed, publisher) = TipFeed::new();
+    let mut rx = feed.subscribe();
 
     publisher.announce_apply(TipInfo {
         slot: 1234,
@@ -276,7 +275,10 @@ async fn tip_feed_publisher_round_trips_through_server_owned_channels() {
         era: dugite_primitives::Era::Conway,
     });
 
-    let ev = rx.recv().await.expect("tip apply event");
+    let ev = match rx.recv().await.expect("an event") {
+        dugite_rpc::TipEvent::Apply(tip) => tip,
+        other => panic!("{other:?}"),
+    };
     assert_eq!(ev.slot, 1234);
     assert_eq!(ev.block_number, 42);
 }

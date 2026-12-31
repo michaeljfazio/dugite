@@ -246,6 +246,12 @@ pub trait LedgerContext: Send + Sync + 'static {
 
     async fn block_by_hash(&self, hash: &Hash32) -> Result<Option<RawBlock>, RpcError>;
 
+    /// A block that the tip feed has announced. It can have left the chain since, and a
+    /// stream still has to say what it undoes.
+    async fn announced_block(&self, hash: &Hash32) -> Result<Option<RawBlock>, RpcError> {
+        self.block_by_hash(hash).await
+    }
+
     async fn block_at_slot(&self, slot: u64) -> Result<Option<RawBlock>, RpcError>;
 
     /// First block strictly after `slot`. Used by `DumpHistory` to page

@@ -71,7 +71,6 @@ pub(crate) mod start_era;
 pub(crate) mod start_point;
 pub(crate) mod stop_limits;
 pub(crate) mod sync;
-pub mod tip_broadcast;
 pub(crate) mod topology_roots;
 mod visible_chain;
 mod wire_header;
@@ -1818,13 +1817,6 @@ pub struct Node {
     /// Broadcast sender for notifying connected peers of chain rollbacks
     pub(crate) rollback_announcement_tx:
         Option<tokio::sync::broadcast::Sender<RollbackAnnouncement>>,
-    /// Payload-bearing tip event broadcaster — issue #672 M0.1.
-    ///
-    /// Sibling channel pair carrying `TipApply` / `TipRollback` events with
-    /// richer payloads (era) than the existing announcement channels. Fanned
-    /// in additively from the same send sites; consumed by external RPC.
-    /// `None` until `run()` initialises it alongside the announcement channels.
-    pub(crate) tip_broadcaster: Option<Arc<tip_broadcast::TipBroadcaster>>,
     /// UTxO RPC server configuration — `None` if disabled (default).
     pub(crate) rpc_config: Option<dugite_rpc::RpcConfig>,
     /// Address or name the metrics server listens on
@@ -4607,7 +4599,6 @@ impl Node {
             has_forging_credentials,
             block_announcement_tx: None,
             rollback_announcement_tx: None,
-            tip_broadcaster: None,
             rpc_config: args.rpc_config,
             metrics_host: args.metrics_host,
             metrics_port: args.metrics_port,
@@ -5863,7 +5854,6 @@ impl Node {
                 tokio::sync::broadcast::channel::<RollbackAnnouncement>(ROLLBACK_ANN_CHANNEL_CAP);
             self.block_announcement_tx = Some(block_ann_tx.clone());
             self.rollback_announcement_tx = Some(rollback_ann_tx.clone());
-            self.tip_broadcaster = Some(Arc::new(tip_broadcast::TipBroadcaster::new()));
             let n2c_block_ann_tx = block_ann_tx;
             let n2c_rollback_ann_tx = rollback_ann_tx;
             // C4 + G3: bound the number of concurrent N2C connections.
@@ -6621,14 +6611,11 @@ impl Node {
                 tokio::sync::broadcast::channel::<RollbackAnnouncement>(ROLLBACK_ANN_CHANNEL_CAP);
             self.block_announcement_tx = Some(block_ann_tx);
             self.rollback_announcement_tx = Some(rollback_ann_tx);
-            self.tip_broadcaster = Some(Arc::new(tip_broadcast::TipBroadcaster::new()));
         }
 
         // ─── UTxO RPC server (#672) ─────────────────────────────────────────
         //
-        // Starts here so the tip_broadcaster + mempool feeds are both
-        // guaranteed initialised (the broadcaster fallback above ensures
-        // it). Gated entirely on RpcConfig.is_some() — when the operator
+        // Gated entirely on RpcConfig.is_some() — when the operator
         // hasn't enabled RPC the gRPC stack and listener are never
         // touched. SyncService / QueryService / SubmitService /
         // WatchService are all implemented end-to-end.
@@ -6643,15 +6630,8 @@ impl Node {
                 self.era_history.clone(),
             ));
             let (tip_feed, tip_publisher) = crate::rpc_adapter::build_tip_feed();
-            // Spawn forwarder: subscribes to the node-side TipBroadcaster
-            // and republishes into the dugite-rpc TipPublisher. Keeps the
-            // RPC crate dep-free of dugite-node.
-            let broadcaster = self
-                .tip_broadcaster
-                .clone()
-                .expect("tip_broadcaster initialised by the fallback above");
             let tip_forwarder = crate::rpc_adapter::spawn_tip_forwarder(
-                broadcaster,
+                self.chain_db.clone(),
                 tip_publisher,
                 shutdown_rx.clone(),
             );
@@ -10476,14 +10456,6 @@ impl Node {
                                     hash: hash_bytes,
                                     block_number: fork_block_no.0,
                                 });
-                                if let Some(ref tb) = self.tip_broadcaster {
-                                    tb.announce_apply(tip_broadcast::TipApply {
-                                        slot: fork_slot.0,
-                                        hash: hash_bytes,
-                                        block_number: fork_block_no.0,
-                                        era: fork_block.era,
-                                    });
-                                }
                             }
                             replay.last = Some(fork_block);
                         }
@@ -11792,14 +11764,6 @@ impl Node {
                 .times
                 .lock()
                 .push((adopted.elapsed(), step));
-            if let Some(ref tb) = self.tip_broadcaster {
-                tb.announce_apply(tip_broadcast::TipApply {
-                    slot: block_slot.0,
-                    hash: hash_bytes,
-                    block_number: block_number.0,
-                    era: block.era,
-                });
-            }
             match origin {
                 BlockOrigin::Peer(_) => debug!(
                     slot = block_slot.0,

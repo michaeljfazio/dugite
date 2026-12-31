@@ -27,7 +27,7 @@ use dugite_primitives::Era;
 use dugite_rpc::context::{EraHistoryView, GenesisView, ParamsView};
 use dugite_rpc::{
     noop_metrics, LedgerContext, MempoolFeed, RawBlock, RawTx, RpcConfig, RpcError, RpcServer,
-    SubmitOutcome, TipFeed, TipInfo, UtxoSnapshot,
+    SubmitOutcome, TipFeed, TipInfo, TipPublisher, UtxoSnapshot,
 };
 use tokio::sync::watch;
 use tonic::transport::Channel;
@@ -220,7 +220,7 @@ struct TestServer {
     addr: std::net::SocketAddr,
     shutdown_tx: watch::Sender<bool>,
     join: tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
-    tip_feed: TipFeed,
+    publisher: TipPublisher,
 }
 
 impl TestServer {
@@ -231,14 +231,14 @@ impl TestServer {
             alpha_enabled: true,
             ..Default::default()
         };
-        let tip_feed = TipFeed::new();
+        let (tip_feed, publisher) = TipFeed::new();
         let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
         let mempool_feed = MempoolFeed::new(mempool.tx_events());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = RpcServer::start(
             Arc::new(config),
             Arc::new(mock),
-            tip_feed.clone(),
+            tip_feed,
             mempool_feed,
             noop_metrics(),
             shutdown_rx,
@@ -249,7 +249,7 @@ impl TestServer {
             addr: handle.local_addr,
             shutdown_tx,
             join: handle.join,
-            tip_feed,
+            publisher,
         }
     }
 
@@ -528,7 +528,7 @@ async fn follow_tip_field_mask_applies_to_every_streamed_response() {
     use tokio_stream::StreamExt;
 
     let server = TestServer::start(SyncMock::new(vec![entry(700, 0x77, 7)])).await;
-    let publisher = server.tip_feed.publisher();
+    let publisher = server.publisher.clone();
     let mut client = SyncServiceClient::new(server.channel().await);
 
     // Mask selects only `tip` — the `action` oneof (the actual block
@@ -563,6 +563,28 @@ async fn follow_tip_field_mask_applies_to_every_streamed_response() {
     assert_eq!(msg.tip.expect("tip kept").slot, 700);
 
     drop(stream);
+    server.stop().await;
+}
+
+/// The node cannot read its chain, or stops: a stream ends with an error, and so does one that
+/// begins afterwards. Neither looks like one of a chain on which nothing happens.
+#[tokio::test]
+async fn follow_tip_ends_with_the_feed() {
+    use dugite_rpc::proto::v1beta::sync::sync_service_client::SyncServiceClient;
+    use dugite_rpc::proto::v1beta::sync::FollowTipRequest;
+    use tokio_stream::StreamExt;
+
+    let mut server = TestServer::start(SyncMock::new(vec![])).await;
+    let mut client = SyncServiceClient::new(server.channel().await);
+    let before = client.follow_tip(FollowTipRequest::default()).await;
+    server.publisher = TipFeed::new().1;
+    let after = client.follow_tip(FollowTipRequest::default()).await;
+    for stream in [before, after] {
+        let mut stream = stream.unwrap().into_inner();
+        let end = tokio::time::timeout(HANG_GUARD, stream.next()).await;
+        let end = end.expect("it ends").expect("with an error").unwrap_err();
+        assert_eq!(end.code(), tonic::Code::Unavailable);
+    }
     server.stop().await;
 }
 
@@ -657,7 +679,7 @@ async fn follow_tip_emits_reset_for_known_intersection_then_apply_events() {
         entry(200, 0x02, 2),
     ]))
     .await;
-    let publisher = server.tip_feed.publisher();
+    let publisher = server.publisher.clone();
     let mut client = SyncServiceClient::new(server.channel().await);
 
     let stream = client
@@ -725,7 +747,7 @@ async fn follow_tip_emits_reset_on_rollback() {
     use tokio_stream::StreamExt;
 
     let server = TestServer::start(SyncMock::new(vec![entry(100, 0x01, 1)])).await;
-    let publisher = server.tip_feed.publisher();
+    let publisher = server.publisher.clone();
     let mut client = SyncServiceClient::new(server.channel().await);
     let stream = client
         .follow_tip(FollowTipRequest {
@@ -754,6 +776,61 @@ async fn follow_tip_emits_reset_on_rollback() {
     server.stop().await;
 }
 
+/// A switch to another chain is a roll back and then its blocks. A client that got them in another
+/// order would undo the new blocks. One that is too slow for them must not go on with a hole.
+#[tokio::test]
+async fn follow_tip_keeps_the_order_and_ends_when_it_has_missed_something() {
+    use dugite_rpc::proto::v1beta::sync::sync_service_client::SyncServiceClient;
+    use dugite_rpc::proto::v1beta::sync::{follow_tip_response::Action, FollowTipRequest};
+    use dugite_rpc::TipRollback;
+    use tokio_stream::StreamExt;
+
+    let server = TestServer::start(SyncMock::new(vec![])).await;
+    let publisher = server.publisher.clone();
+    let mut client = SyncServiceClient::new(server.channel().await);
+    let ask = FollowTipRequest::default();
+    let mut stream = client.follow_tip(ask).await.unwrap().into_inner();
+    let apply = |slot| {
+        publisher.announce_apply(TipInfo {
+            slot,
+            hash: [slot as u8; 32],
+            block_number: slot,
+            era: Era::Conway,
+        })
+    };
+    let mut wanted = vec![];
+    for switch in 0..50 {
+        apply(100 + switch);
+        let (slot, hash) = (10 + switch, [1; 32]);
+        publisher.announce_rollback(TipRollback { slot, hash });
+        apply(200 + switch);
+        wanted.extend([(true, 100 + switch), (false, slot), (true, 200 + switch)]);
+    }
+    for (n, wanted) in wanted.into_iter().enumerate() {
+        let msg = stream.next().await.expect("a message").unwrap();
+        let got = match msg.action.unwrap() {
+            Action::Apply(_) => (true, msg.tip.unwrap().slot),
+            Action::Reset(to) => (false, to.slot),
+            Action::Undo(_) => panic!("never sent"),
+        };
+        assert_eq!(got, wanted, "event {n}");
+    }
+
+    // More roll backs at once than the feed holds. The test's runtime has one thread, so the
+    // stream does not run in between.
+    for slot in 0..3000 {
+        let hash = [1; 32];
+        publisher.announce_rollback(TipRollback { slot, hash });
+    }
+    let mut last = None;
+    while let Some(message) = stream.next().await {
+        last = Some(message);
+    }
+    let error = last.expect("a message").expect_err("the stream says why");
+    assert_eq!(error.code(), tonic::Code::ResourceExhausted);
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn follow_tip_intersect_with_no_match_skips_reset() {
     use dugite_rpc::proto::v1beta::sync::sync_service_client::SyncServiceClient;
@@ -761,7 +838,7 @@ async fn follow_tip_intersect_with_no_match_skips_reset() {
     use tokio_stream::StreamExt;
 
     let server = TestServer::start(SyncMock::new(vec![entry(100, 0x01, 1)])).await;
-    let publisher = server.tip_feed.publisher();
+    let publisher = server.publisher.clone();
     let mut client = SyncServiceClient::new(server.channel().await);
 
     let unknown = [0xFF; 32];
@@ -811,7 +888,7 @@ async fn follow_tip_apply_event_carries_native_bytes_when_block_resolves() {
     // Mock chain contains a block at hash byte 0x77 → block_by_hash
     // succeeds; FollowTip should populate native_bytes from the CBOR.
     let server = TestServer::start(SyncMock::new(vec![entry(700, 0x77, 7)])).await;
-    let publisher = server.tip_feed.publisher();
+    let publisher = server.publisher.clone();
     let mut client = SyncServiceClient::new(server.channel().await);
     let stream = client
         .follow_tip(FollowTipRequest {
@@ -856,7 +933,7 @@ async fn follow_tip_apply_event_native_bytes_empty_when_block_missing() {
     // Mock chain has only block 0x77; we fire an apply for 0x99 which
     // isn't in the mock → resolver logs WARN and emits empty envelope.
     let server = TestServer::start(SyncMock::new(vec![entry(700, 0x77, 7)])).await;
-    let publisher = server.tip_feed.publisher();
+    let publisher = server.publisher.clone();
     let mut client = SyncServiceClient::new(server.channel().await);
     let stream = client
         .follow_tip(FollowTipRequest {
