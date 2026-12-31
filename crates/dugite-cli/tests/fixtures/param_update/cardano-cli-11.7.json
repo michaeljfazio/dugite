@@ -1,0 +1,172 @@
+{
+  "returnAddress": "stake_test1ur55dhntvdx5jm7rzpvq4033h5es5c4aua2s5n94gumz7pc46nzch",
+  "deposit": 7,
+  "cases": [
+    {
+      "options": "--min-fee-linear 44",
+      "changes": "{\"txFeePerByte\": 44}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a100182cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--min-fee-constant 155381",
+      "changes": "{\"txFeeFixed\": 155381}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1011a00025ef5f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-block-body-size 90112",
+      "changes": "{\"maxBlockBodySize\": 90112}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1021a00016000f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-tx-size 16384",
+      "changes": "{\"maxTxSize\": 16384}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a103194000f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-block-header-size 1100",
+      "changes": "{\"maxBlockHeaderSize\": 1100}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10419044cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--key-reg-deposit-amt 2000000",
+      "changes": "{\"stakeAddressDeposit\": 2000000}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1051a001e8480f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--pool-reg-deposit 500000000",
+      "changes": "{\"stakePoolDeposit\": 500000000}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1061a1dcd6500f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--pool-retirement-epoch-interval 18",
+      "changes": "{\"poolRetireMaxEpoch\": 18}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10712f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--number-of-pools 500",
+      "changes": "{\"stakePoolTargetNum\": 500}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1081901f4f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--pool-influence 0.3",
+      "changes": "{\"poolPledgeInfluence\": 0.3}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a109d81e82030af68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--treasury-expansion 2e-1",
+      "changes": "{\"treasuryCut\": 2e-1}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10bd81e820105f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--monetary-expansion 0.003",
+      "changes": "{\"monetaryExpansion\": 0.003}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a10ad81e82031903e8f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--min-pool-cost 170000000",
+      "changes": "{\"minPoolCost\": 170000000}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1101a0a21fe80f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--price-execution-steps 0.0000721 --price-execution-memory 0.0577",
+      "changes": "{\"executionUnitPrices\": {\"priceMemory\": 0.0577, \"priceSteps\": 0.0000721}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a11382d81e82190241192710d81e821902d11a00989680f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-tx-execution-units (10000000000,14000000)",
+      "changes": "{\"maxTxExecutionUnits\": {\"memory\": 14000000, \"steps\": 10000000000}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a114821a00d59f801b00000002540be400f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-block-execution-units (20000000000,62000000)",
+      "changes": "{\"maxBlockExecutionUnits\": {\"memory\": 62000000, \"steps\": 20000000000}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a115821a03b20b801b00000004a817c800f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-value-size 5000",
+      "changes": "{\"maxValueSize\": 5000}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a116191388f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--collateral-percent 150",
+      "changes": "{\"collateralPercentage\": 150}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1171896f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-collateral-inputs 3",
+      "changes": "{\"maxCollateralInputs\": 3}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181803f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--utxo-cost-per-byte 4310",
+      "changes": "{\"utxoCostPerByte\": 4310}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1111910d6f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--pool-voting-threshold-motion-no-confidence 0.51 --pool-voting-threshold-committee-normal 0.52 --pool-voting-threshold-committee-no-confidence 0.53 --pool-voting-threshold-hard-fork-initiation 0.54 --pool-voting-threshold-pp-security-group 0.55",
+      "changes": "{\"poolVotingThresholds\": {\"motionNoConfidence\": 0.51, \"committeeNormal\": 0.52, \"committeeNoConfidence\": 0.53, \"hardForkInitiation\": 0.54, \"ppSecurityGroup\": 0.55}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181985d81e8218331864d81e820d1819d81e8218351864d81e82181b1832d81e820b14f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--drep-voting-threshold-motion-no-confidence 0.61 --drep-voting-threshold-committee-normal 0.62 --drep-voting-threshold-committee-no-confidence 0.63 --drep-voting-threshold-update-to-constitution 0.64 --drep-voting-threshold-hard-fork-initiation 0.65 --drep-voting-threshold-pp-network-group 0.66 --drep-voting-threshold-pp-economic-group 0.67 --drep-voting-threshold-pp-technical-group 0.68 --drep-voting-threshold-pp-governance-group 0.69 --drep-voting-threshold-treasury-withdrawal 0.70",
+      "changes": "{\"dRepVotingThresholds\": {\"motionNoConfidence\": 0.61, \"committeeNormal\": 0.62, \"committeeNoConfidence\": 0.63, \"updateToConstitution\": 0.64, \"hardForkInitiation\": 0.65, \"ppNetworkGroup\": 0.66, \"ppEconomicGroup\": 0.67, \"ppTechnicalGroup\": 0.68, \"ppGovGroup\": 0.69, \"treasuryWithdrawal\": 0.70}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181a8ad81e82183d1864d81e82181f1832d81e82183f1864d81e82101819d81e820d14d81e8218211832d81e8218431864d81e82111819d81e8218451864d81e82070af68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--min-committee-size 7",
+      "changes": "{\"committeeMinSize\": 7}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181b07f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--committee-term-length 146",
+      "changes": "{\"committeeMaxTermLength\": 146}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181c1892f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--governance-action-lifetime 6",
+      "changes": "{\"govActionLifetime\": 6}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181d06f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--new-governance-action-deposit 100000000000",
+      "changes": "{\"govActionDeposit\": 100000000000}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181e1b000000174876e800f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--drep-deposit 500000000",
+      "changes": "{\"dRepDeposit\": 500000000}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1181f1a1dcd6500f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--drep-activity 20",
+      "changes": "{\"dRepActivity\": 20}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a1182014f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--ref-script-cost-per-byte 15.5",
+      "changes": "{\"minFeeRefScriptCostPerByte\": 15.5}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a11821d81e82181f02f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--cost-model-file cm.json",
+      "changes": "{\"costModels\": {\"PlutusV1\": [1, 2, 3], \"PlutusV2\": [4], \"PlutusV3\": [5, -6, 300]}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a112a300830102030181040283052519012cf68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--cost-model-file cm2.json",
+      "changes": "{\"costModels\": {\"PlutusV1\": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 163, 164, 165]}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6a112a1009f000102030405060708090a0b0c0d0e0f101112131415161718181819181a181b181c181d181e181f1820182118221823182418251826182718281829182a182b182c182d182e182f1830183118321833183418351836183718381839183a183b183c183d183e183f1840184118421843184418451846184718481849184a184b184c184d184e184f1850185118521853185418551856185718581859185a185b185c185d185e185f1860186118621863186418651866186718681869186a186b186c186d186e186f1870187118721873187418751876187718781879187a187b187c187d187e187f1880188118821883188418851886188718881889188a188b188c188d188e188f1890189118921893189418951896189718981899189a189b189c189d189e189f18a018a118a218a318a418a5fff68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "all of them",
+      "changes": "{\"txFeePerByte\": 44, \"txFeeFixed\": 155381, \"maxBlockBodySize\": 90112, \"maxTxSize\": 16384, \"maxBlockHeaderSize\": 1100, \"stakeAddressDeposit\": 2000000, \"stakePoolDeposit\": 500000000, \"poolRetireMaxEpoch\": 18, \"stakePoolTargetNum\": 500, \"poolPledgeInfluence\": 0.3, \"treasuryCut\": 2e-1, \"monetaryExpansion\": 0.003, \"minPoolCost\": 170000000, \"executionUnitPrices\": {\"priceMemory\": 0.0577, \"priceSteps\": 0.0000721}, \"maxTxExecutionUnits\": {\"memory\": 14000000, \"steps\": 10000000000}, \"maxBlockExecutionUnits\": {\"memory\": 62000000, \"steps\": 20000000000}, \"maxValueSize\": 5000, \"collateralPercentage\": 150, \"maxCollateralInputs\": 3, \"utxoCostPerByte\": 4310, \"poolVotingThresholds\": {\"motionNoConfidence\": 0.51, \"committeeNormal\": 0.52, \"committeeNoConfidence\": 0.53, \"hardForkInitiation\": 0.54, \"ppSecurityGroup\": 0.55}, \"dRepVotingThresholds\": {\"motionNoConfidence\": 0.61, \"committeeNormal\": 0.62, \"committeeNoConfidence\": 0.63, \"updateToConstitution\": 0.64, \"hardForkInitiation\": 0.65, \"ppNetworkGroup\": 0.66, \"ppEconomicGroup\": 0.67, \"ppTechnicalGroup\": 0.68, \"ppGovGroup\": 0.69, \"treasuryWithdrawal\": 0.70}, \"committeeMinSize\": 7, \"committeeMaxTermLength\": 146, \"govActionLifetime\": 6, \"govActionDeposit\": 100000000000, \"dRepDeposit\": 500000000, \"dRepActivity\": 20, \"minFeeRefScriptCostPerByte\": 15.5, \"costModels\": {\"PlutusV1\": [1, 2, 3], \"PlutusV2\": [4], \"PlutusV3\": [5, -6, 300]}}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400f6b81e00182c011a00025ef5021a00016000031940000419044c051a001e8480061a1dcd65000712081901f409d81e82030a0ad81e82031903e80bd81e820105101a0a21fe80111910d612a300830102030181040283052519012c1382d81e82190241192710d81e821902d11a0098968014821a00d59f801b00000002540be40015821a03b20b801b00000004a817c80016191388171896181803181985d81e8218331864d81e820d1819d81e8218351864d81e82181b1832d81e820b14181a8ad81e82183d1864d81e82181f1832d81e82183f1864d81e82101819d81e820d14d81e8218211832d81e8218431864d81e82111819d81e8218451864d81e82070a181b07181c1892181d06181e1b000000174876e800181f1a1dcd65001820141821d81e82181f02f68268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    },
+    {
+      "options": "--max-tx-size 1",
+      "more": "--prev-governance-action-tx-id cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd --prev-governance-action-index 3 --constitution-script-hash efefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+      "changes": "{\"maxTxSize\": 1}",
+      "cborHex": "8407581de0e946de6b634d496fc310580abe31bd330a62bde7550a4cb547362f078400825820cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd03a10301581cefefefefefefefefefefefefefefefefefefefefefefefefefefefef8268687474703a2f2f615820abababababababababababababababababababababababababababababababab"
+    }
+  ]
+}

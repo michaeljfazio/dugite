@@ -24,7 +24,7 @@
 //! Error texts are cardano-cli's, so that a script that greps for them sees
 //! the same thing from both tools.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -830,9 +830,15 @@ fn aeson_string(out: &mut String, s: &str) {
 /// Parse a JSON document (RFC 8259). Numbers keep their source text; see
 /// [`Json`].
 pub fn parse_json(text: &str) -> Result<Json, String> {
+    Ok(parse_json_and_repeated(text)?.0)
+}
+
+/// [`parse_json`], and the first name that an object has twice, if one does.
+pub(super) fn parse_json_and_repeated(text: &str) -> Result<(Json, Option<String>), String> {
     let mut p = JsonParser {
         s: text.as_bytes(),
         pos: 0,
+        repeated: None,
     };
     p.ws();
     let v = p.value(0)?;
@@ -840,12 +846,13 @@ pub fn parse_json(text: &str) -> Result<Json, String> {
     if p.pos != p.s.len() {
         return Err(format!("unexpected trailing input at byte {}", p.pos));
     }
-    Ok(v)
+    Ok((v, p.repeated))
 }
 
 struct JsonParser<'a> {
     s: &'a [u8],
     pos: usize,
+    repeated: Option<String>,
 }
 
 impl JsonParser<'_> {
@@ -914,7 +921,14 @@ impl JsonParser<'_> {
             self.ws();
             let v = self.value(depth + 1)?;
             // aeson keeps the first of two duplicate keys.
-            m.entry(k).or_insert(v);
+            match m.entry(k) {
+                Entry::Vacant(entry) => {
+                    entry.insert(v);
+                }
+                Entry::Occupied(entry) => {
+                    self.repeated.get_or_insert_with(|| entry.key().clone());
+                }
+            }
             self.ws();
             if self.eat(b',') {
                 continue;
