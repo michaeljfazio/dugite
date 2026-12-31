@@ -1380,7 +1380,7 @@ mod tests {
     use crate::config::ImmutableConfig;
     use crate::immutable_db::CLEAN_MARKER;
     use crate::praos_fixtures;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     const CHUNK: u64 = 100;
     /// Blocks on the test chain: three in each of the chunks 0 to 4.
@@ -1465,18 +1465,33 @@ mod tests {
         (dir, chain)
     }
 
-    /// The whole chain on disk, after a clean stop or an unclean one.
+    /// The whole chain on disk, after a clean stop or an unclean one. It is written once, and
+    /// each call gives a copy: a test asks up to 60 times, and writing it takes some disk syncs.
     fn stored(clean: bool) -> (tempfile::TempDir, Vec<Stored>) {
-        let dir = tempfile::tempdir().unwrap();
+        static WRITTEN: std::sync::OnceLock<BTreeMap<String, Vec<u8>>> = std::sync::OnceLock::new();
         let chain = chain();
-        let mut db = open(dir.path()).unwrap();
-        append(&mut db, &chain);
-        db.flush().unwrap();
-        drop(db);
+        let written = WRITTEN.get_or_init(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open(dir.path()).unwrap();
+            append(&mut db, &chain);
+            db.flush().unwrap();
+            drop(db);
+            files(dir.path())
+        });
+        let dir = dir_with(written);
         if !clean {
             std::fs::remove_file(dir.path().join(CLEAN_MARKER)).unwrap();
         }
         (dir, chain)
+    }
+
+    /// A directory with these files, see [`files`].
+    fn dir_with(files: &BTreeMap<String, Vec<u8>>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, data) in files {
+            std::fs::write(dir.path().join(name), data).unwrap();
+        }
+        dir
     }
 
     fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -2036,6 +2051,13 @@ mod tests {
             }
         };
         for (what, gone, between_chunks) in gaps {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open(dir.path()).unwrap();
+            store(&mut db, &chain[..gone.start]);
+            store(&mut db, &chain[gone.end..]);
+            db.flush().unwrap();
+            drop(db);
+            let with_the_gap = files(dir.path());
             for vouched_for_by in ["an older version", "nobody", "this version"] {
                 let in_the_last = gone.end > 12;
                 if vouched_for_by == "this version" && !between_chunks && !in_the_last {
@@ -2044,12 +2066,7 @@ mod tests {
                     continue;
                 }
                 let what = format!("{what} is gone, vouched for by {vouched_for_by}");
-                let dir = tempfile::tempdir().unwrap();
-                let mut db = open(dir.path()).unwrap();
-                store(&mut db, &chain[..gone.start]);
-                store(&mut db, &chain[gone.end..]);
-                db.flush().unwrap();
-                drop(db);
+                let dir = dir_with(&with_the_gap);
                 assert!(dir.path().join("tip.meta").exists(), "control");
                 let marker = dir.path().join(CLEAN_MARKER);
                 let of_this_version = std::fs::read(&marker).unwrap();
@@ -2312,16 +2329,18 @@ mod tests {
     #[test]
     fn an_interrupted_set_aside_is_finished_by_the_next_start() {
         let (whole, chain) = stored(true);
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path()).unwrap();
+        append(&mut db, &chain[..8]);
+        // Block 8 is in chunk 2; chunk 3 is empty; 13 and 14 are in chunk 4.
+        append(&mut db, &chain[13..]);
+        db.flush().unwrap();
+        drop(db);
+        let with_the_gap = files(dir.path());
         for vouched_for in [true, false] {
             let mut step = 0;
             loop {
-                let dir = tempfile::tempdir().unwrap();
-                let mut db = open(dir.path()).unwrap();
-                append(&mut db, &chain[..8]);
-                // Block 8 is in chunk 2; chunk 3 is empty; 13 and 14 are in chunk 4.
-                append(&mut db, &chain[13..]);
-                db.flush().unwrap();
-                drop(db);
+                let dir = dir_with(&with_the_gap);
                 if !vouched_for {
                     std::fs::remove_file(dir.path().join(CLEAN_MARKER)).unwrap();
                 }
@@ -2460,93 +2479,132 @@ mod tests {
     /// A full disk, a read-only file system or a kill at any point of the cut, and
     /// once more at a point of the next start's: the start after that finishes the
     /// job, and no block before the damage is lost on the way. The second point is
-    /// every one for the harm with the most steps, and the same as the first else.
-    #[test]
-    fn an_interrupted_cut_is_finished_by_the_next_start() {
-        let interrupted = |dir: &Path, after: usize, code: i32| {
+    /// every one if `every_second`, for the harm with the most steps, and else the
+    /// same as the first.
+    fn an_interrupted_cut_is_finished_by_the_next_start(
+        (clean, every_second): (bool, bool),
+        kept: usize,
+        code: i32,
+        harm: fn(&Path, &[Stored]),
+    ) {
+        let interrupted = |dir: &Path, after: usize| {
             FAIL_CHANGE.with(|f| *f.borrow_mut() = Some((after, code)));
             let opened = open(dir);
             FAIL_CHANGE.with(|f| *f.borrow_mut() = None);
             opened.is_err()
         };
-        const MISSING_AFTER_CLEAN_STOP: &str = "a missing chunk after a clean stop";
-        const OLDER_VERSION: &str = "a gap left by an older version";
-        type Harm = fn(&Path, &[Stored]);
-        let harms: [(&str, usize, i32, Harm); 7] = [
-            (
-                "the first block of the chain",
-                0,
-                libc::EIO,
-                |dir, chain| damage(dir, chain, 0),
-            ),
-            ("a block", 7, libc::ENOSPC, |dir, chain| {
-                damage(dir, chain, 7)
-            }),
-            (
-                "the first block of a chunk",
-                6,
-                libc::EROFS,
-                |dir, chain| damage(dir, chain, 6),
-            ),
-            ("a missing chunk", 6, libc::ENOSPC, |dir, _| {
-                std::fs::remove_file(chunk_file(dir, 2, "chunk")).unwrap()
-            }),
-            (MISSING_AFTER_CLEAN_STOP, 6, libc::EIO, |dir, _| {
-                std::fs::remove_file(chunk_file(dir, 2, "chunk")).unwrap()
-            }),
-            (
-                "a block and an older index",
-                7,
-                libc::EROFS,
-                |dir, chain| {
-                    damage(dir, chain, 7);
-                    std::fs::remove_file(chunk_file(dir, 0, "secondary")).unwrap();
-                },
-            ),
-            (OLDER_VERSION, 6, libc::EIO, |dir, _| {
-                std::fs::write(chunk_file(dir, 2, "chunk"), b"").unwrap();
-                std::fs::write(chunk_file(dir, 2, "secondary"), b"").unwrap();
-                std::fs::write(dir.join(CLEAN_MARKER), b"").unwrap();
-            }),
-        ];
-        for (n, (what, kept, code, harm)) in harms.into_iter().enumerate() {
-            let every_second = n == 5;
-            let clean = [MISSING_AFTER_CLEAN_STOP, OLDER_VERSION].contains(&what);
-            let (harmed, chain) = stored(clean);
-            harm(harmed.path(), &chain);
-            let harmed = files(harmed.path());
-            let copy = || {
-                let dir = tempfile::tempdir().unwrap();
-                for (name, data) in &harmed {
-                    std::fs::write(dir.path().join(name), data).unwrap();
-                }
-                dir
-            };
-            let mut first = 0;
-            while interrupted(copy().path(), first, code) {
-                let mut second = if every_second { 0 } else { first };
-                loop {
-                    let dir = copy();
-                    assert!(interrupted(dir.path(), first, code), "control");
-                    // The marker goes with the first change.
-                    let has_marker = dir.path().join(CLEAN_MARKER).exists();
-                    assert_eq!(has_marker, clean && first == 0, "{what}: {first}");
-                    let again = interrupted(dir.path(), second, code);
+        let (harmed, chain) = stored(clean);
+        harm(harmed.path(), &chain);
+        let harmed = files(harmed.path());
+        // A start depends on the files alone, and most pairs of points leave the same files as
+        // another pair. Each start costs a dozen disk syncs, so those are not tried twice.
+        let mut finished = BTreeSet::new();
+        let mut appended = BTreeSet::new();
+        let mut stopped = BTreeSet::new();
+        let mut first = 0;
+        loop {
+            let dir = dir_with(&harmed);
+            if !interrupted(dir.path(), first) {
+                break;
+            }
+            // The marker goes with the first change.
+            let has_marker = dir.path().join(CLEAN_MARKER).exists();
+            assert_eq!(has_marker, clean && first == 0, "{first}");
+            let once = files(dir.path());
+            first += 1;
+            let mut second = if every_second { 0 } else { first - 1 };
+            if every_second && !stopped.insert(once.clone()) {
+                continue;
+            }
+            loop {
+                let dir = dir_with(&once);
+                let again = interrupted(dir.path(), second);
+                let left = files(dir.path());
+                let and_append = second == first - 1 && appended.insert(left.clone());
+                if finished.insert(left) || and_append {
                     let mut db = open(dir.path()).unwrap();
                     assert_holds(&db, &chain, kept);
-                    if second == first {
+                    if and_append {
                         append(&mut db, &chain[kept..]);
                         assert_holds(&db, &chain, LEN);
                     }
-                    if !again || !every_second {
-                        break;
-                    }
-                    second += 1;
                 }
-                first += 1;
+                if !again || !every_second {
+                    break;
+                }
+                second += 1;
             }
-            assert!(first > 3, "{what}: control: {first} changes");
         }
+        assert!(first > 3, "control: {first} changes");
+    }
+
+    #[test]
+    fn an_interrupted_cut_is_finished_by_the_next_start_at_the_first_block_of_the_chain() {
+        an_interrupted_cut_is_finished_by_the_next_start(
+            (false, false),
+            0,
+            libc::EIO,
+            |dir, chain| damage(dir, chain, 0),
+        );
+    }
+
+    #[test]
+    fn an_interrupted_cut_is_finished_by_the_next_start_at_a_block() {
+        an_interrupted_cut_is_finished_by_the_next_start(
+            (false, false),
+            7,
+            libc::ENOSPC,
+            |dir, chain| damage(dir, chain, 7),
+        );
+    }
+
+    #[test]
+    fn an_interrupted_cut_is_finished_by_the_next_start_at_the_first_block_of_a_chunk() {
+        an_interrupted_cut_is_finished_by_the_next_start(
+            (false, false),
+            6,
+            libc::EROFS,
+            |dir, chain| damage(dir, chain, 6),
+        );
+    }
+
+    #[test]
+    fn an_interrupted_cut_is_finished_by_the_next_start_at_a_missing_chunk() {
+        an_interrupted_cut_is_finished_by_the_next_start(
+            (false, false),
+            6,
+            libc::ENOSPC,
+            |dir, _| std::fs::remove_file(chunk_file(dir, 2, "chunk")).unwrap(),
+        );
+    }
+
+    #[test]
+    fn an_interrupted_cut_is_finished_by_the_next_start_at_a_missing_chunk_after_a_clean_stop() {
+        an_interrupted_cut_is_finished_by_the_next_start((true, false), 6, libc::EIO, |dir, _| {
+            std::fs::remove_file(chunk_file(dir, 2, "chunk")).unwrap()
+        });
+    }
+
+    #[test]
+    fn an_interrupted_cut_is_finished_by_the_next_start_at_a_block_with_an_older_index() {
+        an_interrupted_cut_is_finished_by_the_next_start(
+            (false, true),
+            7,
+            libc::EROFS,
+            |dir, chain| {
+                damage(dir, chain, 7);
+                std::fs::remove_file(chunk_file(dir, 0, "secondary")).unwrap();
+            },
+        );
+    }
+
+    #[test]
+    fn an_interrupted_cut_is_finished_by_the_next_start_at_a_gap_left_by_an_older_version() {
+        an_interrupted_cut_is_finished_by_the_next_start((true, false), 6, libc::EIO, |dir, _| {
+            std::fs::write(chunk_file(dir, 2, "chunk"), b"").unwrap();
+            std::fs::write(chunk_file(dir, 2, "secondary"), b"").unwrap();
+            std::fs::write(dir.join(CLEAN_MARKER), b"").unwrap();
+        });
     }
 
     /// The last block has no block after it that names it. Without its index entry
