@@ -614,24 +614,32 @@ fn a_file_that_cannot_be_read_now_costs_nothing() {
     volatile.assert_is_in(&*db);
 }
 
-/// What a promotion that failed has left cannot be cut either: the ones before it are still there.
+/// What a promotion that failed has left cannot be cut either: the ones before it are still there,
+/// and none of its own.
 #[test]
 fn a_cut_that_fails_forgets_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let [a, b] = [3, 5].map(|slot| example(slot, slot as u8, &[40, 90]));
-    let db = open(dir.path(), 0);
-    a.put_all(&*db);
-    b.put_all(&*db);
-    db.promote(&[a.point]).unwrap();
-    fault::arm(Step::Leios, libc::EIO);
-    let promoted = db.promote(&[b.point]);
-    let truncated = db.files.lock().immutable.truncate(SlotNo(0));
-    fault::disarm();
-    assert!(matches!(promoted, Err(EbStoreError::Stopped(_))));
-    assert!(matches!(truncated, Err(EbStoreError::Stopped(_))));
-    let files = db.files.lock();
-    let held = [&a, &b].map(|eb| files.immutable.holds(eb.point));
-    assert_eq!(held, [Ok(true), Ok(false)]);
+    let [a, b, c] = [3, 5, 14].map(|slot| example(slot, slot as u8, &[40, 90]));
+    let mut failed = 0;
+    for steps in 0.. {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path(), 0);
+        [&a, &b, &c].iter().for_each(|eb| eb.put_all(&*db));
+        db.promote(&[a.point]).unwrap();
+        fault::arm_after(Step::Leios, libc::EIO, steps);
+        let promoted = db.promote(&[b.point, c.point]);
+        let truncated = db.files.lock().immutable.truncate(SlotNo(0));
+        fault::disarm();
+        if promoted.is_ok() {
+            break;
+        }
+        failed += 1;
+        assert!(matches!(promoted, Err(EbStoreError::Stopped(_))));
+        assert!(matches!(truncated, Err(EbStoreError::Stopped(_))));
+        let files = db.files.lock();
+        let held = [&a, &b, &c].map(|eb| files.immutable.holds(eb.point));
+        assert_eq!(held, [Ok(true), Ok(false), Ok(false)], "{steps}");
+    }
+    assert!(failed > 8, "control: {failed}");
 }
 
 fn shorten(path: &Path) {

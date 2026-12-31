@@ -529,6 +529,50 @@ fn the_ledger_follows_the_chain_with_the_stored_endorser_blocks() {
     assert_eq!(outputs(&ledger), outputs(&expected));
 }
 
+/// The ledger comes to a block of the ImmutableDB whose endorser block is not there, as after a
+/// Mithril import. The node stops and leaves no clean marker, so the next start checks all blocks,
+/// cuts the chain there and goes on (`ChainDbMissingEndorserBlock` in `toExitReason`,
+/// ouroboros-consensus 12.0.1 `Node/Exit.hs`, and `Node/Recovery.hs`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_final_block_without_its_endorser_block_makes_the_next_start_check_all_blocks() {
+    let _support = support_dijkstra();
+    let chunks = tempfile::tempdir().unwrap();
+    let cbor = Vec::from_iter(chain().into_iter().map(|b| b.raw_cbor.unwrap()));
+    std::fs::create_dir_all(chunks.path().join("db/immutable")).unwrap();
+    super::start_sequence_tests::append_to_the_immutable_db(chunks.path(), &cbor);
+    for by_the_chunks in [true, false] {
+        let storage = dugite_storage::StorageConfig::default();
+        let h = super::era_tag_tests::Harness::new_with(12, 5, storage).await;
+        let store = h.node.endorser_blocks.clone().unwrap();
+        let mut ledger = import(SNAPSHOTS[0]);
+        ledger.set_endorser_blocks(Arc::new(Stored(store)));
+        *h.node.ledger_state.write().await = ledger;
+        h.node.chain_db.write().await.persist().unwrap();
+        let marker = h.node.database_path.join("immutable/clean");
+        assert!(marker.exists(), "control");
+
+        if by_the_chunks {
+            let (_stop, run) = tokio::sync::watch::channel(false);
+            let immutable = chunks.path().join("db/immutable");
+            let replayed = h.node.replay_from_chunk_files(&immutable, run).await;
+            // Those at slots 34 to 40.
+            assert!(replayed.applied > 0, "control");
+        } else {
+            let mut ledger = h.node.ledger_state.write().await;
+            let error = chain().iter().find_map(|block| {
+                let applied = ledger.apply_block(block, BlockValidationMode::ApplyOnly);
+                applied.err()
+            });
+            assert!(h.node.halt_without_a_verdict(&error.unwrap()));
+        }
+        let halted = h.node.ledger_halted().expect("the node stops");
+        assert!(halted.contains("Restart the node"), "{halted}");
+        assert!(!marker.exists(), "{halted}");
+        assert!(h.node.chain_db.write().await.persist().is_err());
+        assert!(!marker.exists(), "the orderly stop does not vouch for it");
+    }
+}
+
 fn store(store: &LeiosDb, slot: u64, (body, txs): Files) {
     let slot = SlotNo(slot);
     let hash = dugite_primitives::hash::blake2b_256(body);

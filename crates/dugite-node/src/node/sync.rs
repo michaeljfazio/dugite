@@ -2139,6 +2139,9 @@ impl Node {
                     &format!("The startup chunk replay cannot continue: {e}."),
                     halt.remedy(),
                 );
+                if let ChunkReplayHalt::ApplyFailed { error, .. } = halt {
+                    self.recover_if_missing(error);
+                }
             }
             // A chunk that does not hold the blocks it should, or cannot be
             // read: the ledger stopped at the last block before it. Halt rather

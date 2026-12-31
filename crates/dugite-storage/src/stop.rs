@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use dugite_primitives::leios::LeiosPoint;
 use tokio::sync::watch;
 use tracing::{error, warn};
 
@@ -28,6 +29,11 @@ pub enum StopCause {
     /// The ImmutableDB does not take the next block, and no file is to blame.
     #[error("{0}")]
     Refused(String),
+    /// A block of the ImmutableDB certifies it. The next start cuts the chain before the first
+    /// such block (`ChainDbMissingEndorserBlock`, ouroboros-consensus 12.0.1 `ChainDB/API.hs`,
+    /// which `Node/Exit.hs` counts as corruption).
+    #[error("the endorser block {0}, which a block of the ImmutableDB certifies, is not stored")]
+    MissingEndorserBlock(LeiosPoint),
     #[error("a change to the ChainDB was cut off by a panic")]
     Panicked,
 }
@@ -42,7 +48,9 @@ impl StopCause {
         match self {
             StopCause::WriteFailed(failure) => failure.requires_recovery(),
             StopCause::Refused(_) => false,
-            StopCause::Unreadable(_) | StopCause::Panicked => true,
+            StopCause::Unreadable(_) | StopCause::MissingEndorserBlock(_) | StopCause::Panicked => {
+                true
+            }
         }
     }
 
