@@ -609,7 +609,7 @@ pub(crate) fn apply_shelley_cert(
             // through the Shelley shape, and index 1 IS `ConwayUnRegCert`
             // (`TxCert.hs`: `mkUnRegTxCert c = ConwayTxCertDeleg $
             // ConwayUnRegCert c SNothing`), which runs
-            // `processDRepUnDelegation` like any other. Conway applies every
+            // `unDelegReDelegDRep` like any other. Conway applies every
             // certificate through BOTH this handler and `apply_conway_cert`, so
             // a deposit-less deregistration reaches here and NOT the
             // `ConwayStakeDeregistration` arm.
