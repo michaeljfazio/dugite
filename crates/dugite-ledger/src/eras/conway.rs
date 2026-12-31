@@ -6034,6 +6034,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());
@@ -6280,6 +6281,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());
@@ -6519,6 +6521,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());

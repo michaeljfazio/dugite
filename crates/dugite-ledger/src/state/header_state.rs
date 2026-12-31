@@ -971,7 +971,7 @@ impl PoolDistribution {
                 })
                 .collect(),
             total_active_stake: snapshot.pool_stake.values().map(|s| s.0).sum(),
-            leios_committee: Arc::new(snapshot.leios_committee()),
+            leios_committee: snapshot.leios_committee(),
         }
     }
 

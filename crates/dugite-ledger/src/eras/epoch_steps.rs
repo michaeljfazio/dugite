@@ -399,6 +399,7 @@ pub(super) fn rotate_snapshots(
         epoch_blocks_by_pool: bprev_blocks_by_pool,
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 }
 

@@ -982,7 +982,7 @@ mod tests {
                 (seat.pool, seat.stake.0, seat.public_key.map(|key| key[0]))
             };
             let committee = snapshot(size).leios_committee();
-            committee.into_iter().map(seat).collect::<Vec<_>>()
+            committee.iter().cloned().map(seat).collect::<Vec<_>>()
         };
         // 703 < 609 + 95, but not 703 < 608 + 95.
         let all = [
@@ -1006,6 +1006,19 @@ mod tests {
         assert!(possible(600, 1, 3) && !possible(600, 61, 180));
         assert!(possible(3, 50, 180) && !possible(3, 51, 180));
         assert!(!possible(2, 1, 180) && !possible(0, 1, 180) && possible(0, 0, 1));
+
+        // It is computed once, for the copies of the snapshot too, and never for another snapshot.
+        let mut taken = snapshot(600);
+        let first = taken.leios_committee();
+        let copy = taken.clone();
+        assert!(Arc::ptr_eq(&first, &copy.leios_committee()));
+        assert!(Arc::ptr_eq(&first, &taken.leios_committee()));
+        taken.leios_committee_size = 2;
+        assert_eq!(taken.leios_committee().len(), 2);
+        taken.leios_committee_size = 600;
+        Arc::make_mut(&mut taken.pool_params).remove(&id(3));
+        assert_eq!(taken.leios_committee().len(), 4);
+        assert_eq!(copy.leios_committee().len(), 5);
     }
 
     #[test]

@@ -9172,6 +9172,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         let mut set_pool_stake = std::collections::HashMap::new();
@@ -9189,6 +9190,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         // SPO voting power must come from mark (5B), not set (1B)
@@ -9226,6 +9228,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         // Set has only one pool: total = 1B (stale, should NOT be used)
@@ -9244,6 +9247,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         let total = state.compute_total_spo_stake();
@@ -9331,6 +9335,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         // Override: pool has 3B (simulates the set snapshot = previous mark)
@@ -9437,6 +9442,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         state

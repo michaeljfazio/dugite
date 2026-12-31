@@ -113,6 +113,7 @@ fn synthetic(creds: usize, pools: usize) -> (StakeSnapshot, HashMap<Hash28, u64>
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         },
         bprev,
     )

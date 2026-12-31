@@ -937,6 +937,7 @@ impl From<StakeSnapshotWire> for StakeSnapshot {
             pool_self_delegated_owners: s.pool_self_delegated_owners.into_iter().collect(),
             leios_committee_size: s.leios_committee_size,
             leios_max_key_age: s.leios_max_key_age,
+            committee: Default::default(),
         }
     }
 }
@@ -2134,6 +2135,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
         state.epochs.snapshots.go = Some(go_snap.clone());
 

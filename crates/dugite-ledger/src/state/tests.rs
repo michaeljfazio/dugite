@@ -7235,6 +7235,7 @@ fn test_reward_expansion_no_i128_overflow() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
 
     // This should NOT panic from i128 overflow
@@ -7286,6 +7287,7 @@ fn test_reward_expansion_large_rho_numerator() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
 
     // Should not panic
@@ -7342,6 +7344,7 @@ fn test_treasury_cut_no_overflow() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
 
     // Should not panic
@@ -7711,6 +7714,7 @@ fn test_reward_zero_reserves_no_expansion() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7746,6 +7750,7 @@ fn test_reward_rho_zero_no_expansion() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7775,6 +7780,7 @@ fn test_reward_tau_zero_no_treasury_cut() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7810,6 +7816,7 @@ fn test_reward_tau_one_all_to_treasury() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7850,6 +7857,7 @@ fn test_reward_reserves_decrease_treasury_increase() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7901,6 +7909,7 @@ fn test_reward_max_reserves_no_overflow() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
 
     // Should not panic or overflow
@@ -7934,6 +7943,7 @@ fn test_reward_treasury_tax_correct_amount() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -9052,6 +9062,7 @@ pub(super) fn governance_test_state() -> LedgerState {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     state
@@ -10717,6 +10728,7 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
     // `mark` snapshot has DIFFERENT values — the test verifies we read
     // `set`, not `mark`, when the slot is in the current epoch.
@@ -10735,6 +10747,7 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     // Slot squarely inside epoch 10.
@@ -10784,6 +10797,7 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
     // `mark` snapshot — the value that becomes `nesPd` for epoch 11
     // after NEWEPOCH runs. The forecast must read this.
@@ -10802,6 +10816,7 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     // Slot in epoch 11 (first slot after the boundary).
@@ -11730,6 +11745,7 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     // Set set snapshot with 200 ADA stake (should NOT be used)
@@ -11748,6 +11764,7 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     let power = state.compute_spo_voting_power(&pool_id);
@@ -11780,6 +11797,7 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     // Set snapshot has 200 ADA for this pool (should NOT be used)
@@ -11798,6 +11816,7 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     let power = state.compute_spo_voting_power(&pool_id);
@@ -12845,6 +12864,7 @@ fn synthesize_pool_stake_snapshot(
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     }
 }
 
@@ -14530,6 +14550,7 @@ fn test_reward_cross_validation_epoch_1239() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
 
     // ---- Step 1: verify eta and expansion ----
@@ -17539,6 +17560,7 @@ fn finalize_genesis_state_no_op_on_mithril_restored_state() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     };
     state.epochs.snapshots.set = Some(sentinel_snap);
 
@@ -20229,6 +20251,7 @@ fn over_120_credentials_keeps_the_rupd_fold_pulsing_across_the_window() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -20440,6 +20463,7 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     // eta = blocks / expected, expected = floor((1-d) * asc * epochLength) = 50.
@@ -23622,6 +23646,7 @@ fn likelihood_uses_a_negative_circulation_when_reserves_exceed_the_supply() {
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
 
     // A block past the 4k/f mark starts the pulser (and freezes the monetary
@@ -24466,6 +24491,7 @@ fn signed_circulation_boundary(
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     });
     // The pool minted every block of the previous epoch: 50 = floor((1-d) *
     // asc * epochLength) expected blocks, so eta = 1.

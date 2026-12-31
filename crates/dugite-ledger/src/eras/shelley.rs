@@ -820,6 +820,7 @@ impl EraRules for ShelleyRules {
             epoch_blocks_by_pool: Arc::clone(&consensus.epoch_blocks_by_pool),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         // Apply future pool parameters (re-registrations deferred from previous epoch).
@@ -2397,6 +2398,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         epochs.snapshots.go = Some(go_snapshot);
@@ -2574,6 +2576,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         epochs.snapshots.go = Some(go_snapshot);

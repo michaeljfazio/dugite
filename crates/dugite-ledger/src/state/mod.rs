@@ -1474,45 +1474,58 @@ impl StakeSnapshot {
     /// `State/SnapShots.hs` L464-470): the pools with the most stake, equal stakes in ascending
     /// order of pool id. Empty before Dijkstra.
     ///
-    /// It is a function of the snapshot, so it is not stored; cardano-node keeps it beside the
-    /// `set` snapshot because its `set` has neither the size nor the age.
-    pub fn leios_committee(&self) -> Vec<LeiosSeat> {
-        let total_active_stake = self.total_active_stake();
-        let seat = |(id, stake, pool): (&Hash28, Lovelace, &PoolRegistration)| LeiosSeat {
-            pool: *id,
-            stake,
-            total_active_stake,
-            public_key: self.voting_key(pool).cloned(),
-        };
-        self.largest_pools().into_iter().map(seat).collect()
+    /// Computed when it is first asked for and kept with the snapshot, as cardano-node keeps it
+    /// beside its `set`: the mempool asks for it at every submission, and it sorts all pools.
+    /// It is a function of the snapshot, so it is not stored on disk.
+    pub fn leios_committee(&self) -> Arc<Vec<LeiosSeat>> {
+        let kept = self.committee.0.get_or_init(|| CommitteeOf {
+            pool_params: Arc::clone(&self.pool_params),
+            size: self.leios_committee_size,
+            max_key_age: self.leios_max_key_age,
+            seats: Arc::new(self.elect_committee()),
+        });
+        // Nothing changes a snapshot after it was taken. If something did, the committee is that
+        // of the snapshot as it is.
+        if Arc::ptr_eq(&kept.pool_params, &self.pool_params)
+            && (kept.size, kept.max_key_age) == (self.leios_committee_size, self.leios_max_key_age)
+        {
+            Arc::clone(&kept.seats)
+        } else {
+            Arc::new(self.elect_committee())
+        }
     }
 
     /// Whether [`Self::leios_committee`] can reach the quorum: its seats with a voting key hold
     /// at least the share `threshold` of the active stake (`leiosQuorumPossible`,
     /// ouroboros-consensus 12.0.1 `Shelley/Ledger/Mempool.hs` L897-908).
     pub fn leios_quorum_possible(&self, threshold: &Rational) -> bool {
-        let voting = self.largest_pools().into_iter();
-        let voting = voting.filter(|(_, _, pool)| self.voting_key(pool).is_some());
-        let stake: u128 = voting.map(|(_, stake, _)| u128::from(stake.0)).sum();
+        let committee = self.leios_committee();
+        let voting = committee.iter().filter(|seat| seat.public_key.is_some());
+        let stake: u128 = voting.map(|seat| u128::from(seat.stake.0)).sum();
         // The weight of a seat is its share of the total, which counts as 1 if it is 0.
-        let total = u128::from(self.total_active_stake().0.max(1));
+        let total = committee
+            .first()
+            .map_or(0, |seat| seat.total_active_stake.0);
         stake.saturating_mul(u128::from(threshold.denominator))
-            >= total.saturating_mul(u128::from(threshold.numerator))
+            >= u128::from(total.max(1)).saturating_mul(u128::from(threshold.numerator))
     }
 
-    fn total_active_stake(&self) -> Lovelace {
-        Lovelace(self.pool_stake.values().map(|s| s.0).sum())
-    }
-
-    /// The pools that have a seat in [`Self::leios_committee`], in its order.
-    fn largest_pools(&self) -> Vec<(&Hash28, Lovelace, &PoolRegistration)> {
+    /// The pools with a seat, the largest first, and what each seat has.
+    fn elect_committee(&self) -> Vec<LeiosSeat> {
         if self.leios_committee_size == 0 {
             return Vec::new();
         }
         let mut candidates: Vec<_> = self.pool_distr().collect();
         candidates.sort_unstable_by_key(|(id, stake, _)| (std::cmp::Reverse(stake.0), **id));
         candidates.truncate(usize::from(self.leios_committee_size));
-        candidates
+        let total_active_stake = Lovelace(self.pool_stake.values().map(|s| s.0).sum());
+        let seat = |(id, stake, pool): (&Hash28, Lovelace, &PoolRegistration)| LeiosSeat {
+            pool: *id,
+            stake,
+            total_active_stake,
+            public_key: self.voting_key(pool).cloned(),
+        };
+        candidates.into_iter().map(seat).collect()
     }
 
     /// The BLS key of the pool, if it still counts in the committee's epoch.
@@ -1576,6 +1589,29 @@ pub struct StakeSnapshot {
     /// `msLeiosMaxKeyAge`: for how many epochs after its registration a pool's BLS key counts.
     /// 0 before Dijkstra.
     pub leios_max_key_age: u32,
+    /// What [`Self::leios_committee`] has computed.
+    #[serde(skip)]
+    pub committee: KeptCommittee,
+}
+
+/// The committee of a [`StakeSnapshot`], once it was asked for. A copy of the snapshot has it too.
+#[derive(Debug, Clone, Default)]
+pub struct KeptCommittee(std::sync::OnceLock<CommitteeOf>);
+
+/// It follows from the snapshot that it is in, so two snapshots do not differ by it.
+impl PartialEq for KeptCommittee {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A committee, with what it was computed from.
+#[derive(Debug, Clone)]
+struct CommitteeOf {
+    pool_params: Arc<HashMap<Hash28, PoolRegistration>>,
+    size: u16,
+    max_key_age: u32,
+    seats: Arc<Vec<LeiosSeat>>,
 }
 
 /// `EbAnnouncement` (cardano-ledger-core 12.0.1 `State/Leios.hs` L136-147): an announced endorser
@@ -1623,6 +1659,7 @@ impl StakeSnapshot {
             pool_self_delegated_owners: HashMap::new(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: KeptCommittee::default(),
         }
     }
 }
@@ -4422,6 +4459,7 @@ impl LedgerState {
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         self.epochs.snapshots.mark = Some(snap.clone());
@@ -4947,6 +4985,7 @@ fn convert_stake_snapshot(
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        committee: Default::default(),
     })
 }
 
