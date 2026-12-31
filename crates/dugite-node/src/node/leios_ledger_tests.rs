@@ -334,8 +334,45 @@ fn dijkstra(ledger: &mut LedgerState) -> &mut dugite_primitives::dijkstra_params
 fn validate(change: Change) -> Result<(), String> {
     let (mut ledger, mut endorser_block) = announced();
     change(&mut ledger, &mut endorser_block);
-    let result = ledger.apply_endorser_block(&endorser_block, BlockValidationMode::ValidateAll);
-    result.map(drop)
+    judge(&mut ledger, &endorser_block)
+}
+
+/// With every check, on a copy as before a vote, from a UTxO set in memory and from one in a store,
+/// and on the ledger itself: always the same verdict.
+fn judge(ledger: &mut LedgerState, endorser_block: &EndorserBlock) -> Result<(), String> {
+    use dugite_ledger::eras::endorser_block::{BeforeVote, NotValid};
+    let horizon = ledger.phase2_apply_horizon;
+    let before_vote = |ledger: &LedgerState, stop: bool| {
+        let copy = BeforeVote(ledger.clone_for_mempool());
+        copy.validate(endorser_block, horizon, &|| stop)
+    };
+    let result = before_vote(ledger, false);
+    if result.is_ok() {
+        assert_eq!(before_vote(ledger, true), Err(NotValid::Stopped));
+    }
+    let mut stored = ledger.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let store = dugite_ledger::utxo_store::UtxoStore::open(dir.path().join("utxo")).unwrap();
+    stored.attach_utxo_store(store).unwrap();
+    assert!(stored.utxo.utxo_set.read_view().is_some(), "control");
+    assert_eq!(before_vote(&stored, false), result);
+    let outputs_before = outputs(ledger);
+    assert_eq!(
+        outputs(&stored),
+        outputs_before,
+        "the ledger stays as it is"
+    );
+
+    let mode = BlockValidationMode::ValidateAll;
+    let applied = ledger.apply_endorser_block(endorser_block, mode).map(drop);
+    match &result {
+        // What the scripts say is told in other words.
+        Err(NotValid::Invalid(why)) if why.starts_with("transaction ") => {
+            assert!(applied.is_err(), "{why}")
+        }
+        _ => assert_eq!(result, applied.clone().map_err(NotValid::Invalid)),
+    }
+    applied
 }
 
 /// The rules EB and EBLEDGERS, each failure alone, and each limit at the last value that passes.
@@ -393,8 +430,7 @@ fn an_endorser_block_is_validated_as_in_cardano_node() {
         let body = &mut endorser_block.transactions[0].body;
         body.validity_interval_start = Some(SlotNo(from));
         body.ttl = Some(SlotNo(before));
-        let mode = BlockValidationMode::ValidateAll;
-        ledger.apply_endorser_block(&endorser_block, mode).is_ok()
+        judge(&mut ledger, &endorser_block).is_ok()
     };
     let intervals = [(40, 41), (41, 50), (30, 40)];
     let judged = intervals.map(|(from, before)| valid(from, before));
@@ -404,9 +440,59 @@ fn an_endorser_block_is_validated_as_in_cardano_node() {
     own.max_endorser_block_references_size = endorser_block.size;
     own.max_endorser_block_txs_size = endorser_block.transactions_size as u32;
     own.max_ref_script_size_per_endorser_block = 0;
-    let result = ledger.apply_endorser_block(&endorser_block, BlockValidationMode::ValidateAll);
+    let result = judge(&mut ledger, &endorser_block);
     assert!(result.is_ok(), "{result:?}");
     assert!(ledger.last_eb_announcement.unwrap().is_applied);
+}
+
+/// A transaction with a script, whose verdict its flag has to tell. The time that the script is
+/// given has to be before the horizon.
+#[test]
+fn an_endorser_block_with_a_script_that_does_what_its_flag_says_is_valid() {
+    use super::mempool_capacity_tests::{
+        always_fails, always_succeeds, key_address, output, tx_bytes_until, tx_bytes_with_script,
+        txin, Shape, CONWAY, FUND,
+    };
+    use dugite_primitives::value::Value;
+    let shape = Shape {
+        fee: 2_000_000,
+        ex_units: Some(ExUnits {
+            mem: 1_000,
+            steps: 500_000,
+        }),
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    let valid = |fail: bool, is_valid: bool, ttl: Option<u64>| {
+        let (mut ledger, mut endorser_block) = announced();
+        let params = &ledger.epochs.protocol_params;
+        let script = if fail {
+            always_fails()
+        } else {
+            always_succeeds()
+        };
+        let bytes = match ttl {
+            Some(ttl) => tx_bytes_until(0, shape, params, ttl),
+            None => tx_bytes_with_script(0, shape, params, script),
+        };
+        let mut tx = dugite_serialization::decode_transaction(CONWAY, &bytes).unwrap();
+        tx.era = Era::Dijkstra;
+        tx.is_valid = is_valid;
+        endorser_block.transactions.push(tx);
+        for tag in [0x10, 0x11] {
+            let funds = output(key_address(), Value::lovelace(FUND));
+            ledger.utxo.utxo_set.insert(txin(0, tag), funds);
+        }
+        ledger.phase2_apply_horizon = Some(1_000);
+        judge(&mut ledger, &endorser_block)
+    };
+    let judged = [(false, true), (false, false), (true, true), (true, false)]
+        .map(|(fail, is_valid)| valid(fail, is_valid, None));
+    let is_ok = judged.each_ref().map(Result::is_ok);
+    assert_eq!(is_ok, [true, false, false, true], "{judged:?}");
+    let judged = [999, 1_000].map(|ttl| valid(false, true, Some(ttl)));
+    let is_ok = judged.each_ref().map(Result::is_ok);
+    assert_eq!(is_ok, [true, false], "{judged:?}");
 }
 
 /// The output that the first transaction spends gets a reference script.

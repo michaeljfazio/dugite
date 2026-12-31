@@ -24,6 +24,9 @@ use crate::node::leios::{LeiosNet, LeiosPeer, Predecessor};
 use crate::node::refetch_tests::wire_header;
 use crate::node::wire_header::WireHeader;
 
+#[path = "voting_tests.rs"]
+mod voting;
+
 const LIMITS: EndorserBlockLimits = EndorserBlockLimits {
     max_references_size: 600_000,
     max_transactions_size: 12_000_000,

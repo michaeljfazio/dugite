@@ -115,6 +115,11 @@ impl ForgingControl {
         self.credentials.read().await.as_ref().map(|c| c.pool_id)
     }
 
+    /// The credentials to forge and vote with, `None` while forging is disabled.
+    pub(crate) async fn credentials(&self) -> Option<Arc<BlockProducerCredentials>> {
+        self.credentials.read().await.clone()
+    }
+
     /// How many replacements have started.
     #[cfg(test)]
     pub(crate) fn replacements_started(&self) -> u64 {

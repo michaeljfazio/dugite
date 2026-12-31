@@ -6,10 +6,13 @@
 
 use std::collections::HashSet;
 
+use dugite_ledger::LedgerState;
 use dugite_primitives::block::Point;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::leios::LeiosPoint;
 use dugite_storage::Shown;
 use parking_lot::Mutex;
+use tokio::sync::watch;
 use tracing::{error, trace, warn};
 
 use super::Node;
@@ -30,9 +33,39 @@ pub(super) enum Step {
 /// The state in which the ledger is ahead of the store.
 const NOT_STORED: &str = "the ledger's tip is not stored";
 
-/// What was logged last, so that a state that lasts is logged once.
+/// The last visible block, for those who go by what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OurTip {
+    pub(super) point: Point,
+    /// The endorser block that its header announces, and the hash of the header.
+    pub(super) announces: Option<(LeiosPoint, Hash32)>,
+}
+
+impl Default for OurTip {
+    fn default() -> Self {
+        let (point, announces) = (Point::Origin, None);
+        Self { point, announces }
+    }
+}
+
+impl OurTip {
+    pub(super) fn of(ledger: &LedgerState) -> Self {
+        let point = ledger.tip.point.clone();
+        let announced = ledger.last_eb_announcement.as_ref();
+        let announced = announced.filter(|eb| point.slot() == Some(eb.slot));
+        let announces = announced.map(|eb| {
+            let (slot, hash) = (eb.slot, eb.announcement.hash);
+            (LeiosPoint { slot, hash }, eb.header_hash)
+        });
+        Self { point, announces }
+    }
+}
+
+/// What was logged last, so that a state that lasts is logged once, and what others wait for.
 #[derive(Debug, Default)]
 pub(super) struct Watched {
+    /// The tip of the visible chain, as of the last time the ledger was there.
+    tip: watch::Sender<OurTip>,
     last: Mutex<Option<&'static str>>,
     /// Ledger and visible chain, as a tick found them apart and asked for a selection.
     apart: Mutex<Option<(Point, Point)>>,
@@ -45,6 +78,19 @@ pub(super) struct Watched {
 }
 
 impl Watched {
+    /// The tip of the visible chain. A fork switch changes it once, when it has settled.
+    pub(super) fn our_tip(&self) -> watch::Receiver<OurTip> {
+        self.tip.subscribe()
+    }
+
+    pub(super) fn show_tip(&self, new: OurTip) {
+        self.tip.send_if_modified(|tip| {
+            let moved = *tip != new;
+            *tip = new;
+            moved
+        });
+    }
+
     /// Whether `state` is new. `None` is the state in which all is well.
     fn is_new(&self, state: Option<&'static str>) -> bool {
         std::mem::replace(&mut *self.last.lock(), state) != state
@@ -106,9 +152,12 @@ impl Node {
         }
         // The Plutus scripts of the blocks from here on are still to be run.
         let unconfirmed = self.pending_phase2_anchor.as_ref();
-        let ledger = match unconfirmed.filter(|_| !self.pending_phase2.is_empty()) {
-            Some(anchor) => anchor.clone(),
-            None => self.ledger_state.read().await.tip.point.clone(),
+        let (ledger, tip) = match unconfirmed.filter(|_| !self.pending_phase2.is_empty()) {
+            Some(anchor) => (anchor.clone(), None),
+            None => {
+                let tip = OurTip::of(&*self.ledger_state.read().await);
+                (tip.point.clone(), Some(tip))
+            }
         };
         // The usual tick, four times a second, waits for no reader.
         if step == Step::Tick {
@@ -124,6 +173,9 @@ impl Node {
             let shown = db.show_chain_to(&ledger);
             (shown, db.visible_tip(), db.get_tip().point)
         };
+        if let Some(tip) = tip.filter(|tip| tip.point == visible) {
+            self.visible_chain.show_tip(tip);
+        }
         // The ledger may be on a worse chain than the visible one, which stays, until the
         // stored blocks have been looked at again.
         let settled = self.unsettled_selections == 0 && !self.reselect.is_pending();

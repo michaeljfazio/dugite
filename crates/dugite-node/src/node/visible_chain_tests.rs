@@ -29,6 +29,8 @@ async fn assert_all_at(h: &Harness, tip: Point) {
     assert_eq!(h.ledger_tip_point().await, tip, "the ledger");
     assert_eq!(h.chain_db_tip_point().await, tip, "the selected chain");
     assert_eq!(visible(h).await, tip, "the visible chain");
+    let shown = h.node.visible_chain.our_tip().borrow().point.clone();
+    assert_eq!(shown, tip, "for those who go by the tip");
     h.node.check_visible_chain().await;
     assert_eq!(h.node.visible_chain.take_faults(), [""; 0]);
     assert_eq!(visible(h).await, tip, "the visible chain after a tick");
@@ -136,6 +138,7 @@ async fn a_ledger_on_its_way_is_not_published() {
         let (ledger, headers) = (h.node.ledger_state.clone(), h.node.header_shadow.clone());
         let slots = h.node.ledger_tip_slot_tx.subscribe();
         let mut changes = headers.changes();
+        let tips = h.node.visible_chain.our_tip();
         let published = move || (headers.own_tip().map(|tip| tip.slot.0), *slots.borrow());
         let done = std::sync::atomic::AtomicBool::new(false);
         let ends = [point(switch.x), point(switch.tip)];
@@ -159,6 +162,7 @@ async fn a_ledger_on_its_way_is_not_published() {
                     changes.borrow_and_update();
                     let old = switch.x.0;
                     assert_eq!(published(), (Some(old), Some(SlotNo(old))));
+                    assert!(!tips.has_changed().unwrap(), "nor for the voter");
                 }
                 let mut next = std::pin::pin!(fragment.clone().read_owned());
                 assert!(futures::poll!(&mut next).is_pending(), "next in line");
@@ -181,6 +185,69 @@ async fn a_ledger_on_its_way_is_not_published() {
         assert_eq!(published(), (Some(new), Some(SlotNo(new))));
         assert_eq!(h.node.view().tip.point, point(switch.tip));
     }
+}
+
+/// The ledger is behind the selected chain `a`-`b`-`c` when a fork from `b` wins. On its way it
+/// applies `b`, which is better than the visible `a`, and it is back there when the fork is
+/// refused. Whoever sees `b` then finds the header check and the queue's slot there too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_block_on_the_way_is_shown_at_the_end_of_the_switch() {
+    let (mut h, a) = node().await;
+    let b = store_after(&mut h, a, 2, false).await;
+    let c = store_after(&mut h, b, 3, false).await;
+    assert_eq!(h.chain_db_tip_point().await, point(c), "control");
+    // Not a candidate again: the switch ends at `b`.
+    let invalid = h.node.chain_sel_handle.clone().unwrap().invalid_cache;
+    invalid
+        .write()
+        .await
+        .insert(c.1, SlotNo(c.0), "test".into());
+    let bad = store_after(&mut h, (c.0, b.1), 3, true).await;
+    store_after(&mut h, bad, 4, false).await;
+    assert_eq!(h.ledger_tip_point().await, point(a), "control");
+
+    let headers = h.node.header_shadow.clone();
+    let slots = h.node.ledger_tip_slot_tx.subscribe();
+    let mut tips = h.node.visible_chain.our_tip();
+    let published = move || (headers.own_tip().map(|tip| tip.slot.0), *slots.borrow());
+    assert_eq!(published(), (Some(a.0), Some(SlotNo(a.0))), "control");
+    let see = async {
+        let seen = tips.wait_for(|tip| tip.point == point(b)).await;
+        drop(seen.unwrap());
+        published()
+    };
+    let (seen, ()) = tokio::join!(biased; see, h.node.reprocess_stored_blocks());
+    assert_eq!(seen, (Some(b.0), Some(SlotNo(b.0))));
+    assert!(h.is_marked_invalid(&bad.1).await, "control");
+    assert_all_at(&h, point(b)).await;
+}
+
+/// Store a block after `parent`, a good or a refused one, without a selection. It is selected if
+/// it extends the selected chain.
+async fn store_after(
+    h: &mut Harness,
+    parent: (u64, Hash32),
+    number: u64,
+    bad: bool,
+) -> (u64, Hash32) {
+    let (from, to) = (parent.0 + 1, parent.0 + 300);
+    let (slot, mut cbor) = h
+        .honest_leader_block(Era::Conway, PV, from, to, number, parent.1)
+        .await;
+    if bad {
+        cbor = forge_with(h, slot, number, parent.1, vec![missing_input_spend()]).await;
+    }
+    let block = h.decode(&cbor).unwrap();
+    let mut db = h.node.chain_db.write().await;
+    let add = db.add_block(
+        *block.hash(),
+        block.slot(),
+        block.block_number(),
+        parent.1,
+        cbor,
+    );
+    add.unwrap();
+    (slot, *block.hash())
 }
 
 /// A switch over several epochs: headers in each of them can be checked afterwards, though the
@@ -338,6 +405,7 @@ async fn a_worse_chain_is_not_shown() {
         let found = h.node.visible_chain.take_faults();
         assert_eq!(found.len(), faults, "{found:?}");
         assert_eq!(visible(&h).await, point(b));
+        assert_eq!(h.node.visible_chain.our_tip().borrow().point, point(b));
     }
     h.node.reprocess_stored_blocks().await;
     assert_all_at(&h, point(b)).await;

@@ -332,6 +332,7 @@ fn the_long_running_tasks_are_linked() {
                 "block runner",
                 "disk monitor",
                 "endorser block fetch",
+                "endorser block votes",
                 "freeze watchdog",
                 "ledger peers",
                 "ledger watchdog",

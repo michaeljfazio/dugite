@@ -8,7 +8,7 @@
 //! - Before a block that certifies it, `applyEndorserBlockNoValidation` (`Dijkstra/Block.hs`
 //!   L149-170). A quorum has judged the transactions, so they are applied as the endorser block
 //!   has them. Only the endorser block itself has to be the announced one.
-//! - Before a vote, with every check.
+//! - Before a vote, with every check, on a copy of the state ([`BeforeVote`]).
 
 use std::sync::Arc;
 
@@ -19,8 +19,13 @@ use dugite_primitives::leios::{EndorserBlock, LeiosPoint};
 use dugite_primitives::protocol_params::ProtocolParameters;
 
 use super::conway::ConwayRules;
+use crate::plutus::{run_phase2_parallel_pooled_cancellable, PlutusError};
 use crate::state::{BlockValidationMode, EbAnnouncement, LedgerState};
+use crate::utxo::UtxoSet;
 use crate::utxo_diff::UtxoDiff;
+
+/// After so many transactions it is asked whether to go on.
+const AT_ONCE: usize = 64;
 
 /// Where a ledger finds the endorser blocks that blocks certify.
 pub trait EndorserBlockSource: Send + Sync + std::fmt::Debug {
@@ -91,6 +96,89 @@ impl LedgerState {
         ConwayRules
             .validate_body_limits(block, &ctx, &self.utxo)
             .map_err(|e| e.to_string())
+    }
+}
+
+/// Why an endorser block is not one to vote for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotValid {
+    /// It was not judged to the end.
+    Stopped,
+    Invalid(String),
+}
+
+/// What an endorser block is judged on before a vote: a copy of the state after the block that
+/// announces it ([`LedgerState::clone_for_mempool`]).
+pub struct BeforeVote(pub LedgerState);
+
+impl BeforeVote {
+    /// `validateEndorserBlock` (ouroboros-consensus 12.0.1): every check that
+    /// [`LedgerState::apply_endorser_block`] makes with `ValidateAll`, in steps, until `stop`.
+    ///
+    /// A script that could not be run to its end decides nothing here, so the endorser block
+    /// is not valid. A block with it would be trusted.
+    pub fn validate(
+        self,
+        endorser_block: &EndorserBlock,
+        horizon: Option<u64>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), NotValid> {
+        let mut state = self.0;
+        let state = &mut state;
+        if crate::state::phase1_count_and_continue_enabled()
+            || !crate::state::phase2_collect_fatal_enabled()
+        {
+            return Err(NotValid::Invalid("this node tolerates invalid ones".into()));
+        }
+        let invalid = |why: String| NotValid::Invalid(why);
+        let Some(announced) = state.last_eb_announcement else {
+            return Err(invalid("EbWasNotAnnounced".into()));
+        };
+        check_references(&state.epochs.protocol_params, &announced, endorser_block)
+            .map_err(invalid)?;
+        if state.tip.point.slot() != Some(announced.slot) {
+            return Err(invalid("EbAnnouncementSlotMismatch".into()));
+        }
+        // The outputs that the transactions name, as far as they are there before the first one.
+        let mut outputs = UtxoSet::new();
+        let transactions = endorser_block.transactions.iter();
+        for input in transactions.flat_map(|tx| tx.all_inputs()) {
+            if let Some(output) = state.utxo.utxo_set.lookup(input) {
+                outputs.insert(input.clone(), output);
+            }
+        }
+        state.utxo.utxo_set = outputs;
+        let mut block = as_block(&announced, endorser_block);
+        state
+            .check_limits(&block, endorser_block.transactions_size)
+            .map_err(invalid)?;
+        let mut slot_config = state.slot_config;
+        slot_config.safe_zone_horizon_slot = horizon;
+        // Two that are the same are never both valid: what the first one spends is gone.
+        let transactions = std::mem::take(&mut block.transactions);
+        for some in transactions.chunks(AT_ONCE) {
+            if stop() {
+                return Err(NotValid::Stopped);
+            }
+            block.transactions = some.to_vec();
+            let mode = BlockValidationMode::ValidateAll;
+            let diff = &mut UtxoDiff::new();
+            let scripts = state.apply_transactions(&block, mode, true, slot_config, diff);
+            let scripts = scripts.map_err(|e| invalid(e.to_string()))?;
+            let Some(outcomes) = run_phase2_parallel_pooled_cancellable(vec![scripts], stop) else {
+                return Err(NotValid::Stopped);
+            };
+            for outcome in outcomes.into_iter().flatten() {
+                let hash = some[outcome.tx_idx].hash;
+                let why = match (outcome.is_valid, outcome.result) {
+                    (true, Ok(())) | (false, Err(PlutusError::EvalFailed(_))) => continue,
+                    (false, Ok(())) => "ValidationTagMismatch: the scripts pass".into(),
+                    (_, Err(e)) => e.to_string(),
+                };
+                return Err(invalid(format!("transaction {hash}: {why}")));
+            }
+        }
+        Ok(())
     }
 }
 

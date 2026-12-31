@@ -54,6 +54,8 @@ struct Content {
 enum Announced {
     /// [`payments`].
     Payments,
+    /// The first of them only.
+    Payment,
     /// One with something in it that is no transaction.
     Garbage,
     OfSize(u32),
@@ -75,6 +77,7 @@ impl Announced {
     fn endorser_block(self) -> (Vec<u8>, Vec<Vec<u8>>) {
         let transactions = match self {
             Self::Payments => payments().each_ref().map(in_a_block).to_vec(),
+            Self::Payment => vec![in_a_block(&payments()[0])],
             Self::Garbage => vec![vec![0x01]],
             Self::OfSize(_) => unreachable!("nobody has it"),
         };
