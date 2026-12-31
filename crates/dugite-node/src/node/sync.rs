@@ -3809,6 +3809,52 @@ async fn run_csj_jumper_loop(
     }
 }
 
+/// A jump of `peer` to the end of `fragment`, and the answer of its server.
+#[cfg(test)]
+pub(super) async fn jump_once(
+    fragment: crate::genesis_peer_state::CandidateFragment,
+    answer: ChainSyncMessage,
+    leios: (&super::leios::LeiosNet, &super::leios::LeiosPeer),
+) {
+    use crate::genesis_peer_state::{FragAnchor, PeerStateRegistry, WithOrigin};
+    let [dynamo, jumper]: [SocketAddr; 2] =
+        ["10.0.0.1:3001", "10.0.0.2:3001"].map(|at| at.parse().unwrap());
+    let csj = crate::csj::CsjRegistry::new(true, 100);
+    csj.register(dynamo, false, WithOrigin::Origin);
+    csj.update_jump_info(&dynamo, fragment, FragAnchor::Origin);
+    let notify = csj.register(jumper, false, WithOrigin::Origin);
+    let peer_state = PeerStateRegistry::new().register(jumper, FragAnchor::Origin);
+    let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel(8);
+    let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(8);
+    let mut channel = MuxChannel::new(
+        2,
+        dugite_network::Direction::InitiatorDir,
+        egress_tx,
+        ingress_rx,
+        65_536,
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
+    let stop = CancellationToken::new();
+    let server = async {
+        egress_rx.recv().await.expect("the jump");
+        stop.cancel();
+        let answer = tokio_util::bytes::Bytes::from(cs_encode(&answer));
+        ingress_tx.send(answer).await.unwrap();
+    };
+    let client = run_csj_jumper_loop(
+        &mut channel,
+        jumper,
+        &csj,
+        &notify,
+        &peer_state,
+        21_600,
+        Some(leios),
+        &stop,
+    );
+    let (exit, ()) = tokio::join!(client, server);
+    assert_eq!(exit.unwrap(), JumperExit::Done);
+}
+
 /// The slot and hash of a point, `(0, zero)` for `Origin`.
 fn slot_and_hash(point: &CodecPoint) -> (u64, [u8; 32]) {
     match point {
