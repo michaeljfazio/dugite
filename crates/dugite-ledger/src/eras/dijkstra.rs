@@ -995,6 +995,17 @@ mod tests {
         assert_eq!(seats(600), all);
         assert_eq!(seats(2), all[..2]);
         assert!(seats(0).is_empty());
+
+        // The seats with a key hold 60 of 180, and 50 of 180 if there are three seats.
+        let possible = |size, numerator, denominator| {
+            snapshot(size).leios_quorum_possible(&Rational {
+                numerator,
+                denominator,
+            })
+        };
+        assert!(possible(600, 1, 3) && !possible(600, 61, 180));
+        assert!(possible(3, 50, 180) && !possible(3, 51, 180));
+        assert!(!possible(2, 1, 180) && !possible(0, 1, 180) && possible(0, 0, 1));
     }
 
     #[test]

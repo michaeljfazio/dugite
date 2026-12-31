@@ -569,9 +569,10 @@ impl Node {
         // together.
         let ls = self.ledger_state.read().await;
         let era = self.era_history.read().await.current_era();
-        let (params, era) = super::forge_snapshot::mempool_params(&ls, era);
+        let (params, era, endorser_block) = super::forge_snapshot::mempool_params(&ls, era);
         let slot = super::forge_snapshot::mempool_slot(&ls.tip.point);
-        self.mempool.follow_ledger(slot.0, &params, era);
+        self.mempool
+            .follow_ledger(slot.0, &params, era, endorser_block);
     }
 
     /// Bring the HFC era history up to the ledger: record every era the ledger

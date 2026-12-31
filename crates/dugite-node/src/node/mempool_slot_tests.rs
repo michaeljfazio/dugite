@@ -220,7 +220,12 @@ async fn a_snapshot_carries_the_slot_of_the_ledger_the_pool_follows() {
     assert_eq!(slot(&h), a.0 + 1, "after a rollback");
 
     // A node that starts on this ledger, before the first block.
-    h.node.mempool.follow_ledger(0, &params(), Era::Conway);
+    h.node.mempool.follow_ledger(
+        0,
+        &params(),
+        Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
     let _ = h.node.start_tx_admission().await;
     assert_eq!(slot(&h), a.0 + 1, "at startup");
 }

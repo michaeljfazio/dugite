@@ -833,8 +833,11 @@ async fn a_tx_judged_before_a_parameter_change_is_inserted_against_its_own_capac
 
     // The block apply installs the new parameters and the node task refreshes the shared copy.
     f.validator.ledger.write().await.epochs.protocol_params = p_new.clone();
-    f.mempool
-        .update_capacity_from_params(&p_new, dugite_primitives::era::Era::Conway);
+    f.mempool.update_capacity_from_params(
+        &p_new,
+        dugite_primitives::era::Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
     assert!(
         f.mempool.capacity_measure().ex_mem < 16_500_000,
         "the shared capacity is now below the tx's measure"
@@ -904,8 +907,11 @@ async fn a_never_fitting_tx_on_an_empty_pool_stays_parked_after_capacity_grows()
 
     // The next epoch's parameters, and the sync that recomputes the capacity.
     f.validator.ledger.write().await.epochs.protocol_params = p_b.clone();
-    f.mempool
-        .update_capacity_from_params(&p_b, dugite_primitives::era::Era::Conway);
+    f.mempool.update_capacity_from_params(
+        &p_b,
+        dugite_primitives::era::Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
     assert_eq!(f.mempool.capacity_measure().ex_steps, 40_000_000_000);
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!submission.is_finished(), "the larger capacity woke nobody");

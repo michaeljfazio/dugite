@@ -121,7 +121,11 @@ async fn get_sizes_reports_the_byte_capacity_the_charged_bytes_and_the_tx_count(
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
     // maxBlockBodySize 65 536: capacity 2 * (65 536 - 1024) = 129 024 bytes. The pool's
     // transaction-COUNT limit is its default, 16 384, which must not be what is reported.
-    mempool.update_capacity_from_params(&params(65_536), Era::Conway);
+    mempool.update_capacity_from_params(
+        &params(65_536),
+        Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
 
     // sizeTxF 42 and 62 on wire lengths 200 and 300: charges 46 and 66, wire sum 500.
     let (h1, t1) = tx(1, 30, 10);
@@ -147,7 +151,11 @@ async fn get_sizes_reports_the_byte_capacity_the_charged_bytes_and_the_tx_count(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_three_values_describe_the_acquired_snapshot_not_later_changes() {
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
-    mempool.update_capacity_from_params(&params(65_536), Era::Conway);
+    mempool.update_capacity_from_params(
+        &params(65_536),
+        Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
     let (h1, t1) = tx(1, 30, 10);
     mempool
         .add_tx_measured(h1, t1, 200, 0, TxOrigin::Local)
@@ -166,7 +174,11 @@ async fn the_three_values_describe_the_acquired_snapshot_not_later_changes() {
     mempool
         .add_tx_measured(h2, t2, 300, 0, TxOrigin::Local)
         .unwrap();
-    mempool.update_capacity_from_params(&params(90_112), Era::Conway);
+    mempool.update_capacity_from_params(
+        &params(90_112),
+        Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
     assert_eq!(mempool.len(), 2);
 
     assert_eq!(
@@ -194,7 +206,12 @@ async fn the_three_values_describe_the_acquired_snapshot_not_later_changes() {
 async fn a_waiting_client_gets_one_answer_per_sync_when_the_sync_ends() {
     const WHILE: Duration = Duration::from_millis(400);
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
-    mempool.follow_ledger(10, &params(65_536), Era::Conway);
+    mempool.follow_ledger(
+        10,
+        &params(65_536),
+        Era::Conway,
+        dugite_mempool::TxMeasure::default(),
+    );
     let (h1, t1) = tx(1, 30, 10);
     mempool
         .add_tx_measured(h1, t1, 200, 0, TxOrigin::Local)
@@ -215,7 +232,12 @@ async fn a_waiting_client_gets_one_answer_per_sync_when_the_sync_ends() {
         );
 
         let sync = mempool.begin_sync().await;
-        mempool.follow_ledger(slot, &params(90_112), Era::Conway);
+        mempool.follow_ledger(
+            slot,
+            &params(90_112),
+            Era::Conway,
+            dugite_mempool::TxMeasure::default(),
+        );
         let early = tokio::time::timeout(WHILE, &mut answer).await;
         assert!(
             early.is_err(),

@@ -90,9 +90,14 @@ fn unlink_from_parents(dep_map: &mut DependentsMap, tx_hash: &TransactionHash, t
 /// compaction fires well before this point (when tombstones exceed 50% AND > 100).
 ///
 /// With `max_transactions = 16_384` a 4× headroom gives 65_536 slots — each slot
-/// is one `TransactionHash` (32 bytes) ≈ 2 MiB worst-case, which is acceptable.
+/// is one `TransactionHash` (32 bytes) ≈ 2 MiB worst-case, which is acceptable. A pool with room
+/// for more transactions has the same headroom over their number.
 /// An adversary cycling add/evict at full mempool rate cannot push past this cap.
 const ORDER_DEQUE_MAX: usize = 4 * 16_384; // 65 536 entries
+
+/// Less than the bytes that any transaction is charged: one input alone takes 36, and a body
+/// has a fee and outputs too.
+const SMALLEST_TX_MEASURE: usize = 40;
 
 /// Configuration for the mempool
 ///
@@ -903,6 +908,9 @@ impl Mempool {
             || cfg.max_ex_steps != ex_steps
             || cfg.max_ref_scripts_bytes != ref_scripts_bytes;
         if changed {
+            // Every transaction that the bytes admit may come in: the count is dugite's own
+            // bound, and stays above that number.
+            cfg.max_transactions = cfg.max_transactions.max(bytes / SMALLEST_TX_MEASURE);
             cfg.max_bytes = bytes;
             cfg.max_ex_mem = ex_mem;
             cfg.max_ex_steps = ex_steps;
@@ -1065,17 +1073,18 @@ impl Mempool {
         }
     }
 
-    /// `computeMempoolCapacity` for the ledger parameters `pp` in `era`, with this pool's bytes
-    /// override: a pure function of its arguments and of the override, so a judgement made
+    /// `computeMempoolCapacity` for the ledger parameters `pp` in `era` and the capacity of an
+    /// endorser block (zero where there is none), with this pool's bytes override: a pure function of its arguments and of the override, so a judgement made
     /// under one snapshot of the parameters computes the capacity of that snapshot, whatever
     /// the shared copy holds.
     pub fn capacity_for(
         &self,
         pp: &dugite_primitives::protocol_params::ProtocolParameters,
         era: dugite_primitives::era::Era,
+        endorser_block: TxMeasure,
     ) -> TxMeasure {
         capacity::compute_mempool_capacity(
-            capacity::block_capacity(pp, era),
+            capacity::block_capacity(pp, era).plus(endorser_block),
             *self.capacity_override.read(),
         )
     }
@@ -1342,6 +1351,7 @@ impl Mempool {
         capacity_from: Option<(
             &dugite_primitives::protocol_params::ProtocolParameters,
             dugite_primitives::era::Era,
+            TxMeasure,
         )>,
         mut is_valid: F,
     ) -> Vec<TransactionHash>
@@ -1357,8 +1367,8 @@ impl Mempool {
         // path that revalidates without a window would otherwise let a tx this pass never saw
         // be inserted on the old stamp).
         self.phase2_generation.fetch_add(1, Ordering::SeqCst);
-        if let Some((pp, era)) = capacity_from {
-            self.update_capacity_from_params(pp, era);
+        if let Some((pp, era, endorser_block)) = capacity_from {
+            self.update_capacity_from_params(pp, era, endorser_block);
         }
         // A live hash is listed once in the order (re-admission removes the old entry), so
         // this dedupe normally does nothing. It stays as a guard for a pre-existing race: a
@@ -1609,14 +1619,15 @@ impl Mempool {
             if tombstones.remove(&tx_hash) {
                 order.retain(|h| h != &tx_hash);
             }
-            if order.len() >= ORDER_DEQUE_MAX {
+            let order_max = ORDER_DEQUE_MAX.max(self.config.read().max_transactions * 4);
+            if order.len() >= order_max {
                 // Hard cap hit: drop every tombstoned entry now. A live entry is never
                 // popped (that would hide a pooled tx from the forge and the monitor); the
                 // live count is bounded by the count limit, so this is a safety net.
                 order.retain(|h| !tombstones.contains(h));
                 tombstones.clear();
                 warn!(
-                    cap = ORDER_DEQUE_MAX,
+                    cap = order_max,
                     live = order.len(),
                     "Mempool: order VecDeque cap reached, compacted tombstoned slots"
                 );
@@ -2343,10 +2354,10 @@ impl Mempool {
         &self,
         pp: &dugite_primitives::protocol_params::ProtocolParameters,
         era: dugite_primitives::era::Era,
+        endorser_block: TxMeasure,
     ) {
         let override_bytes = *self.capacity_override.read();
-        let cap =
-            capacity::compute_mempool_capacity(capacity::block_capacity(pp, era), override_bytes);
+        let cap = self.capacity_for(pp, era, endorser_block);
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         let changed = self.set_limits(
             to_usize(cap.bytes),
@@ -2375,10 +2386,11 @@ impl Mempool {
         slot: u64,
         pp: &dugite_primitives::protocol_params::ProtocolParameters,
         era: dugite_primitives::era::Era,
+        endorser_block: TxMeasure,
     ) {
         let _no_snapshot = self.before_sync.write();
         self.slot.store(slot, Ordering::SeqCst);
-        self.update_capacity_from_params(pp, era);
+        self.update_capacity_from_params(pp, era, endorser_block);
     }
 
     /// Get a transaction's raw CBOR bytes (for LocalTxMonitor protocol)
@@ -3349,7 +3361,11 @@ mod tests {
             pp.max_block_body_size = body;
             pp
         };
-        mempool.update_capacity_from_params(&pp(65_536), dugite_primitives::era::Era::Conway);
+        mempool.update_capacity_from_params(
+            &pp(65_536),
+            dugite_primitives::era::Era::Conway,
+            TxMeasure::default(),
+        );
 
         // Two txs whose ledger size (`sizeTxF` = 1 + body + wits + 1 for no aux data) is 42 and
         // 62 bytes, on wire lengths of 200 and 300: charges of 46 and 66.
@@ -3385,7 +3401,11 @@ mod tests {
                 TxOrigin::Local,
             )
             .unwrap();
-        mempool.update_capacity_from_params(&pp(90_112), dugite_primitives::era::Era::Conway);
+        mempool.update_capacity_from_params(
+            &pp(90_112),
+            dugite_primitives::era::Era::Conway,
+            TxMeasure::default(),
+        );
         assert_eq!(snap.tx_count, 2);
         assert_eq!(snap.charged_bytes, 46 + 66);
         assert_eq!(snap.capacity_bytes, 2 * (65_536 - 1024));
@@ -3799,6 +3819,25 @@ mod tests {
         provider.add_tx(hash, tx, 300).unwrap();
         assert_eq!(provider.len(), 1);
         assert!(provider.contains(&hash));
+    }
+
+    /// cardano-node has no limit on the number of transactions.
+    #[test]
+    fn the_count_never_limits_what_the_bytes_admit() {
+        let mempool = Mempool::new(default_config());
+        let follow = |bytes| {
+            let endorser_block = TxMeasure {
+                bytes,
+                ..TxMeasure::default()
+            };
+            let mut pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+            pp.max_block_body_size = 65_536;
+            let era = dugite_primitives::era::Era::Conway;
+            mempool.update_capacity_from_params(&pp, era, endorser_block);
+            mempool.config.read().max_transactions
+        };
+        assert_eq!(follow(0), 16_384);
+        assert_eq!(follow(12 * 1024 * 1024), 25_294_848 / 40);
     }
 
     /// Verify `add_tx_with_fee` through the trait.
@@ -7690,7 +7729,11 @@ mod tests {
                 let mut pp =
                     dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
                 pp.max_block_body_size = size;
-                mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+                mempool.update_capacity_from_params(
+                    &pp,
+                    dugite_primitives::era::Era::Conway,
+                    TxMeasure::default(),
+                );
             };
             let seen = || {
                 let snapshot = mempool.snapshot();
@@ -7922,7 +7965,11 @@ mod tests {
             mempool.add_tx(tx.hash, tx, 200).expect("admit");
         }
         let pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
-        mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+        mempool.update_capacity_from_params(
+            &pp,
+            dugite_primitives::era::Era::Conway,
+            TxMeasure::default(),
+        );
         let seen = mempool.room_version();
         let waiter = {
             let mempool = mempool.clone();
@@ -7930,7 +7977,11 @@ mod tests {
         };
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         mempool.set_capacity_override(Some(u32::MAX / 2));
-        mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+        mempool.update_capacity_from_params(
+            &pp,
+            dugite_primitives::era::Era::Conway,
+            TxMeasure::default(),
+        );
         assert_eq!(
             mempool.room_version(),
             seen,

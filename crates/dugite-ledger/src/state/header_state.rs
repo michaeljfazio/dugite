@@ -38,7 +38,7 @@ use dugite_primitives::leios::{
 };
 use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
-use dugite_primitives::transaction::Rational;
+use dugite_primitives::transaction::{ExUnits, Rational};
 
 use super::substates::ConsensusSubState;
 use super::{
@@ -824,6 +824,36 @@ impl LedgerState {
     pub fn endorser_block_limits_at(&self, slot: u64) -> Option<EndorserBlockLimits> {
         let max_tx_size = self.ticked_protocol_params(slot).max_tx_size;
         self.with_dijkstra_params_at(slot, |params| EndorserBlockLimits::new(params, max_tx_size))
+    }
+
+    /// The transactions that one endorser block may hold in a mempool judged at `slot`: bytes,
+    /// ExUnits and bytes of reference scripts (`ebCapacityTxMeasure`, ouroboros-consensus 12.0.1
+    /// `Shelley/Ledger/Mempool.hs` L910-945 and L993-995). `None` before Dijkstra, and while the
+    /// committee of that slot's epoch cannot reach the quorum: no endorser block would be
+    /// certified.
+    pub fn endorser_block_capacity_at(&self, slot: u64) -> Option<(u64, ExUnits, u64)> {
+        let snapshots = &self.epochs.snapshots;
+        // The tick over the epoch's boundary makes `mark` the `set`.
+        let set = if self.epoch_of_slot(slot) == self.epoch.0.saturating_add(1) {
+            &snapshots.mark
+        } else {
+            &snapshots.set
+        };
+        self.with_dijkstra_params_at(slot, |params| {
+            let threshold = &params.leios_quorum_stake_threshold;
+            let possible = match set {
+                Some(set) => set.leios_quorum_possible(threshold),
+                None => threshold.numerator == 0,
+            };
+            possible.then(|| {
+                (
+                    u64::from(params.max_endorser_block_txs_size),
+                    params.max_endorser_block_ex_units,
+                    u64::from(params.max_ref_script_size_per_endorser_block),
+                )
+            })
+        })
+        .flatten()
     }
 
     /// `f` of the Dijkstra parameters of a block at `slot` after this ledger's tip, `None` in an

@@ -809,3 +809,104 @@ fn start_passes_cost_on_a_mainnet_sized_utxo_set() {
         );
     }
 }
+
+/// The bytes of a Dijkstra mempool: two blocks of 64 512 bytes and two endorser blocks.
+const DIJKSTRA_POOL: usize = 25_294_848;
+
+/// What a full pass costs over a pool with the room for two endorser blocks: a sweep after a
+/// block, a revalidation after a rollback, the selection for a block, and the copy that a client
+/// or the fetching of an endorser block takes.
+#[test]
+#[ignore = "a measurement on a pool of 25 MB, meaningful in release only"]
+fn revalidation_cost_of_a_dijkstra_sized_pool() {
+    use super::forge_snapshot::{revalidate_pool_after_rollback, sweep_pool_after_block};
+    let mut ls = mainnet_sized_ledger();
+    let slot = with_tip_in_epoch_4(&mut ls);
+    let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+    let config = slot_config();
+    let ms = |start: Instant| start.elapsed().as_secs_f64() * 1000.0;
+    for datum in [0, 15_000] {
+        let empty = heap_in_use();
+        let room = dugite_mempool::TxMeasure {
+            bytes: 12 * 1024 * 1024,
+            ..Default::default()
+        };
+        let mut pp = ls.epochs.protocol_params.clone();
+        pp.max_block_body_size = 65_536;
+        let pool = std::sync::Arc::new(dugite_mempool::Mempool::new(Default::default()));
+        pool.update_capacity_from_params(&pp, Era::Conway, room);
+        assert_eq!(pool.capacity_measure().bytes, DIJKSTRA_POOL as u64);
+        let mut slowest = Duration::ZERO;
+        let mut i = 0;
+        loop {
+            let (t, size) = payment_with_datum(i, datum);
+            let out = output(address(i), Value::lovelace(FUND));
+            ls.utxo.utxo_set.insert(txin(i, 0x10), out);
+            let start = Instant::now();
+            if pool.add_tx(t.hash, t, size).is_err() {
+                break;
+            }
+            slowest = slowest.max(start.elapsed());
+            i += 1;
+        }
+        let heap = empty
+            .zip(heap_in_use())
+            .map(|(a, b)| b.saturating_sub(a) >> 20);
+        println!("COST pool of {i} txs: {heap:?} MiB of heap (with their inputs), slowest insert {slowest:?}");
+
+        for _ in 0..3 {
+            let start = Instant::now();
+            assert!(sweep_pool_after_block(&pool, &ls, slot, &config, false).is_empty());
+            println!("COST sweep after a block {:>8.0} ms", ms(start));
+        }
+        let start = Instant::now();
+        let copy = pool.snapshot();
+        println!("COST copy of {} txs {:>8.0} ms", copy.txs.len(), ms(start));
+        drop(copy);
+        let start = Instant::now();
+        let forged = forge_snapshot(
+            &pool,
+            &dugite_ledger::state::ledger_view::LedgerView::tip(&ls),
+            &config,
+            SlotNo(slot),
+            Some(&basis),
+            usize::MAX,
+        );
+        println!(
+            "COST selection of {} txs {:>8.0} ms",
+            forged.len(),
+            ms(start)
+        );
+        let window = futures::executor::block_on(pool.begin_sync());
+        let start = Instant::now();
+        let gone =
+            revalidate_pool_after_rollback(&pool, &window, &ls, ls.era, slot, &config, false);
+        println!("COST pass after a rollback {:>8.0} ms", ms(start));
+        assert!(gone.is_empty());
+        drop(window);
+        // Every tx loses its input.
+        for j in 0..i {
+            ls.utxo.utxo_set.remove(&txin(j, 0x10));
+        }
+        let start = Instant::now();
+        let gone = sweep_pool_after_block(&pool, &ls, slot, &config, false);
+        println!(
+            "COST sweep that removes {} {:>8.0} ms",
+            gone.len(),
+            ms(start)
+        );
+        assert!(pool.is_empty());
+    }
+}
+
+/// A payment whose output has a datum of this many bytes, unless it is 0.
+fn payment_with_datum(i: u32, bytes: usize) -> (Transaction, usize) {
+    tx(i, 0, |b| {
+        if bytes > 0 {
+            b.outputs[0].datum = OutputDatum::InlineDatum {
+                data: PlutusData::List(vec![PlutusData::Bytes(vec![7; 64]); bytes / 66]),
+                raw_cbor: None,
+            };
+        }
+    })
+}
