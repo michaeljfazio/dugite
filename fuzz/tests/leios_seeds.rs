@@ -19,6 +19,6 @@ fn the_seeds_are_read_to_the_end() {
     whole("leios_notify_msg", 9, leios::check_notify);
     whole("leios_fetch_msg", 7, leios::check_fetch);
     whole("leios_vote", 3, leios::check_vote);
-    whole("leios_certificate", 3, leios::check_certificate);
+    whole("leios_certificate", 4, leios::check_certificate);
     whole("leios_endorser_block", 4, leios::check_endorser_block);
 }
