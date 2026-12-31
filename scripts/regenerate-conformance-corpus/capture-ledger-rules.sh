@@ -13,7 +13,12 @@
 # constrained-generator framework and the expected outputs are the Haskell
 # STS results.
 #
-# Two ImpSpec paths are patched:
+# cardano-ledger moved these modules between cardano-node 11.2 and 12.0.1. The
+# files that exist at the pinned revision decide which patch is applied; see
+# patch-impspec-core.py. At the 12.0.1 layout only the LEDGER and NEWEPOCH
+# vectors are captured, for which dugite applies the rule.
+#
+# At the 11.2 layout two ImpSpec paths are patched:
 #
 #   1. ExecSpecRule/Core.hs — testConformance (QuickCheck property tests)
 #      Captures: ENACT, DELEG, GOVCERT, POOL, CERT, CERTS, GOV
@@ -21,13 +26,16 @@
 #   2. Imp/Core.hs — conformanceHook (hook-based ImpSpec tests)
 #      Captures: NEWEPOCH (epoch boundaries), LEDGER (tx submissions)
 #
-# ## Output layout (5 files per test-case directory; st_out is optional)
+# ## Output layout (the last three are optional)
 #
 #   content/<Rule>/<test_name>/conformance_dump_ctx.cbor     — context
 #   content/<Rule>/<test_name>/conformance_dump_env.cbor     — environment
 #   content/<Rule>/<test_name>/conformance_dump_st.cbor      — initial state
 #   content/<Rule>/<test_name>/conformance_dump_sig.cbor     — signal
 #   content/<Rule>/<test_name>/conformance_dump_st_out.cbor  — Haskell result
+#   content/<Rule>/<test_name>/conformance_dump_failures.cbor — the failures of a
+#                                       refused LEDGER transition (12.0.1 layout)
+#   content/<Rule>/<test_name>/conformance_dump_era.txt      — era of the vector
 #
 # ctx/env are CBOR null (0xF6) for NEWEPOCH because the rule uses () for both.
 # st_out is absent when the STS rule rejects the transition.
@@ -118,13 +126,21 @@ EXEC_SPEC_CORE="${CLONE_DIR}/libs/cardano-ledger-conformance/src/Test/Cardano/Le
 IMP_CORE="${CLONE_DIR}/libs/cardano-ledger-conformance/test/Test/Cardano/Ledger/Conformance/Imp/Core.hs"
 CONFORMANCE_CABAL="${CLONE_DIR}/libs/cardano-ledger-conformance/cardano-ledger-conformance.cabal"
 
-[[ -f "${PATCH_SCRIPT}" ]] || { log "ERROR: patch script not found: ${PATCH_SCRIPT}"; exit 1; }
-[[ -f "${EXEC_SPEC_CORE}" ]] || { log "ERROR: ExecSpecRule/Core.hs not found at pinned SHA"; exit 1; }
-[[ -f "${IMP_CORE}" ]] || { log "ERROR: Imp/Core.hs not found at pinned SHA"; exit 1; }
-[[ -f "${CONFORMANCE_CABAL}" ]] || { log "ERROR: cardano-ledger-conformance.cabal not found at pinned SHA"; exit 1; }
+# Where the hooks are since cardano-node 12.0.1.
+IMP_TEST="${CLONE_DIR}/libs/cardano-ledger-conformance/src/Test/Cardano/Ledger/Conformance/ImpTest.hs"
 
-log "Applying ImpSpec dump patch..."
-python3 "${PATCH_SCRIPT}" "${EXEC_SPEC_CORE}" "${IMP_CORE}" "${CONFORMANCE_CABAL}"
+[[ -f "${PATCH_SCRIPT}" ]] || { log "ERROR: patch script not found: ${PATCH_SCRIPT}"; exit 1; }
+
+if [[ -f "${IMP_TEST}" ]]; then
+    log "Applying ImpSpec dump patch (layout of cardano-node 12.0.1)..."
+    python3 "${PATCH_SCRIPT}" "${IMP_TEST}"
+elif [[ -f "${EXEC_SPEC_CORE}" && -f "${IMP_CORE}" && -f "${CONFORMANCE_CABAL}" ]]; then
+    log "Applying ImpSpec dump patch (layout of cardano-node 11.2)..."
+    python3 "${PATCH_SCRIPT}" "${EXEC_SPEC_CORE}" "${IMP_CORE}" "${CONFORMANCE_CABAL}"
+else
+    log "ERROR: neither known layout of cardano-ledger-conformance exists at the pinned SHA"
+    exit 1
+fi
 
 # ── Disable external-libsodium-vrf to use standard libsodium ─────────────────
 #
@@ -194,7 +210,8 @@ log "Found ${VECTOR_COUNT} raw vector state files under ${DUMP_DIR}"
 #   <DUMP_DIR>/<Rule>/<test_name>/conformance_dump_{ctx,env,st,sig}.cbor
 #   <DUMP_DIR>/<Rule>/<test_name>/conformance_dump_st_out.cbor  (optional)
 #
-# Copy each complete test-case directory verbatim into CONTENT_DIR.
+# Move the files of each complete test-case directory into CONTENT_DIR: two eras
+# are several GB, which the runner should not have to hold twice.
 
 REQUIRED_FILES=(
     "conformance_dump_ctx.cbor"
@@ -205,13 +222,15 @@ REQUIRED_FILES=(
 
 OPTIONAL_FILES=(
     "conformance_dump_st_out.cbor"
+    "conformance_dump_failures.cbor"
     "conformance_dump_era.txt"
 )
 
 # Eras whose vectors go into the corpus. The ImpSpec runs every era's specs, and
-# the dump hook records each vector's era in conformance_dump_era.txt. dugite
-# follows cardano-node 11.2.x, which runs Conway; its Dijkstra (PV12) vectors
-# do not decode as Conway and would only be noise. Every excluded vector is
+# the dump hook records each vector's era in conformance_dump_era.txt. The
+# corpus that main pins is of a cardano-ledger whose Dijkstra is not the released
+# one, so by default only Conway is kept. LEDGER_RULES_KEEP_ERAS="Conway Dijkstra"
+# keeps both, for a revision of cardano-node 12.0.1 or later. Every excluded vector is
 # counted per era in EXCLUDED_ERAS.txt in the tarball, so none is dropped
 # silently. Vector ids keep the dump's numbering (gaps where an era was
 # excluded), so they do not move when this list changes. A vector without an
@@ -254,17 +273,17 @@ for rule_dir in "${DUMP_DIR}"/*/; do
             fi
         fi
 
-        # Copy required files into the content tree.
+        # The required files go into the content tree.
         dest="${CONTENT_DIR}/${rule}/${test_name}"
         mkdir -p "${dest}"
         for req in "${REQUIRED_FILES[@]}"; do
-            cp "${test_case_dir}/${req}" "${dest}/"
+            mv "${test_case_dir}/${req}" "${dest}/"
         done
 
-        # Copy optional files (st_out) when present.
+        # So do the optional ones that exist.
         for opt in "${OPTIONAL_FILES[@]}"; do
             if [[ -f "${test_case_dir}/${opt}" ]]; then
-                cp "${test_case_dir}/${opt}" "${dest}/"
+                mv "${test_case_dir}/${opt}" "${dest}/"
             fi
         done
 
@@ -284,6 +303,13 @@ log "Captured ${TEST_CASE_COUNT} test cases across ${RULE_COUNT} rule(s)"
     sort "${EXCLUDED_TALLY}" | uniq -c | awk '{print $2, $3, $1}'
 } > "${CONTENT_DIR}/EXCLUDED_ERAS.txt"
 log "Excluded by era: $(wc -l < "${EXCLUDED_TALLY}" | tr -d ' ') vector(s); see EXCLUDED_ERAS.txt"
+
+# An era that was asked for and gave nothing is a failed capture, not a small one.
+for k in "${KEEP_ERAS[@]}"; do
+    n=$({ grep -rlx --include=conformance_dump_era.txt "${k}" "${CONTENT_DIR}" || true; } | wc -l | tr -d ' ')
+    log "Era ${k}: ${n} vector(s)"
+    [[ "${n}" -gt 0 ]] || { log "ERROR: no vector of era ${k}"; exit 1; }
+done
 
 if [[ $TEST_CASE_COUNT -eq 0 ]]; then
     log "ERROR: Dump directory had files but no complete 4-file test-case directories."

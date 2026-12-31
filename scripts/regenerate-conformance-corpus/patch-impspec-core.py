@@ -2,7 +2,10 @@
 """
 Patch cardano-ledger ImpSpec modules to dump ALL test cases as CBOR.
 
-Two files are patched:
+cardano-ledger has had two layouts of these modules. capture-ledger-rules.sh
+looks which files exist and calls this script accordingly.
+
+A. Up to cardano-node 11.2 (cardano-ledger-conway 1.24). Two files are patched:
 
 1. libs/cardano-ledger-conformance/src/Test/Cardano/Ledger/Conformance/
       ExecSpecRule/Core.hs
@@ -18,16 +21,32 @@ Two files are patched:
    - Used by the hook-based ImpSpec tests for every NEWEPOCH (epoch
      boundary) and LEDGER (tx submission) transition.
 
-Output layout for both patches:
+B. cardano-node 12.0.1 (cardano-ledger 89d02d31, cardano-ledger-conway 1.25).
+   One file is patched:
+
+   libs/cardano-ledger-conformance/src/Test/Cardano/Ledger/Conformance/ImpTest.hs
+   - withImpInitConformance: the hooks for every LEDGER and NEWEPOCH transition
+     dump before they compare. The QuickCheck tests of single rules are not
+     dumped; dugite only decodes those vectors, from the corpus of layout A.
+   - The LEDGER signal is a StAnnTx and the LEDGER state a LedgerStateWithLimits
+     there, neither of which has a CBOR form. Their transaction and their
+     LedgerState are dumped, which are what layout A dumps.
+   - A Conway transaction is dumped as [body, wits, is_valid, aux] and a Dijkstra
+     one as [body, wits, aux, is_valid], each era's own form with the flag.
+
+Output layout:
   $CONFORMANCE_CBOR_DUMP_PATH/<RuleName>/test_<N>/
-    conformance_dump_ctx.cbor
+    conformance_dump_ctx.cbor       (CBOR null in layout B)
     conformance_dump_env.cbor
     conformance_dump_st.cbor
     conformance_dump_sig.cbor
-    conformance_dump_st_out.cbor  (optional: absent when STS fails)
+    conformance_dump_st_out.cbor    (absent when the rule fails)
+    conformance_dump_failures.cbor  (layout B: the failures when LEDGER fails)
+    conformance_dump_era.txt        (not from the QuickCheck tests)
 
 Usage:
-  python3 patch-impspec-core.py <ExecSpecRule/Core.hs> <Imp/Core.hs>
+  python3 patch-impspec-core.py <ExecSpecRule/Core.hs> <Imp/Core.hs> [<conformance.cabal>]
+  python3 patch-impspec-core.py <ImpTest.hs>
 """
 
 import sys
@@ -362,6 +381,132 @@ def patch_imp_core(path: str) -> None:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
+# Layout B: ImpTest.hs  (withImpInitConformance)
+# ──────────────────────────────────────────────────────────────────────────────
+
+# The packages of all these imports are dependencies of the library already.
+IMP_TEST_IMPORTS = """\
+import Cardano.Ledger.Binary (EncCBOR, serialize')
+import Cardano.Ledger.Conway (ConwayEra, Tx (..))
+import Cardano.Ledger.Core (TopTx, eraName, eraProtVerLow, txStAnnTxG)
+import Cardano.Ledger.Dijkstra (DijkstraEra)
+import Cardano.Ledger.Shelley.LedgerState (LedgerStateWithLimits (..))
+import Control.Monad.IO.Class (liftIO)
+import qualified Data.ByteString as BS
+import Data.IORef (IORef, atomicModifyIORef', newIORef)
+import Lens.Micro ((^.))
+import System.IO.Unsafe (unsafePerformIO)
+import Test.Cardano.Ledger.Shelley.ImpTest (ShelleyEraImp)
+import UnliftIO.Directory (createDirectoryIfMissing)
+import UnliftIO.Environment (lookupEnv)
+"""
+
+IMP_TEST_DUMP = """\
+{-# NOINLINE dumpCounter #-}
+dumpCounter :: IORef Int
+dumpCounter = unsafePerformIO (newIORef 0)
+
+-- | A transaction with its phase-2 flag. `Tx l ConwayEra` itself has no `EncCBOR`.
+class DumpTx era where
+  dumpTx :: Tx TopTx era -> BS.ByteString
+
+instance DumpTx ConwayEra where
+  dumpTx = serialize' (eraProtVerLow @ConwayEra) . unConwayTx
+
+instance DumpTx DijkstraEra where
+  dumpTx = serialize' (eraProtVerLow @DijkstraEra)
+
+-- | Write the files of one vector when CONFORMANCE_CBOR_DUMP_PATH is set.
+dumpVector ::
+  forall era.
+  ShelleyEraImp era =>
+  String ->
+  [(String, BS.ByteString)] ->
+  ImpTestM era ()
+dumpVector ruleName files = do
+  mbyPath <- lookupEnv "CONFORMANCE_CBOR_DUMP_PATH"
+  case mbyPath of
+    Nothing -> pure ()
+    Just basePath -> do
+      n <- liftIO $ atomicModifyIORef' dumpCounter (\\i -> (i + 1, i + 1))
+      let testDir = basePath <> "/" <> ruleName <> "/test_" <> show n
+      createDirectoryIfMissing True testDir
+      liftIO $ do
+        writeFile (testDir <> "/conformance_dump_era.txt") (eraName @era)
+        mapM_
+          (\\(name, bytes) -> BS.writeFile (testDir <> "/conformance_dump_" <> name <> ".cbor") bytes)
+          (("ctx", BS.singleton 0xf6) : files)
+
+dumpLedger ::
+  forall era.
+  (ShelleyEraImp era, DumpTx era) =>
+  TRC (EraRule "LEDGER" era) ->
+  Either
+    (NonEmpty (PredicateFailure (EraRule "LEDGER" era)))
+    (State (EraRule "LEDGER" era), [Event (EraRule "LEDGER" era)]) ->
+  ImpTestM era ()
+dumpLedger (TRC (env, st, sig)) res =
+  dumpVector @era "LEDGER" $
+    [ ("env", enc env)
+    , ("st", enc (lswlLedgerState st))
+    , ("sig", dumpTx @era (sig ^. txStAnnTxG))
+    , case res of
+        Right (st', _) -> ("st_out", enc (lswlLedgerState st'))
+        Left failures -> ("failures", enc failures)
+    ]
+  where
+    enc :: EncCBOR a => a -> BS.ByteString
+    enc = serialize' (eraProtVerLow @era)
+
+dumpNewEpoch ::
+  forall era.
+  ShelleyEraImp era =>
+  TRC (EraRule "NEWEPOCH" era) ->
+  State (EraRule "NEWEPOCH" era) ->
+  ImpTestM era ()
+dumpNewEpoch (TRC (env, st, sig)) st' =
+  dumpVector @era "NEWEPOCH" $
+    [("env", enc env), ("st", enc st), ("sig", enc sig), ("st_out", enc st')]
+  where
+    enc :: EncCBOR a => a -> BS.ByteString
+    enc = serialize' (eraProtVerLow @era)
+
+"""
+
+
+def patch_imp_test(path: str) -> None:
+    with open(path) as f:
+        content = f.read()
+
+    original = content
+
+    # cabal.project builds the package with -Werror.
+    head = "{-# LANGUAGE AllowAmbiguousTypes #-}\n"
+    content = _replace_once(content, path, head, "{-# OPTIONS_GHC -Wwarn #-}\n" + head)
+
+    sentinel = "import UnliftIO (evaluateDeep)\n"
+    content = _replace_once(content, path, sentinel, sentinel + IMP_TEST_IMPORTS)
+
+    sentinel = "withImpInitConformance ::\n  forall era.\n  ( "
+    content = _replace_once(
+        content, path, sentinel,
+        IMP_TEST_DUMP + sentinel + "ShelleyEraImp era\n  , DumpTx era\n  , ",
+    )
+
+    for hook, old, dump in (
+        ("modifyImpInitPostSubmitTxHook", "submitTxConformanceHook", "dumpLedger"),
+        ("modifyImpInitPostEpochBoundaryHook", "epochBoundaryConformanceHook", "dumpNewEpoch"),
+    ):
+        content = _replace_once(
+            content, path,
+            f"    . {hook} {old}\n",
+            f"    . {hook} @era (\\trc res -> {dump} @era trc res >> {old} trc res)\n",
+        )
+
+    _write_if_changed(path, original, content)
+
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
@@ -390,9 +535,13 @@ def _die(path: str, msg: str) -> None:
 # ──────────────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    if len(sys.argv) == 2:
+        patch_imp_test(sys.argv[1])
+        sys.exit(0)
     if len(sys.argv) not in (3, 4):
         print(
-            f"Usage: {sys.argv[0]} <ExecSpecRule/Core.hs> <Imp/Core.hs> [<conformance.cabal>]",
+            f"Usage: {sys.argv[0]} <ExecSpecRule/Core.hs> <Imp/Core.hs> [<conformance.cabal>]\n"
+            f"       {sys.argv[0]} <ImpTest.hs>",
             file=sys.stderr,
         )
         sys.exit(1)
