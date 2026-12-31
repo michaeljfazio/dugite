@@ -1162,12 +1162,7 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     // so `encodeMap` semantics apply (#932).
     if emit_direct_deposits {
         buf.extend(encode_uint(25));
-        buf.extend(encode_map_open(body.direct_deposits.len()));
-        for (addr, amount) in super::ledger_order::accounts_in_ledger_order(&body.direct_deposits) {
-            buf.extend(encode_bytes(addr));
-            buf.extend(encode_uint(amount.0));
-        }
-        encode_map_close(&mut buf, body.direct_deposits.len());
+        buf.extend(encode_direct_deposits(&body.direct_deposits));
     }
 
     // 26: account_balance_intervals (Dijkstra+) — per-account balance
@@ -1184,37 +1179,53 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     // so `encodeMap` semantics apply (#932).
     if emit_account_balance_intervals {
         buf.extend(encode_uint(26));
-        buf.extend(encode_map_open(body.account_balance_intervals.len()));
-        for (acct, iv) in
-            super::ledger_order::account_pairs_in_ledger_order(&body.account_balance_intervals)
-                .into_iter()
-                .map(|p| (&p.0, &p.1))
-        {
-            buf.extend(encode_bytes(acct));
-            buf.extend(encode_account_balance_interval(iv));
-        }
-        encode_map_close(&mut buf, body.account_balance_intervals.len());
+        buf.extend(encode_account_balance_intervals(
+            &body.account_balance_intervals,
+        ));
     }
 
     // 27: starting_account_balance_intervals (Dijkstra+), the same map as key 26 and the last
     // key the reference writes (`Dijkstra/TxBody.hs` L519-520).
     if emit_starting_account_balance_intervals {
         buf.extend(encode_uint(27));
-        buf.extend(encode_map_open(
-            body.starting_account_balance_intervals.len(),
-        ));
-        for (acct, iv) in super::ledger_order::account_pairs_in_ledger_order(
+        buf.extend(encode_account_balance_intervals(
             &body.starting_account_balance_intervals,
-        )
-        .into_iter()
-        .map(|p| (&p.0, &p.1))
-        {
-            buf.extend(encode_bytes(acct));
-            buf.extend(encode_account_balance_interval(iv));
-        }
-        encode_map_close(&mut buf, body.starting_account_balance_intervals.len());
+        ));
     }
 
+    buf
+}
+
+/// Dijkstra `direct_deposits` (body key 25).
+pub fn encode_direct_deposits(
+    deposits: &std::collections::BTreeMap<Vec<u8>, dugite_primitives::value::Lovelace>,
+) -> Vec<u8> {
+    let mut buf = encode_map_open(deposits.len());
+    for (account, amount) in super::ledger_order::accounts_in_ledger_order(deposits) {
+        buf.extend(encode_bytes(account));
+        buf.extend(encode_uint(amount.0));
+    }
+    encode_map_close(&mut buf, deposits.len());
+    buf
+}
+
+/// Dijkstra `account_balance_intervals` and `starting_account_balance_intervals` (body keys 26
+/// and 27).
+pub fn encode_account_balance_intervals(
+    intervals: &[(
+        Vec<u8>,
+        dugite_primitives::transaction::AccountBalanceInterval,
+    )],
+) -> Vec<u8> {
+    let mut buf = encode_map_open(intervals.len());
+    for (account, interval) in super::ledger_order::account_pairs_in_ledger_order(intervals)
+        .into_iter()
+        .map(|pair| (&pair.0, &pair.1))
+    {
+        buf.extend(encode_bytes(account));
+        buf.extend(encode_account_balance_interval(interval));
+    }
+    encode_map_close(&mut buf, intervals.len());
     buf
 }
 

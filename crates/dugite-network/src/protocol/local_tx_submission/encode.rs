@@ -85,15 +85,28 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
         .iter()
         .map(|err| {
             let mut failure = Vec::new();
-            let mut enc = Encoder::new(&mut failure);
-            if era_id < DIJKSTRA_ERA_ID || !encode_dijkstra_pool_failure(&mut enc, err) {
-                encode_conway_ledger_pred_failure(&mut enc, err);
-            }
+            encode_conway_ledger_pred_failure(&mut Encoder::new(&mut failure), err);
             failure
         })
         .collect();
     if era_id == CONWAY_ERA_ID {
         failures.sort_by_key(|failure| conway_report_rank(failure));
+    } else if era_id >= DIJKSTRA_ERA_ID {
+        let ranked = failures.iter().zip(&errors).map(|(conway, err)| {
+            let mut own = Vec::new();
+            if !encode_dijkstra_failure(&mut Encoder::new(&mut own), err) {
+                own = into_dijkstra(conway).unwrap_or_else(|| {
+                    let mut text = vec![0x82, 2]; // MempoolFailure
+                    let mut enc = Encoder::new(&mut text);
+                    enc.str(&err.to_string()).expect("infallible");
+                    text
+                });
+            }
+            (dijkstra_report_rank(conway), own)
+        });
+        let mut ranked: Vec<_> = ranked.collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        failures = ranked.into_iter().map(|(_, own)| own).collect();
     }
     list_open(&mut enc, failures.len());
     for failure in &failures {
@@ -147,7 +160,7 @@ const UTXOW_CHECK_ORDER: [u8; 18] = [
 ///   UTXOW's own.
 ///
 /// Failures with the same rank keep the order they came in; that includes everything inside
-/// CERTS and inside GOV. Other eras are not ranked: Dijkstra's UTXO has another order.
+/// CERTS and inside GOV. Eras before Conway are not ranked; Dijkstra has [`dijkstra_report_rank`].
 fn conway_report_rank(failure: &[u8]) -> (usize, usize) {
     // Every level is `[tag, ..]`; only the UTXOW and UTXO levels are looked into.
     let mut dec = minicbor::Decoder::new(failure);
@@ -174,6 +187,48 @@ fn conway_report_rank(failure: &[u8]) -> (usize, usize) {
         }
     };
     (position(&LEDGER_REPORT_ORDER, ledger), within)
+}
+
+/// `ConwayUtxoPredFailure` tags in the order Dijkstra's UTXO checks them (cardano-ledger 12.0.1
+/// `Dijkstra/Rules/Utxo.hs` L359-444): bad inputs come before the fee.
+const DIJKSTRA_UTXO_CHECK_ORDER: [u8; 23] = [
+    22, 2, 17, 4, // disjoint reference inputs, validity interval, forecast, no inputs
+    1, 5, 13, 15, 12, 20, 19, // bad inputs, the fee, the collateral
+    6,  // value not conserved
+    9, 21, 11, 10, 7, 8, 16, // outputs, networks
+    3, 14, 18, // tx size, execution units, too many collateral inputs
+    0,
+];
+
+/// The same for a Dijkstra reply, of the failure in Conway's form. The small-steps of
+/// cardano-ledger 12.0.1 puts a new failure at the END of the list, a callee's as well
+/// (`Extended.hs` L722-738), so every rule reports in the order it checks: LEDGER as Conway's
+/// (`Dijkstra/Rules/Ledger.hs` L412-482), then UTXOW, which calls UTXO last.
+fn dijkstra_report_rank(conway: &[u8]) -> (usize, usize, usize) {
+    let mut dec = minicbor::Decoder::new(conway);
+    let mut tag = || {
+        dec.array().ok()?;
+        dec.u8().ok()
+    };
+    let position = |order: &[u8], tag: Option<u8>| {
+        order
+            .iter()
+            .position(|t| Some(*t) == tag)
+            .unwrap_or(order.len())
+    };
+    let ledger = tag();
+    let rank = position(&LEDGER_REPORT_ORDER, ledger);
+    if ledger != Some(1) {
+        return (rank, 0, 0);
+    }
+    match tag() {
+        Some(0) => (
+            rank,
+            UTXOW_CHECK_ORDER.len() + 1,
+            position(&DIJKSTRA_UTXO_CHECK_ORDER, tag()),
+        ),
+        utxow => (rank, position(&UTXOW_CHECK_ORDER, utxow), 0),
+    }
 }
 
 /// Flatten a `TxValidationError` into a list of individual errors.
@@ -490,49 +545,17 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         //   CurrentTreasuryFieldNotSupported 11, VotingProceduresFieldNotSupported 12,
         //   ProposalProceduresFieldNotSupported 13, TreasuryDonationFieldNotSupported 14.
         TxValidationError::BadTranslation { error } => {
-            use crate::ContextTranslationError as C;
+            let mut own = Vec::new();
+            if !encode_conway_context_error(&mut Encoder::new(&mut own), error) {
+                return partial_fallback(enc, err);
+            }
             encode_utxo_failure(enc, 0, |enc| {
                 enc.array(2).expect("infallible");
                 enc.u8(1).expect("infallible"); // CollectErrors
                 enc.array(1).expect("infallible");
                 enc.array(2).expect("infallible");
                 enc.u8(3).expect("infallible"); // BadTranslation
-                match error {
-                    C::InlineDatumsNotSupported(source) => {
-                        enc.array(2).expect("infallible");
-                        enc.u8(8).expect("infallible"); // BabbageContextError
-                        enc.array(2).expect("infallible");
-                        enc.u8(4).expect("infallible"); // InlineDatumsNotSupported
-                        encode_tx_out_source(enc, source);
-                    }
-                    C::TimeTranslationPastHorizon(text) => {
-                        enc.array(2).expect("infallible");
-                        enc.u8(8).expect("infallible"); // BabbageContextError
-                        enc.array(2).expect("infallible");
-                        enc.u8(7).expect("infallible"); // TimeTranslationPastHorizon
-                        enc.str(text).expect("infallible");
-                    }
-                    C::CurrentTreasuryFieldNotSupported(coin) => {
-                        enc.array(2).expect("infallible");
-                        enc.u8(11).expect("infallible");
-                        enc.u64(*coin).expect("infallible");
-                    }
-                    C::VotingProceduresFieldNotSupported { cbor } => {
-                        enc.array(2).expect("infallible");
-                        enc.u8(12).expect("infallible");
-                        enc.writer_mut().extend_from_slice(cbor);
-                    }
-                    C::ProposalProceduresFieldNotSupported { cbor } => {
-                        enc.array(2).expect("infallible");
-                        enc.u8(13).expect("infallible");
-                        enc.writer_mut().extend_from_slice(cbor);
-                    }
-                    C::TreasuryDonationFieldNotSupported(coin) => {
-                        enc.array(2).expect("infallible");
-                        enc.u8(14).expect("infallible");
-                        enc.u64(*coin).expect("infallible");
-                    }
-                }
+                enc.writer_mut().extend_from_slice(&own);
             });
         }
 
@@ -1789,6 +1812,63 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
     }
 }
 
+/// `ConwayContextError` (`Conway/TxInfo.hs:252-269`), with nothing written and `false` for an error
+/// that only Dijkstra has.
+fn encode_conway_context_error(
+    enc: &mut Encoder<&mut Vec<u8>>,
+    error: &crate::ContextTranslationError,
+) -> bool {
+    use crate::ContextTranslationError as C;
+    // `BabbageContextError` is 8.
+    let mut one = |head: &[u8], field: &dyn Fn(&mut Encoder<&mut Vec<u8>>)| {
+        enc.writer_mut().extend_from_slice(head);
+        field(enc);
+    };
+    match error {
+        C::ByronTxOutInContext(source) => one(&[0x82, 8, 0x82, 0], &|e| {
+            encode_tx_out_source(e, source);
+        }),
+        C::InlineDatumsNotSupported(source) => one(&[0x82, 8, 0x82, 4], &|e| {
+            encode_tx_out_source(e, source);
+        }),
+        C::TimeTranslationPastHorizon(text) => one(&[0x82, 8, 0x82, 7], &|e| {
+            e.str(text).expect("infallible");
+        }),
+        C::CurrentTreasuryFieldNotSupported(coin) => one(&[0x82, 11], &|e| {
+            e.u64(*coin).expect("infallible");
+        }),
+        C::VotingProceduresFieldNotSupported { cbor } => one(&[0x82, 12], &|e| {
+            e.writer_mut().extend_from_slice(cbor);
+        }),
+        C::ProposalProceduresFieldNotSupported { cbor } => one(&[0x82, 13], &|e| {
+            e.writer_mut().extend_from_slice(cbor);
+        }),
+        C::TreasuryDonationFieldNotSupported(coin) => one(&[0x82, 14], &|e| {
+            e.u64(*coin).expect("infallible");
+        }),
+        C::ReferenceInputsNotDisjointFromInputs(inputs) => one(&[0x82, 15], &|e| {
+            list_open(e, inputs.len());
+            for (hash, index) in inputs {
+                e.array(2).expect("infallible");
+                e.bytes(hash).expect("infallible");
+                e.u32(*index).expect("infallible");
+            }
+            list_close(e, inputs.len());
+        }),
+        C::SubTx { .. }
+        | C::PointerPresentInOutput(_)
+        | C::UnsupportedScriptInSubTx { .. }
+        | C::DirectDepositsNotSupported { .. }
+        | C::AccountBalanceIntervalsNotSupported { .. }
+        | C::StartingAccountBalanceIntervalsNotSupported { .. }
+        | C::GuardScriptHashesNotSupported(_)
+        | C::RequiredTopLevelGuardsNotSupported(_) => {
+            return false;
+        }
+    }
+    true
+}
+
 /// `TxOutSource`: `TxOutFromInput txIn` = `[0, txIn]`, `TxOutFromOutput txIx` = `[1, ix]`
 /// (core `Plutus/TxInfo.hs:101-102`).
 fn encode_tx_out_source(enc: &mut Encoder<&mut Vec<u8>>, source: &crate::ContextTxOutSource) {
@@ -2312,6 +2392,152 @@ fn encode_pool_failure(
     });
 }
 
+/// A failure whose content Dijkstra has in another form, with nothing written and `false` if `err`
+/// is not one: those of its POOL rule and those of a script context.
+fn encode_dijkstra_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxValidationError) -> bool {
+    use crate::ContextTranslationError as C;
+    let context = match err {
+        TxValidationError::BadTranslation { error } => error.clone(),
+        TxValidationError::ByronTxOutInContext { source } => C::ByronTxOutInContext(source.clone()),
+        TxValidationError::ReferenceInputsNotDisjointFromInputs { inputs } => {
+            let parsed: Option<Vec<_>> = inputs.iter().map(|s| parse_tx_input(s)).collect();
+            match parsed {
+                Some(inputs) => C::ReferenceInputsNotDisjointFromInputs(inputs),
+                None => return false,
+            }
+        }
+        _ => return encode_dijkstra_pool_failure(enc, err),
+    };
+    // LedgerFailure 1, UTXOW 1, UTXO 0, UTXOS 0, CollectErrors 1, of a list of one, BadTranslation 3.
+    let levels = [0x82, 1, 0x82, 1, 0x82, 0, 0x82, 0, 0x82, 1, 0x81, 0x82, 3];
+    enc.writer_mut().extend_from_slice(&levels);
+    encode_dijkstra_context_error(enc, &context);
+    true
+}
+
+/// `DijkstraContextError` (cardano-ledger 12.0.1 `Dijkstra/TxInfo.hs` L265-289). Its last,
+/// `ScriptHashNotFoundForPurpose` 25, needs a purpose that no script has, and the contexts are made
+/// only for the purposes of the scripts.
+fn encode_dijkstra_context_error(
+    enc: &mut Encoder<&mut Vec<u8>>,
+    error: &crate::ContextTranslationError,
+) {
+    use crate::ContextTranslationError as C;
+    let mut one = |tag: u8, field: &[u8]| {
+        enc.array(2).expect("infallible");
+        enc.u8(tag).expect("infallible");
+        enc.writer_mut().extend_from_slice(field);
+    };
+    match error {
+        C::PointerPresentInOutput(source) => {
+            let mut field = Vec::new();
+            encode_tx_out_source(&mut Encoder::new(&mut field), source);
+            one(18, &field);
+        }
+        C::DirectDepositsNotSupported { cbor } => one(20, cbor),
+        C::AccountBalanceIntervalsNotSupported { cbor } => one(21, cbor),
+        C::StartingAccountBalanceIntervalsNotSupported { cbor } => one(22, cbor),
+        C::GuardScriptHashesNotSupported(hashes) => {
+            let mut field = Vec::new();
+            let mut e = Encoder::new(&mut field);
+            list_open(&mut e, hashes.len());
+            for hash in hashes {
+                e.bytes(hash).expect("infallible");
+            }
+            list_close(&mut e, hashes.len());
+            one(23, &field);
+        }
+        C::RequiredTopLevelGuardsNotSupported(guards) => {
+            let mut field = Vec::new();
+            let mut e = Encoder::new(&mut field);
+            set_open(&mut e, guards.len());
+            for (kind, hash) in guards {
+                e.array(2).expect("infallible");
+                e.u8(*kind).expect("infallible");
+                e.bytes(hash).expect("infallible");
+            }
+            set_close(&mut e, guards.len());
+            one(24, &field);
+        }
+        C::SubTx { tx_id, error } => {
+            enc.array(3).expect("infallible");
+            enc.u8(17).expect("infallible");
+            enc.bytes(tx_id).expect("infallible");
+            encode_dijkstra_context_error(enc, error);
+        }
+        C::UnsupportedScriptInSubTx { language, tx_id } => {
+            enc.array(3).expect("infallible");
+            enc.u8(19).expect("infallible");
+            // `Language` counts from 0.
+            enc.u8(language.saturating_sub(1)).expect("infallible");
+            enc.bytes(tx_id).expect("infallible");
+        }
+        C::TimeTranslationPastHorizon(text) => {
+            // ConwayContextError 16, BabbageContextError 8, AlonzoContextError 8.
+            enc.writer_mut()
+                .extend_from_slice(&[0x82, 16, 0x82, 8, 0x82, 8, 0x82, 7]);
+            enc.str(text).expect("infallible");
+        }
+        C::ByronTxOutInContext(_)
+        | C::ReferenceInputsNotDisjointFromInputs(_)
+        | C::InlineDatumsNotSupported(_)
+        | C::CurrentTreasuryFieldNotSupported(_)
+        | C::VotingProceduresFieldNotSupported { .. }
+        | C::ProposalProceduresFieldNotSupported { .. }
+        | C::TreasuryDonationFieldNotSupported(_) => {
+            enc.array(2).expect("infallible");
+            enc.u8(16).expect("infallible");
+            encode_conway_context_error(enc, error);
+        }
+    }
+}
+
+/// A failure in Conway's form as Dijkstra has it (cardano-ledger 12.0.1, `Dijkstra/Rules/`
+/// `Mempool.hs` L120, `Ledger.hs` L257, `Utxow.hs`, `Utxo.hs` and `Gov.hs`): one level more, other
+/// numbers, and two values that differ as one pair, the supplied one first. `None` for CERTS and the
+/// withdrawals, which are in the ENTITIES rule there.
+fn into_dijkstra(conway: &[u8]) -> Option<Vec<u8>> {
+    let split = |fields: &[u8]| {
+        let mut d = minicbor::Decoder::new(fields);
+        d.skip().ok()?;
+        let (first, rest) = fields.split_at(d.position());
+        Some((first.to_vec(), rest.to_vec()))
+    };
+    let pair = |tag: u8, fields: &[u8]| [&[0x82, tag, 0x82][..], fields].concat();
+    let swapped = |tag: u8, fields: &[u8]| {
+        let (expected, supplied) = split(fields)?;
+        Some(pair(tag, &[supplied, expected].concat()))
+    };
+    let own: Vec<u8> = match conway {
+        [0x82, 7, text @ ..] => return Some([&[0x82, 2], text].concat()),
+        [0x82, 1, 0x82, 0, head, tag, fields @ ..] => {
+            let utxo = match tag {
+                0..=2 | 4 | 7 => conway[4..].to_vec(),
+                3 | 6 => pair(*tag, fields),
+                5 => swapped(5, fields)?,
+                14 | 16 | 18 => swapped(tag - 1, fields)?,
+                10..=13 | 15 | 17 | 19..=22 => [&[*head, tag - 1], fields].concat(),
+                _ => return None,
+            };
+            [&[0x82, 1, 0x82, 0], &utxo[..]].concat()
+        }
+        [0x82, 1, _, tag, fields @ ..] => match tag {
+            7 | 13 => [&[0x82, 1], &pair(*tag, fields)[..]].concat(),
+            _ => conway.to_vec(),
+        },
+        [0x82, 3, _, 4, fields @ ..] => [&[0x82, 3], &pair(4, fields)[..]].concat(),
+        [0x82, 3, _, 10, fields @ ..] => {
+            let (previous, mismatch) = split(fields)?;
+            [&[0x82, 3, 0x83, 10], &previous[..], &[0x82], &mismatch].concat()
+        }
+        [0x82, 3, ..] => conway.to_vec(),
+        [0x83, 5, fields @ ..] => swapped(4, fields)?,
+        [0x83, 6, fields @ ..] => pair(5, fields),
+        _ => return None,
+    };
+    Some([&[0x82, 1], &own[..]].concat())
+}
+
 /// A failure of Dijkstra's POOL rule (`DijkstraPoolPredFailure`, cardano-ledger 12.0.1
 /// `Dijkstra/Rules/Pool.hs`), with nothing written and `false` if `err` is not one of those that
 /// differ from Conway's.
@@ -2320,8 +2546,6 @@ fn encode_pool_failure(
 /// `[4, network, pool]`, each mismatch `[supplied, expected]`. All of them are deeper in the tree:
 /// `LedgerFailure` 1 (`Rules/Mempool.hs` L120), `DijkstraEntitiesFailure` 2 (`Rules/Ledger.hs`
 /// L257), `CertsFailure` 0 (`Rules/Entities.hs` L156), `CertFailure` 1, `PoolFailure` 2.
-///
-/// The failures of the other rules still have Conway's form in a Dijkstra reply.
 fn encode_dijkstra_pool_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxValidationError) -> bool {
     let mut pool = Vec::new();
     let mut e = Encoder::new(&mut pool);
@@ -3084,6 +3308,158 @@ mod tests {
                 "{err:?}"
             );
         }
+    }
+
+    /// What a Dijkstra script context cannot hold: the replies are those of cardano-node 12.0.1 to
+    /// such transactions on a test network, without the `[2, ..]` around them.
+    #[test]
+    fn golden_dijkstra_context_errors_are_cardano_nodes() {
+        use crate::{ContextTranslationError as C, ContextTxOutSource as Out};
+        const ACCOUNT: &str = "e0aa90e8cb40a343748236c59235e3abf7bafc71e9920cc784d390f29e";
+        let hex = |text: &str| hex::decode(text).unwrap();
+        let hash28 = |text: &str| <[u8; 28]>::try_from(hex(text)).unwrap();
+        let hash32 = |text: &str| <[u8; 32]>::try_from(hex(text)).unwrap();
+        for (error, reply) in [
+            (
+                C::DirectDepositsNotSupported { cbor: hex(&format!("a1581d{ACCOUNT}05")) },
+                "820281820781820182018200820082018182038214a1581de0aa90e8cb40a343748236c59235e3abf7bafc71e9920cc784d390f29e05",
+            ),
+            (
+                C::AccountBalanceIntervalsNotSupported { cbor: hex(&format!("a1581d{ACCOUNT}8200f6")) },
+                "820281820781820182018200820082018182038215a1581de0aa90e8cb40a343748236c59235e3abf7bafc71e9920cc784d390f29e8200f6",
+            ),
+            (
+                C::StartingAccountBalanceIntervalsNotSupported { cbor: hex(&format!("a1581d{ACCOUNT}8200f6")) },
+                "820281820781820182018200820082018182038216a1581de0aa90e8cb40a343748236c59235e3abf7bafc71e9920cc784d390f29e8200f6",
+            ),
+            (
+                C::GuardScriptHashesNotSupported(vec![hash28("976f1a9f29dda263980a123ace47ca607c50640c5e89bba75f195c23")]),
+                "82028182078182018201820082008201818203821781581c976f1a9f29dda263980a123ace47ca607c50640c5e89bba75f195c23",
+            ),
+            (
+                C::RequiredTopLevelGuardsNotSupported(vec![(0, hash28("d1a55cba6d9f3d6415665996d2ff1c9cee7e5d64e081b98e180110c7"))]),
+                "82028182078182018201820082008201818203821818d90102818200581cd1a55cba6d9f3d6415665996d2ff1c9cee7e5d64e081b98e180110c7",
+            ),
+            (
+                C::PointerPresentInOutput(Out::FromOutput { index: 1 }),
+                "820281820781820182018200820082018182038212820101",
+            ),
+            (
+                C::UnsupportedScriptInSubTx { language: 3, tx_id: hash32("dfdb7db94fa6b79eeed42fec50e317ef4a7b20acbcf545f53d707bb81b7940ba") },
+                "820281820781820182018200820082018182038313025820dfdb7db94fa6b79eeed42fec50e317ef4a7b20acbcf545f53d707bb81b7940ba",
+            ),
+            (
+                C::SubTx { tx_id: hash32("93a32175af7aeda66ff29f00fdf9328add0e96fe8bf42d17b15224b13e7f960a"), error: Box::new(C::ReferenceInputsNotDisjointFromInputs(vec![(hash32("62902ecf9383a366f4f6491cb3f862e4476a42e5894e76bab0bb8db9ef59a3f8"), 11)])) },
+                "820281820781820182018200820082018182038311582093a32175af7aeda66ff29f00fdf9328add0e96fe8bf42d17b15224b13e7f960a8210820f8182582062902ecf9383a366f4f6491cb3f862e4476a42e5894e76bab0bb8db9ef59a3f80b",
+            ),
+            (
+                C::SubTx { tx_id: hash32("fea6ce08d927f5de645d2b6ab5747da6ff70bab1aafa86c0014c2475d3f71526"), error: Box::new(C::PointerPresentInOutput(Out::FromOutput { index: 1 })) },
+                "8202818207818201820182008200820181820383115820fea6ce08d927f5de645d2b6ab5747da6ff70bab1aafa86c0014c2475d3f715268212820101",
+            ),
+        ] {
+            let err = TxValidationError::BadTranslation { error };
+            let ours = hex::encode(encode_apply_tx_err(&err, DIJKSTRA_ERA_ID));
+            assert_eq!(format!("8202{ours}"), reply, "{err:?}");
+        }
+    }
+
+    /// The errors that Conway has too are one level deeper, and a time past the horizon two
+    /// (`isPreDijkstraEra` of `Babbage/TxInfo.hs`), as cardano-node 12.0.1 writes them.
+    #[test]
+    fn golden_dijkstra_wraps_the_context_errors_of_conway() {
+        use crate::ContextTranslationError as C;
+        let levels = "82018201820082008201818203";
+        for (error, own) in [
+            (C::TreasuryDonationFieldNotSupported(5), "8210820e05"),
+            (
+                C::TimeTranslationPastHorizon("x".into()),
+                "82108208820882076178",
+            ),
+        ] {
+            let err = TxValidationError::BadTranslation { error };
+            assert_eq!(
+                hex::encode(encode_apply_tx_err(&err, DIJKSTRA_ERA_ID)),
+                format!("81820781{levels}{own}"),
+                "{err:?}"
+            );
+        }
+    }
+
+    /// The order in which cardano-node 12.0.1 told the failures of one transaction that breaks 16
+    /// rules, written with Conway's numbers. Sorting any other order gives this one.
+    #[test]
+    fn a_dijkstra_refusal_lists_its_failures_in_cardano_nodes_order() {
+        let told: Vec<Vec<u8>> = [
+            "820500", // the treasury value
+            "820300", // GOV
+            "8201820900",
+            "8201820f00",
+            "8201820200",
+            "8201820600",
+            "8201821200", // UTXOW
+            "82018200820200",
+            "82018200820100",
+            "82018200820500", // UTXO: validity, inputs, fee
+            "82018200821400",
+            "82018200820600", // collateral, value
+            "82018200821500",
+            "82018200820700",
+            "82018200821000", // outputs, networks
+            "82018200821200", // too many collateral inputs
+        ]
+        .map(|text| hex::decode(text).unwrap())
+        .to_vec();
+        let mut sorted = told.clone();
+        sorted.reverse();
+        sorted.sort_by_key(|failure| dijkstra_report_rank(failure));
+        assert_eq!(sorted, told);
+    }
+
+    /// The failures of UTXOW, UTXO, GOV and LEDGER have other numbers and pairs in Dijkstra
+    /// (cardano-ledger 12.0.1, `Dijkstra/Rules/{Utxo,Utxow,Gov,Ledger,Mempool}.hs`).
+    #[test]
+    fn dijkstra_renumbers_the_failures_of_conway() {
+        for (conway, dijkstra) in [
+            // UTXO: FeeTooSmall, supplied first here; ValueNotConserved.
+            ("82018200830501 02", "8201820182008205820201"),
+            ("82018200830601 02", "8201820182008206820102"),
+            // InsufficientCollateral 12 -> 11, ExUnitsTooBig 14 -> 13, NoCollateralInputs 19 -> 18.
+            ("82018200830c01 02", "820182018200830b0102"),
+            ("82018200830e820102820304", "820182018200820d82820304820102"),
+            ("820182008113", "82018201820081 12"),
+            ("8201820082158101", "820182018200821481 01"),
+            // UTXOW: MissingVKeyWitnesses, InvalidMetadata, PPViewHashesDontMatch.
+            ("8201820281 01", "820182018202 8101"),
+            ("82018108", "820182018108"),
+            ("8201830d01 02", "82018201820d820102"),
+            // GOV: ProposalDepositIncorrect, ProposalCantFollow, VotersDoNotExist.
+            ("8203830401 02", "820182038204820102"),
+            ("8203840a8001 02", "82018203830a80820102"),
+            ("8203820e8101", "82018203820e8101"),
+            // LEDGER: the treasury value 5 -> 4, the size of the reference scripts 6 -> 5.
+            ("83050102", "82018204820201"),
+            ("83060102", "82018205820102"),
+            // The mempool's own text.
+            ("82076178", "82026178"),
+        ] {
+            let bytes = |text: &str| hex::decode(text.replace(' ', "")).unwrap();
+            assert_eq!(
+                into_dijkstra(&bytes(conway)).map(hex::encode),
+                Some(hex::encode(bytes(dijkstra))),
+                "{conway}"
+            );
+        }
+        // CERTS and the withdrawals are in ENTITIES there: not one number, another tree.
+        for conway in ["82028201 82008101", "820481 01", "820881 01", "820981 01"] {
+            let bytes = hex::decode(conway.replace(' ', "")).unwrap();
+            assert_eq!(into_dijkstra(&bytes), None, "{conway}");
+        }
+        // What has no form gives its reason as text, never a failure of another era.
+        let err = TxValidationError::ScriptFailed {
+            reason: "why".into(),
+        };
+        let reply = encode_apply_tx_err(&err, DIJKSTRA_ERA_ID);
+        assert!(hex::encode(&reply).starts_with("818207818202"), "{reply:?}");
     }
 
     /// `InvalidMetadata` carries NO payload upstream — `Sum InvalidMetadata 8`
@@ -4358,11 +4734,11 @@ mod tests {
             assert_eq!(failure_tags(&TxValidationError::Multiple(order), 6), want);
         }
 
-        // Another era's rules have another order, so its list is left as it comes.
+        // An older era's rules have another order, so its list is left as it comes.
         let mut as_given = want;
         as_given.reverse();
         assert_eq!(
-            failure_tags(&TxValidationError::Multiple(reversed), 7),
+            failure_tags(&TxValidationError::Multiple(reversed), 5),
             as_given
         );
     }

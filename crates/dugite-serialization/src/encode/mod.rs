@@ -44,11 +44,11 @@ pub use script::{
     encode_native_script, encode_script_ref,
 };
 pub use transaction::{
-    compute_transaction_hash, compute_transaction_hash_from_tx, encode_auxiliary_data,
-    encode_auxiliary_data_for_era, encode_datums, encode_dijkstra_transaction,
-    encode_ledger_transaction_output, encode_proposal_procedures, encode_redeemers,
-    encode_transaction, encode_transaction_body, encode_transaction_output, encode_witness_set,
-    with_validity,
+    compute_transaction_hash, compute_transaction_hash_from_tx, encode_account_balance_intervals,
+    encode_auxiliary_data, encode_auxiliary_data_for_era, encode_datums,
+    encode_dijkstra_transaction, encode_direct_deposits, encode_ledger_transaction_output,
+    encode_proposal_procedures, encode_redeemers, encode_transaction, encode_transaction_body,
+    encode_transaction_output, encode_witness_set, with_validity,
 };
 pub use value::{encode_mint, encode_value, encode_wide_value};
 

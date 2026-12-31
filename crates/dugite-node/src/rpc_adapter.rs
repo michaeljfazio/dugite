@@ -212,7 +212,8 @@ impl NodeRpcAdapter {
 }
 
 impl NodeRpcAdapter {
-    /// What each redeemer of `tx` uses; nothing if a script cannot be run or fails.
+    /// What each redeemer of `tx` uses, or why its script fails or cannot be run; nothing if there
+    /// is no telling them apart.
     pub(crate) async fn script_reports(
         &self,
         tx: &dugite_primitives::transaction::Transaction,
@@ -273,7 +274,7 @@ impl NodeRpcAdapter {
                 purpose: map_redeemer_tag(&r.tag),
                 ex_units: (r.ex_units_cpu, r.ex_units_mem),
                 logs: r.logs,
-                error: None,
+                error: r.error,
             })
             .collect()
     }
