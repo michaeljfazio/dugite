@@ -25,8 +25,8 @@ use dugite_primitives::leios::{EbReference, LeiosPoint};
 use dugite_primitives::time::SlotNo;
 use tracing::{info, warn};
 
-use super::{check_body, check_transactions, create_dir, files_in, read_error, step};
-use super::{write_at, write_error};
+use super::{check_body, check_transactions, create_dir, files_in, read_error, read_transactions};
+use super::{step, write_at, write_error};
 use super::{Closure, EbStoreError, Progress};
 use crate::immutable_db::sync_dir;
 
@@ -75,6 +75,10 @@ impl Entry {
         self.closure_at() + self.closure_len
     }
 
+    fn has(&self, indices: &[usize]) -> bool {
+        indices.iter().all(|&i| self.written.get(i) == Some(&true))
+    }
+
     fn progress(&self) -> Progress {
         match self.missing {
             0 => Progress::Complete,
@@ -103,8 +107,43 @@ pub(super) struct Volatile {
 /// A body as it is stored, and what is in it.
 type Body = (Vec<u8>, Vec<EbReference>);
 
+/// One of them, to be read while others use the store. The file stays readable if it is deleted.
+/// What is written in it stays, except what is damaged: so what is found damaged here has to be
+/// looked at again in the store.
+pub(super) struct Open {
+    point: LeiosPoint,
+    path: PathBuf,
+    file: File,
+    body_len: u32,
+    closure_at: u64,
+}
+
+impl Open {
+    fn read(&self, at: u64, len: u64) -> Result<Vec<u8>, EbStoreError> {
+        let mut bytes = vec![0; len as usize];
+        let read = self.file.read_exact_at(&mut bytes, at);
+        read.map(|()| bytes).map_err(|e| read_error(&self.path, &e))
+    }
+
+    /// `None`: it is damaged, or cannot be read.
+    pub(super) fn body(&self) -> Option<Body> {
+        let body = self.read(HEADER, self.body_len.into()).ok()?;
+        let references = check_body(self.point, &body).ok()?;
+        Some((body, references))
+    }
+
+    /// Those that [`Volatile::open_one`] was asked for. `None`: one is damaged, or cannot be read.
+    pub(super) fn transactions(&self, indices: &[usize]) -> Option<Vec<Vec<u8>>> {
+        let (_, references) = self.body()?;
+        let in_range = indices.iter().all(|&index| index < references.len());
+        let read = |at, len| self.read(self.closure_at + at, len);
+        let read = in_range.then(|| read_transactions(&references, indices, read));
+        read?.ok()?
+    }
+}
+
 /// Where each transaction begins in the closure.
-fn offsets(references: &[EbReference]) -> Vec<u64> {
+pub(super) fn offsets(references: &[EbReference]) -> Vec<u64> {
     let mut at = 0;
     let begin = references.iter().map(|reference| {
         let begin = at;
@@ -306,6 +345,22 @@ impl Volatile {
         Ok(entry.progress())
     }
 
+    /// `None` unless it has all of these transactions, or if its file cannot be opened.
+    pub(super) fn open_one(&self, point: LeiosPoint, indices: &[usize]) -> Option<Open> {
+        let entry = self.entries.get(&point)?;
+        if !entry.has(indices) {
+            return None;
+        }
+        let path = self.path(point);
+        Some(Open {
+            point,
+            file: File::open(&path).ok()?,
+            path,
+            body_len: entry.body_len,
+            closure_at: entry.closure_at(),
+        })
+    }
+
     /// The body, checked again. One that is damaged is deleted with its transactions.
     pub(super) fn read_body(&mut self, point: LeiosPoint) -> Result<Option<Body>, EbStoreError> {
         let Some(entry) = self.entries.get(&point) else {
@@ -326,18 +381,19 @@ impl Volatile {
         }
     }
 
+    /// The transactions at these positions. One that is damaged counts as missing from then on.
     pub(super) fn transactions(
         &mut self,
         point: LeiosPoint,
         indices: &[usize],
     ) -> Result<Option<Vec<Vec<u8>>>, EbStoreError> {
+        if !self.entries.get(&point).is_some_and(|e| e.has(indices)) {
+            return Ok(None);
+        }
         let Some((_, references)) = self.read_body(point)? else {
             return Ok(None);
         };
         let entry = &self.entries[&point];
-        if !indices.iter().all(|&i| entry.written.get(i) == Some(&true)) {
-            return Ok(None);
-        }
         let offsets = offsets(&references);
         let (path, closure_at) = (self.path(point), entry.closure_at());
         let mut txs = Vec::with_capacity(indices.len());

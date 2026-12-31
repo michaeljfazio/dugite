@@ -38,7 +38,7 @@ use crate::stop::{StopCause, StopState};
 #[cfg(test)]
 use crate::write_failure::fault;
 use crate::write_failure::WriteFailure;
-use immutable::Immutable;
+use immutable::{Immutable, Located};
 pub use volatile::Limits;
 use volatile::Volatile;
 
@@ -396,7 +396,33 @@ impl LeiosDb {
     }
 }
 
+/// What a reader found while it had the files to itself. A final one is read afterwards, so that
+/// nobody waits for that.
+enum Found<T> {
+    Nothing,
+    Read(T),
+    Final(Located),
+}
+
+impl<T> Found<T> {
+    fn or_read(
+        self,
+        read: impl FnOnce(&Located) -> Result<Option<T>, EbStoreError>,
+    ) -> Result<Option<T>, EbStoreError> {
+        match self {
+            Self::Nothing => Ok(None),
+            Self::Read(found) => Ok(Some(found)),
+            Self::Final(final_one) => read(&final_one),
+        }
+    }
+}
+
 impl Files {
+    fn locate<T>(&self, point: LeiosPoint) -> Result<Found<T>, EbStoreError> {
+        let located = self.immutable.locate(point)?;
+        Ok(located.map_or(Found::Nothing, Found::Final))
+    }
+
     /// For those who can wait for it: it counts as not there while that cannot be read.
     fn is_final(&self, point: LeiosPoint) -> bool {
         self.immutable.holds(point).unwrap_or_else(|e| {
@@ -441,13 +467,15 @@ impl EndorserBlocks for LeiosDb {
     }
 
     fn body(&self, point: LeiosPoint) -> Result<Option<Vec<u8>>, EbStoreError> {
-        self.read(|files| {
-            if let Some((body, _)) = files.volatile.read_body(point)? {
-                return Ok(Some(body));
-            }
-            let closure = files.immutable.closure(point)?;
-            Ok(closure.map(|closure| closure.body))
-        })
+        let open = self.files.lock().volatile.open_one(point, &[]);
+        if let Some((body, _)) = open.and_then(|open| open.body()) {
+            return Ok(Some(body));
+        }
+        let found = self.read(|files| match files.volatile.read_body(point)? {
+            Some((body, _)) => Ok(Found::Read(body)),
+            None => files.locate(point),
+        })?;
+        found.or_read(|final_one| final_one.body().map(Some))
     }
 
     fn transactions(
@@ -455,17 +483,19 @@ impl EndorserBlocks for LeiosDb {
         point: LeiosPoint,
         indices: &[usize],
     ) -> Result<Option<Vec<Vec<u8>>>, EbStoreError> {
-        self.read(|files| {
-            if files.volatile.holds(point) {
-                return files.volatile.transactions(point, indices);
+        let open = self.files.lock().volatile.open_one(point, indices);
+        if let Some(transactions) = open.and_then(|open| open.transactions(indices)) {
+            return Ok(Some(transactions));
+        }
+        // Not there, or not right. That is judged while nobody writes.
+        let found = self.read(|files| {
+            if !files.volatile.holds(point) {
+                return files.locate(point);
             }
-            let Some(closure) = files.immutable.closure(point)? else {
-                return Ok(None);
-            };
-            let transactions = Vec::from_iter(closure.transactions());
-            let wanted = indices.iter().map(|&i| transactions.get(i));
-            Ok(wanted.map(|tx| tx.map(|tx| tx.to_vec())).collect())
-        })
+            let transactions = files.volatile.transactions(point, indices)?;
+            Ok(transactions.map_or(Found::Nothing, Found::Read))
+        })?;
+        found.or_read(|final_one| final_one.transactions(indices))
     }
 
     fn missing(&self, point: LeiosPoint) -> Option<Vec<usize>> {
@@ -475,10 +505,11 @@ impl EndorserBlocks for LeiosDb {
     }
 
     fn closure(&self, point: LeiosPoint) -> Result<Option<Closure>, EbStoreError> {
-        self.read(|files| match files.volatile.closure(point)? {
-            Some(closure) => Ok(Some(closure)),
-            None => files.immutable.closure(point),
-        })
+        let found = self.read(|files| match files.volatile.closure(point)? {
+            Some(closure) => Ok(Found::Read(closure)),
+            None => files.locate(point),
+        })?;
+        found.or_read(|final_one| final_one.closure().map(Some))
     }
 
     fn is_complete(&self, point: LeiosPoint) -> bool {
@@ -537,6 +568,34 @@ fn create_dir(dir: &Path) -> io::Result<()> {
         sync_dir(parent)?;
     }
     Ok(())
+}
+
+/// The transactions at `indices` of a closure of which `read` reads what is at an offset, in this
+/// length. `None` if one is damaged. Each run of consecutive ones is one read, and nothing else is
+/// read (`readTxBytes`, ouroboros-consensus 12.0.1 `LeiosDB/Impl/SQLite/Read.hs`).
+fn read_transactions(
+    references: &[EbReference],
+    indices: &[usize],
+    read: impl Fn(u64, u64) -> Result<Vec<u8>, EbStoreError>,
+) -> Result<Option<Vec<Vec<u8>>>, EbStoreError> {
+    let offsets = volatile::offsets(references);
+    let mut transactions = Vec::with_capacity(indices.len());
+    for run in indices.chunk_by(|a, b| a + 1 == *b) {
+        #[cfg(test)]
+        tests::before_a_read();
+        let sizes = run.iter().map(|&index| references[index].size);
+        let bytes = read(offsets[run[0]], sizes.map(u64::from).sum())?;
+        let mut rest = &bytes[..];
+        for &index in run {
+            let (tx, after) = rest.split_at(references[index].size as usize);
+            if blake2b_256(tx) != references[index].tx_hash {
+                return Ok(None);
+            }
+            transactions.push(tx.to_vec());
+            rest = after;
+        }
+    }
+    Ok(Some(transactions))
 }
 
 /// What is in `dir`. Nothing, if it does not exist.

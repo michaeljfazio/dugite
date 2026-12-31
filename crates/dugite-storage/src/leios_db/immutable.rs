@@ -17,11 +17,13 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use dugite_primitives::hash::Hash32;
-use dugite_primitives::leios::LeiosPoint;
+use dugite_primitives::leios::{EbReference, LeiosPoint};
 use dugite_primitives::time::SlotNo;
 use tracing::warn;
 
-use super::{check_body, create_dir, files_in, read_error, step, write_at, write_error};
+use super::{
+    check_body, create_dir, files_in, read_error, read_transactions, step, write_at, write_error,
+};
 use super::{Closure, EbStoreError};
 use crate::immutable_db::sync_dir;
 
@@ -67,6 +69,66 @@ impl Entry {
             body_len: u32::from_be_bytes(bytes[48..52].try_into().ok()?),
             closure_len: long(52)?,
         })
+    }
+}
+
+/// A final endorser block in its file. One that is damaged is an error: nobody can be asked for it
+/// by its blocks again, which are final.
+#[derive(Debug)]
+pub(super) struct Located {
+    path: PathBuf,
+    entry: Entry,
+}
+
+impl Located {
+    fn read(&self, file: &File, at: u64, len: u64) -> Result<Vec<u8>, EbStoreError> {
+        let mut bytes = vec![0; len as usize];
+        let read = file.read_exact_at(&mut bytes, self.entry.offset + at);
+        read.map(|()| bytes).map_err(|e| read_error(&self.path, &e))
+    }
+
+    fn damaged(&self) -> EbStoreError {
+        let (point, path) = (self.entry.point, self.path.display());
+        EbStoreError::Read(format!("endorser block {point} in {path} is damaged"))
+    }
+
+    fn open(&self) -> Result<(File, Vec<u8>, Vec<EbReference>), EbStoreError> {
+        let file = File::open(&self.path).map_err(|e| read_error(&self.path, &e))?;
+        let body = self.read(&file, 0, self.entry.body_len.into())?;
+        let references = check_body(self.entry.point, &body).map_err(|_| self.damaged())?;
+        Ok((file, body, references))
+    }
+
+    pub(super) fn body(&self) -> Result<Vec<u8>, EbStoreError> {
+        Ok(self.open()?.1)
+    }
+
+    /// The transactions at these positions. `None` if it has fewer.
+    pub(super) fn transactions(
+        &self,
+        indices: &[usize],
+    ) -> Result<Option<Vec<Vec<u8>>>, EbStoreError> {
+        let (file, _, references) = self.open()?;
+        if indices.iter().any(|&index| index >= references.len()) {
+            return Ok(None);
+        }
+        let read = |at, len| self.read(&file, u64::from(self.entry.body_len) + at, len);
+        let transactions = read_transactions(&references, indices, read)?;
+        transactions.map(Some).ok_or_else(|| self.damaged())
+    }
+
+    pub(super) fn closure(&self) -> Result<Closure, EbStoreError> {
+        let (file, body, references) = self.open()?;
+        let bytes = self.read(&file, self.entry.body_len.into(), self.entry.closure_len)?;
+        let closure = Closure {
+            body,
+            references,
+            bytes,
+        };
+        match closure.damaged().is_empty() {
+            true => Ok(closure),
+            false => Err(self.damaged()),
+        }
     }
 }
 
@@ -196,37 +258,11 @@ impl Immutable {
         Ok(self.find(point)?.is_some())
     }
 
-    /// `None`: it is not there. One that is damaged is an error: nobody can be asked for it by
-    /// its blocks again, which are final.
-    pub(super) fn closure(&self, point: LeiosPoint) -> Result<Option<Closure>, EbStoreError> {
-        let Some(entry) = self.find(point)? else {
-            return Ok(None);
-        };
+    /// Where it is, to be read without this store: what an index names stays as it is. `None`: it
+    /// is not there.
+    pub(super) fn locate(&self, point: LeiosPoint) -> Result<Option<Located>, EbStoreError> {
         let path = self.file(self.chunk_of(point), "eb");
-        let read = |at: u64, len: u64| {
-            let mut bytes = vec![0; len as usize];
-            let file = File::open(&path);
-            let read = file.and_then(|file| file.read_exact_at(&mut bytes, at));
-            read.map(|()| bytes).map_err(|e| read_error(&path, &e))
-        };
-        let body_len = u64::from(entry.body_len);
-        let body = read(entry.offset, body_len)?;
-        let damaged = || {
-            EbStoreError::Read(format!(
-                "endorser block {point} in {} is damaged",
-                path.display()
-            ))
-        };
-        let references = check_body(point, &body).map_err(|_| damaged())?;
-        let closure = Closure {
-            body,
-            bytes: read(entry.offset + body_len, entry.closure_len)?,
-            references,
-        };
-        match closure.damaged().is_empty() {
-            true => Ok(Some(closure)),
-            false => Err(damaged()),
-        }
+        Ok(self.find(point)?.map(|entry| Located { path, entry }))
     }
 
     /// Append endorser blocks, ascending, and make them durable. After an error none of them is
