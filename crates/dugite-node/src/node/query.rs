@@ -446,7 +446,7 @@ fn build_snapshot_stake_data(
         leios: LeiosSnapshotPart {
             committee_size: snap.leios_committee_size,
             max_key_age: snap.leios_max_key_age,
-            committee: snap.leios_committee(),
+            committee: snap.leios_committee().to_vec(),
         },
     }
 }

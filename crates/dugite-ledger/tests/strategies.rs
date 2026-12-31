@@ -657,6 +657,7 @@ pub fn arb_ledger_state(config: LedgerStateConfig) -> impl Strategy<Value = Ledg
                     pool_self_delegated_owners: Default::default(),
                     leios_committee_size: 0,
                     leios_max_key_age: 0,
+                    committee: Default::default(),
                 };
                 state.epochs.snapshots = EpochSnapshots {
                     mark: Some(snapshot.clone()),

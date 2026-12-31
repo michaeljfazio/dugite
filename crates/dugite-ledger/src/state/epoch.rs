@@ -493,6 +493,7 @@ impl LedgerState {
             epoch_blocks_by_pool: Arc::clone(&self.consensus.epoch_blocks_by_pool),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
 
         // NOTE: DRep distribution snapshot is NOT captured here.  It is captured
@@ -1369,6 +1370,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         // Wire up GO snapshot and bprev block data so the RUPD fires.
@@ -1596,6 +1598,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         state.epochs.snapshots.go = Some(go_snap);

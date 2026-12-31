@@ -2272,6 +2272,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         });
         let mut bprev = HashMap::new();
         bprev.insert(pool, 21_000u64);
@@ -3304,6 +3305,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
         bprev.insert(pool_id, 10);
@@ -3552,6 +3554,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
         bprev.insert(pool_id, 10);
@@ -3731,6 +3734,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
@@ -3890,6 +3894,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
@@ -4334,6 +4339,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
 
         // ---- bprev: 2 blocks for our pool, 3557 elsewhere (total 3559) ------
@@ -4495,6 +4501,7 @@ mod tests {
                 pool_self_delegated_owners: Default::default(),
                 leios_committee_size: 0,
                 leios_max_key_age: 0,
+                committee: Default::default(),
             };
 
             let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -4597,6 +4604,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            committee: Default::default(),
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
         bprev.insert(h28(POOL), 21_600);

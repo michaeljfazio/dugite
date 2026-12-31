@@ -509,6 +509,7 @@ pub fn populated_ledger_state() -> LedgerState {
         },
         leios_committee_size: 600,
         leios_max_key_age: 95,
+        committee: Default::default(),
     };
     state.epochs.snapshots.mark = Some(snap.clone());
     state.epochs.snapshots.set = Some(snap.clone());
