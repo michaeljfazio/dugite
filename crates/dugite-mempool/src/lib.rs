@@ -15,7 +15,7 @@ pub mod capacity;
 mod chain_admission_tests;
 mod pooled_state;
 mod probe;
-pub use capacity::TxMeasure;
+pub use capacity::{Chosen, EndorserBlockMeasure, TxMeasure};
 pub use dugite_primitives::mempool::MempoolTimeoutConfig;
 pub use pooled_state::{KeptSoFarView, PoolPass, UtxoDelta};
 
@@ -2179,27 +2179,26 @@ impl Mempool {
     /// judges every candidate before the size and ExUnit budgets are checked, so a verdict that
     /// refuses a tx (an expired TTL included) lets the caller exclude its dependents.
     ///
-    /// `max_size` bounds the sum of the txs' byte measures (`txInBlockSize`, `sizeTxF + 4`), not
-    /// of their wire lengths: [`capacity::block_capacity`] leaves 1024 bytes for the block's own
-    /// framing, and the 4 are for that of each tx.
+    /// The bytes of `block` bound the sum of the txs' byte measures (`txInBlockSize`,
+    /// `sizeTxF + 4`), not of their wire lengths: [`capacity::block_capacity`] leaves 1024 bytes
+    /// for the block's own framing, and the 4 are for that of each tx.
     ///
     /// For a tx it takes, `accept` returns the bytes of reference scripts the tx is charged
     /// (`txMeasureRefScripts`, ouroboros-consensus `Shelley/Ledger/Mempool.hs` L755-778). Only
     /// the caller has the ledger state to measure them in; the running total is bounded by
-    /// `max_block_ref_scripts` like every other dimension of the block (#1889).
+    /// `block` like every other dimension of the block (#1889).
+    ///
+    /// What does not fit the block goes into the endorser block, if it has one.
     ///
     /// No candidate is judged once `is_over`: the block takes what was accepted by then.
-    #[allow(clippy::too_many_arguments)]
-    pub fn get_txs_for_block_filtered(
+    pub fn choose_for_block(
         &self,
         max_count: usize,
-        max_size: usize,
-        max_block_ex_mem: u64,
-        max_block_ex_steps: u64,
-        max_block_ref_scripts: u64,
+        block: TxMeasure,
+        endorser_block: Option<EndorserBlockMeasure>,
         is_over: &dyn Fn() -> bool,
         mut accept: impl FnMut(&Arc<Transaction>) -> Option<u64>,
-    ) -> Vec<Transaction> {
+    ) -> Chosen {
         // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
         let order: Vec<TransactionHash> = {
             let order = self.order.read();
@@ -2210,11 +2209,7 @@ impl Mempool {
                 .copied()
                 .collect()
         };
-        let mut result = Vec::new();
-        let mut total_size = 0;
-        let mut total_ex_mem: u64 = 0;
-        let mut total_ex_steps: u64 = 0;
-        let mut total_ref_scripts: u64 = 0;
+        let mut filling = capacity::Filling::new(block, endorser_block);
         let mut seen = std::collections::HashSet::new();
         // Txs left out below (refused by `accept`, e.g. TTL expired at the
         // forge slot). A tx needing one of their outputs as a spending,
@@ -2230,7 +2225,7 @@ impl Mempool {
         // end); the `seen` set guards against a ghost entry left by a removal racing the
         // order update in `add_tx_inner` (pre-existing).
         for tx_hash in order.iter() {
-            if result.len() >= max_count {
+            if filling.len() >= max_count {
                 break;
             }
             if !seen.insert(*tx_hash) {
@@ -2250,65 +2245,47 @@ impl Mempool {
                     left_out.extend(output_ids(&entry.tx));
                     continue;
                 }
-                let Some(ref_scripts) = accept(&entry.tx) else {
+                let Some(ref_scripts_bytes) = accept(&entry.tx) else {
                     left_out.extend(output_ids(&entry.tx));
                     continue;
                 };
-                if total_size + entry.measure_bytes > max_size {
-                    // Block is full by size — stop (strict prefix, no skipping)
-                    debug!(
-                        target: "forge",
-                        tx        = %tx_hash,
-                        tx_bytes  = entry.measure_bytes,
-                        used      = total_size,
-                        max       = max_size,
-                        "TraceForgeBlockFull: block body size limit reached, remaining txs not included",
-                    );
+                let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&entry.tx);
+                let measure = TxMeasure {
+                    bytes: entry.measure_bytes as u64,
+                    ex_mem,
+                    ex_steps,
+                    ref_scripts_bytes,
+                };
+                // A strict prefix: nothing after a transaction that does not fit is looked at.
+                if !filling.take(&entry.tx, measure) {
                     break;
                 }
-
-                // Accumulate execution units from all redeemers in this transaction
-                let (tx_mem, tx_steps) = capacity::tx_total_ex_units(&entry.tx);
-
-                if total_ex_mem.saturating_add(tx_mem) > max_block_ex_mem
-                    || total_ex_steps.saturating_add(tx_steps) > max_block_ex_steps
-                {
-                    // Adding this tx would exceed block ExUnit budget — stop
-                    debug!(
-                        target: "forge",
-                        tx             = %tx_hash,
-                        tx_ex_mem      = tx_mem,
-                        tx_ex_steps    = tx_steps,
-                        block_ex_mem   = total_ex_mem,
-                        block_ex_steps = total_ex_steps,
-                        max_ex_mem     = max_block_ex_mem,
-                        max_ex_steps   = max_block_ex_steps,
-                        "TraceForgeBlockExUnitsLimit: block ExUnit budget reached, remaining txs not included",
-                    );
-                    break;
-                }
-
-                if total_ref_scripts.saturating_add(ref_scripts) > max_block_ref_scripts {
-                    debug!(
-                        target: "forge",
-                        tx             = %tx_hash,
-                        tx_ref_scripts = ref_scripts,
-                        used           = total_ref_scripts,
-                        max            = max_block_ref_scripts,
-                        "TraceForgeBlockRefScriptsLimit: block reference-script budget reached, remaining txs not included",
-                    );
-                    break;
-                }
-
-                result.push(Transaction::clone(&entry.tx));
-                total_ref_scripts = total_ref_scripts.saturating_add(ref_scripts);
-                total_size += entry.measure_bytes;
-                total_ex_mem = total_ex_mem.saturating_add(tx_mem);
-                total_ex_steps = total_ex_steps.saturating_add(tx_steps);
             }
         }
 
-        result
+        filling.chosen
+    }
+
+    /// The block of [`Self::choose_for_block`] alone, with its limits one by one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_txs_for_block_filtered(
+        &self,
+        max_count: usize,
+        max_size: usize,
+        max_block_ex_mem: u64,
+        max_block_ex_steps: u64,
+        max_block_ref_scripts: u64,
+        is_over: &dyn Fn() -> bool,
+        accept: impl FnMut(&Arc<Transaction>) -> Option<u64>,
+    ) -> Vec<Transaction> {
+        let block = TxMeasure {
+            bytes: max_size as u64,
+            ex_mem: max_block_ex_mem,
+            ex_steps: max_block_ex_steps,
+            ref_scripts_bytes: max_block_ref_scripts,
+        };
+        self.choose_for_block(max_count, block, None, is_over, accept)
+            .block
     }
 
     /// Number of transactions in the mempool

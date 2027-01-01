@@ -120,6 +120,20 @@ impl EndorserBlockSource for Source {
     }
 }
 
+/// cardano-node made these. Of the same transactions we make the same bytes.
+#[test]
+fn we_make_the_endorser_blocks_of_cardano_node() {
+    use super::leios::own::OwnEndorserBlock;
+    for (slot, (body, transactions)) in CERTIFIED {
+        let theirs = endorsed((body, transactions));
+        let ours = OwnEndorserBlock::of(&theirs.transactions).expect("it is not empty");
+        assert_eq!(ours.bytes(), (body, transactions.to_vec()), "slot {slot}");
+        let announcement = ours.announcement();
+        assert_eq!(announcement.hash, theirs.hash);
+        assert_eq!(announcement.size, theirs.size);
+    }
+}
+
 fn all_endorser_blocks() -> Arc<Source> {
     let all = [40, 64, 71].into_iter().zip(CERTIFIED);
     let all = all.map(|(slot, (_, files))| {

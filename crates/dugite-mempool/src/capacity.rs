@@ -37,6 +37,7 @@ use dugite_ledger::validation::{
 use dugite_primitives::era::Era;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::Transaction;
+use tracing::debug;
 
 /// `fixedBlockBodyOverhead` (`Shelley/Ledger/Mempool.hs` L200-201).
 pub const FIXED_BLOCK_BODY_OVERHEAD: u64 = 1024;
@@ -83,6 +84,137 @@ impl TxMeasure {
             ex_steps: self.ex_steps.saturating_mul(n),
             ref_scripts_bytes: self.ref_scripts_bytes.saturating_mul(n),
         }
+    }
+}
+
+/// What a Leios endorser block may hold, or holds (`DijkstraEbMeasure`, ouroboros-consensus 12.0.1
+/// `Shelley/Ledger/Mempool.hs` L867-889).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EndorserBlockMeasure {
+    /// Of the transactions that it names.
+    pub transactions: TxMeasure,
+    /// The bytes that name them, without what is around them.
+    pub references: u64,
+}
+
+/// The most bytes around the references of an endorser block (`maxFramingSize`, `Leios/Types.hs`).
+const ENDORSER_BLOCK_FRAMING: u64 = 5;
+
+impl EndorserBlockMeasure {
+    /// The capacity where `maxEndorserBlockReferencesSize` is `max_references_size`
+    /// (`leiosEndorserBlockCapacity`, `referencesCapacity`).
+    pub fn capacity(transactions: TxMeasure, max_references_size: u64) -> Self {
+        Self {
+            transactions,
+            references: max_references_size.saturating_sub(ENDORSER_BLOCK_FRAMING),
+        }
+    }
+
+    /// What a transaction with this measure takes of it (`txEbMeasureDijkstra`). The length that
+    /// its reference is charged for is the one in the measure, 4 bytes more than the one it names.
+    pub fn of(tx: TxMeasure) -> Self {
+        let length = match tx.bytes {
+            0..=23 => 1,
+            24..=0xff => 2,
+            0x100..=0xffff => 3,
+            0x1_0000..=0xffff_ffff => 5,
+            _ => 9,
+        };
+        Self {
+            transactions: tx,
+            references: 34 + length,
+        }
+    }
+
+    fn plus(self, other: Self) -> Self {
+        Self {
+            transactions: self.transactions.plus(other.transactions),
+            references: self.references.saturating_add(other.references),
+        }
+    }
+
+    fn fits_within(&self, capacity: &Self) -> bool {
+        self.transactions.fits_within(&capacity.transactions)
+            && self.references <= capacity.references
+    }
+}
+
+/// The transactions that the forger takes: those of the block, and those after them that go into
+/// the endorser block that it announces.
+#[derive(Debug, Default)]
+pub struct Chosen {
+    pub block: Vec<Transaction>,
+    pub endorser_block: Vec<Transaction>,
+}
+
+/// Fills a block and then an endorser block, as `snapshotPartitionWithInitialPayload` cuts the
+/// mempool (ouroboros-consensus 12.0.1 `Mempool/Impl/Common.hs`): the first transaction that does
+/// not fit the block is the first of the endorser block, whatever comes after it, and the first
+/// one that does not fit there is the last one looked at.
+pub(crate) struct Filling {
+    block: TxMeasure,
+    endorser_block: Option<EndorserBlockMeasure>,
+    in_block: TxMeasure,
+    in_endorser_block: EndorserBlockMeasure,
+    block_is_full: bool,
+    pub(crate) chosen: Chosen,
+}
+
+impl Filling {
+    pub(crate) fn new(block: TxMeasure, endorser_block: Option<EndorserBlockMeasure>) -> Self {
+        Self {
+            block,
+            endorser_block,
+            in_block: TxMeasure::default(),
+            in_endorser_block: EndorserBlockMeasure::default(),
+            block_is_full: false,
+            chosen: Chosen::default(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.chosen.block.len() + self.chosen.endorser_block.len()
+    }
+
+    /// `false` if it fits neither.
+    pub(crate) fn take(&mut self, tx: &Transaction, measure: TxMeasure) -> bool {
+        if !self.block_is_full {
+            let with = self.in_block.plus(measure);
+            if with.fits_within(&self.block) {
+                self.in_block = with;
+                self.chosen.block.push(tx.clone());
+                return true;
+            }
+            debug!(
+                target: "forge",
+                tx = %tx.hash,
+                ?measure,
+                used = ?self.in_block,
+                max = ?self.block,
+                "TraceForgeBlockFull: a limit of the block is reached",
+            );
+            self.block_is_full = true;
+        }
+        let Some(capacity) = &self.endorser_block else {
+            return false;
+        };
+        let with = self
+            .in_endorser_block
+            .plus(EndorserBlockMeasure::of(measure));
+        if !with.fits_within(capacity) {
+            debug!(
+                target: "forge",
+                tx = %tx.hash,
+                ?measure,
+                used = ?self.in_endorser_block,
+                max = ?capacity,
+                "A limit of the endorser block is reached",
+            );
+            return false;
+        }
+        self.in_endorser_block = with;
+        self.chosen.endorser_block.push(tx.clone());
+        true
     }
 }
 
@@ -343,5 +475,75 @@ mod tests {
         let three = compute_mempool_capacity(block, Some(3 * 89_088));
         assert_eq!(three.ex_steps, 3 * 20_000_000_000);
         assert_eq!(three.ref_scripts_bytes, 3 * 1024 * 1024);
+    }
+
+    /// `sizeEndorserBlockReference`: the hash with its head, and the length as CBOR has it.
+    #[test]
+    fn a_reference_is_charged_what_it_takes() {
+        let of = |bytes| {
+            let tx = TxMeasure {
+                bytes,
+                ..TxMeasure::default()
+            };
+            EndorserBlockMeasure::of(tx).references
+        };
+        let lengths = [0, 23, 24, 255, 256, 65_535, 65_536, u64::from(u32::MAX)];
+        assert_eq!(lengths.map(of), [35, 35, 36, 36, 37, 37, 39, 39]);
+        let room = |max| EndorserBlockMeasure::capacity(TxMeasure::default(), max).references;
+        assert_eq!([0, 4, 5, 6, 600_000].map(room), [0, 0, 0, 1, 599_995]);
+    }
+
+    /// The transactions of the block and those of the endorser block follow each other without a
+    /// gap, and each limit of either ends it.
+    #[test]
+    fn what_does_not_fit_the_block_begins_the_endorser_block() {
+        let tx = Transaction::empty_with_hash(dugite_primitives::hash::Hash32::ZERO);
+        let fill = |block, endorser_block, measures: &[TxMeasure]| {
+            let mut filling = Filling::new(block, endorser_block);
+            let taken = measures.iter().take_while(|m| filling.take(&tx, **m));
+            let taken = taken.count();
+            assert_eq!(taken, filling.len());
+            let Chosen {
+                block,
+                endorser_block,
+            } = filling.chosen;
+            (block.len(), endorser_block.len())
+        };
+        let all = |n| TxMeasure {
+            bytes: n,
+            ex_mem: n,
+            ex_steps: n,
+            ref_scripts_bytes: n,
+        };
+        let room = |transactions, references| {
+            Some(EndorserBlockMeasure {
+                transactions,
+                references,
+            })
+        };
+        let wide = room(all(1_000), 1_000);
+        // The last two would fit the block.
+        let measures = [all(6), all(5), all(1), all(1)];
+        assert_eq!(fill(all(10), wide, &measures), (1, 3));
+        assert_eq!(fill(all(10), None, &measures), (1, 0));
+        assert_eq!(fill(all(11), wide, &measures[..2]), (2, 0));
+        assert_eq!(fill(all(0), wide, &measures), (0, 4));
+        assert_eq!(fill(all(10), room(all(6), 1_000), &measures), (1, 2));
+        assert_eq!(
+            fill(all(10), room(all(1_000), 35 * 3 - 1), &measures),
+            (1, 2)
+        );
+        let limits: [fn(&mut TxMeasure); 4] = [
+            |m| m.bytes = 5,
+            |m| m.ex_mem = 5,
+            |m| m.ex_steps = 5,
+            |m| m.ref_scripts_bytes = 5,
+        ];
+        for limit in limits {
+            let mut narrow = all(1_000);
+            limit(&mut narrow);
+            assert_eq!(fill(narrow, None, &measures), (0, 0));
+            assert_eq!(fill(all(10), room(narrow, 1_000), &measures), (1, 1));
+        }
     }
 }

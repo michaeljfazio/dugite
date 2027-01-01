@@ -7,6 +7,8 @@ description = "Block and chain storage for Dugite (ImmutableDB chunk files + in-
 [features]
 default = []
 io-uring = ["dep:io-uring"]
+# For the tests of other crates.
+test-support = []
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7", optional = true }
