@@ -20,7 +20,7 @@ use crate::state::governance::{
     update_drep_activity,
 };
 use crate::state::substates::*;
-use crate::state::{apply_reserves_delta, StakeSnapshot};
+use crate::state::{apply_reserves_delta, StakeSnapshot, UnusualStake};
 
 /// What the closing epoch leaves for the end of the boundary, taken before anything changes:
 /// `prevPParams` of the new epoch is `curPParams` as it is before the enactment.
@@ -70,12 +70,11 @@ pub(super) fn flush_donations(
     // Flush pending treasury donations BEFORE snapshot.
     if utxo.pending_donations.0 > 0 {
         let flushed = utxo.pending_donations;
-        epochs.treasury.0 = epochs
-            .treasury
-            .0
-            .checked_add(flushed.0)
+        epochs.treasury = flushed
+            .lovelace()
+            .and_then(|donated| epochs.treasury.checked_add(donated))
             .expect("treasury overflow on pending-donations flush");
-        utxo.pending_donations = Lovelace(0);
+        utxo.pending_donations = dugite_primitives::value::Pot(0);
         debug!(
             epoch = new_epoch.0,
             donations_lovelace = flushed.0,
@@ -105,10 +104,7 @@ pub(super) fn apply_reward_update(
         for (cred_hash, reward) in &rupd.rewards {
             if reward.0 > 0 {
                 if certs.reward_accounts.contains_key(cred_hash) {
-                    *certs
-                        .reward_accounts
-                        .entry(*cred_hash)
-                        .or_insert(Lovelace(0)) += *reward;
+                    credit(certs, *cred_hash, *reward);
                 } else {
                     epochs.treasury.0 = epochs
                         .treasury
@@ -249,10 +245,7 @@ pub(super) fn apply_reward_update(
         for (cred_hash, reward) in &rupd.rewards {
             if reward.0 > 0 {
                 if certs.reward_accounts.contains_key(cred_hash) {
-                    *certs
-                        .reward_accounts
-                        .entry(*cred_hash)
-                        .or_insert(Lovelace(0)) += *reward;
+                    credit(certs, *cred_hash, *reward);
                 } else {
                     epochs.treasury.0 = epochs
                         .treasury
@@ -305,7 +298,7 @@ pub(super) fn apply_reward_update(
     // short fee pot for the NEXT reward update.
     if epochs.rupd_pulser_started {
         let drained = epochs.snapshots.ss_fee;
-        utxo.epoch_fees = Lovelace(utxo.epoch_fees.0.saturating_sub(drained.0));
+        utxo.epoch_fees.0 -= drained.0;
     }
 }
 
@@ -333,47 +326,29 @@ pub(super) fn rotate_snapshots(
     epochs.snapshots.bprev_blocks_by_pool = Arc::clone(&bprev_blocks_by_pool);
     epochs.snapshots.rupd_ready = true;
 
-    // Build pool_stake from current stake distribution + delegations.
-    // Conway excludes pointer-addressed UTxO stake (ptr_stake_excluded = true).
+    // The stake of each account that delegates: that of its outputs and its balance, as `Word64`s
+    // (`resolveActiveInstantStakeCredentials`, cardano-ledger-core 12.0.1 `State/Stake.hs`
+    // L220-246). Pointer addresses have none since Conway.
+    //
+    // A pool whose delegators have no stake has an entry of 0.
     let mut pool_stake: HashMap<Hash28, Lovelace> = HashMap::with_capacity(certs.pool_params.len());
-    for (cred_hash, pool_id) in certs.delegations.iter() {
-        let utxo_stake = certs
-            .stake_distribution
-            .stake_map
-            .get(cred_hash)
-            .copied()
-            .unwrap_or(Lovelace(0));
-        let reward_balance = certs
-            .reward_accounts
-            .get(cred_hash)
-            .copied()
-            .unwrap_or(Lovelace(0));
-        let total_stake = Lovelace(utxo_stake.0.saturating_add(reward_balance.0));
-        *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total_stake;
-    }
-
-    // Conway does NOT resolve pointer-addressed UTxO stake (excluded by TranslateEra).
-
-    // Build per-credential snapshot_stake (only delegated credentials).
     let mut snapshot_stake: HashMap<Hash32, Lovelace> =
         HashMap::with_capacity(certs.delegations.len());
-    for cred_hash in certs.delegations.keys() {
-        let utxo_stake = certs
-            .stake_distribution
-            .stake_map
-            .get(cred_hash)
-            .copied()
-            .unwrap_or(Lovelace(0));
-        let reward_balance = certs
-            .reward_accounts
-            .get(cred_hash)
-            .copied()
-            .unwrap_or(Lovelace(0));
-        let total = Lovelace(utxo_stake.0.saturating_add(reward_balance.0));
-        if total.0 > 0 {
-            snapshot_stake.insert(*cred_hash, total);
+    let mut total_active_stake = 0u128;
+    for (account, pool) in certs.delegations.iter() {
+        let of_outputs = certs.stake_distribution.stake_map.get(account);
+        let balance = certs.reward_accounts.get(account);
+        let stake = of_outputs
+            .map_or(0, |stake| stake.0)
+            .wrapping_add(balance.map_or(0, |balance| balance.0));
+        let of_pool = pool_stake.entry(*pool).or_insert(Lovelace(0));
+        of_pool.0 = of_pool.0.wrapping_add(stake);
+        if stake > 0 {
+            snapshot_stake.insert(*account, Lovelace(stake));
+            total_active_stake += u128::from(stake);
         }
     }
+    count_unusual_delegators(certs, &snapshot_stake, &mut pool_stake);
 
     // Create the new mark snapshot.
     // Convert imbl::HashMap delegations → Arc<std::HashMap> for StakeSnapshot.
@@ -385,8 +360,18 @@ pub(super) fn rotate_snapshots(
         certs.delegations.values(),
         |k| certs.delegations.get(k),
         &certs.pool_params,
+        &certs.unusual,
     );
+    // A pool that lists nobody is in no `PoolDistr`.
+    for (pool, _) in &certs.unusual.not_listed {
+        if !pool_num_delegators.contains_key(pool) {
+            pool_stake.remove(pool);
+        }
+    }
+    let sum_of_pools: u128 = pool_stake.values().map(|stake| u128::from(stake.0)).sum();
+    let is_unusual = certs.unusual.has_other_delegators() || sum_of_pools != total_active_stake;
     epochs.snapshots.mark = Some(StakeSnapshot {
+        unusual: is_unusual.then_some(UnusualStake { total_active_stake }),
         pool_num_delegators,
         pool_self_delegated_owners,
         epoch: new_epoch,
@@ -403,6 +388,32 @@ pub(super) fn rotate_snapshots(
     });
 }
 
+/// `addToBalanceAccounts` (`State/Account.hs` L132-149), for an account that is there.
+pub(super) fn credit(certs: &mut CertSubState, account: Hash32, coin: Lovelace) {
+    if let Some(balance) = certs.reward_accounts.get_mut(&account) {
+        *balance = balance.wrapping_add(coin);
+    }
+}
+
+/// The stake of a pool is that of the accounts that it lists (`mkStakePoolSnapShot`,
+/// `State/SnapShots.hs` L214-261). `pool_stake` has that of those that delegate to it.
+fn count_unusual_delegators(
+    certs: &CertSubState,
+    snapshot_stake: &HashMap<Hash32, Lovelace>,
+    pool_stake: &mut HashMap<Hash28, Lovelace>,
+) {
+    let stake_of = |account| snapshot_stake.get(account).map_or(0, |stake| stake.0);
+    for (pool, account) in &certs.unusual.not_listed {
+        if let Some(stake) = pool_stake.get_mut(pool) {
+            stake.0 = stake.0.wrapping_sub(stake_of(account));
+        }
+    }
+    for (pool, account) in &certs.unusual.listed {
+        let stake = pool_stake.entry(*pool).or_insert(Lovelace(0));
+        stake.0 = stake.0.wrapping_add(stake_of(account));
+    }
+}
+
 /// Removes the pools that retire: deposits go back to the registered reward accounts or else to
 /// the treasury, delegations to the pools end.
 pub(super) fn remove_retired_pools(
@@ -415,12 +426,18 @@ pub(super) fn remove_retired_pools(
         for pool_id in retiring_pools {
             certs.pending_retirements.remove(pool_id);
         }
+        let registered: Vec<Hash28> = retiring_pools
+            .iter()
+            .filter(|pool| certs.pool_params.contains_key(pool))
+            .copied()
+            .collect();
+        certs.end_delegations_to(&registered);
         for pool_id in retiring_pools {
             if let Some(pool_reg) = Arc::make_mut(&mut certs.pool_params).remove(pool_id) {
                 let pool_deposit = Lovelace(certs.take_pool_deposit(pool_id));
                 let op_key = common::reward_account_to_hash(&pool_reg.reward_account);
                 if certs.reward_accounts.contains_key(&op_key) {
-                    *certs.reward_accounts.entry(op_key).or_insert(Lovelace(0)) += pool_deposit;
+                    credit(certs, op_key, pool_deposit);
                 } else {
                     epochs.treasury.0 = epochs
                         .treasury
@@ -428,9 +445,6 @@ pub(super) fn remove_retired_pools(
                         .checked_add(pool_deposit.0)
                         .expect("treasury overflow on pool deposit refund");
                 }
-                certs
-                    .delegations
-                    .retain(|_, delegated_pool| delegated_pool != pool_id);
                 debug!(
                     "Pool retired at epoch {}: {} (deposit {} refunded)",
                     new_epoch.0,
@@ -471,14 +485,12 @@ pub(super) fn recalculate_total_obligation(
 ) {
     let obl_stake: u64 = certs.stake_key_deposits.values().sum();
     let obl_pool: u64 = certs.pool_deposits.values().sum();
-    let obl_drep: u64 = gov.governance.dreps.values().map(|d| d.deposit.0).sum();
-    let obl_proposal: u64 = gov
-        .governance
-        .proposals
-        .values()
-        .map(|p| p.procedure.deposit.0)
-        .sum();
+    let dreps = gov.governance.dreps.values();
+    let obl_drep: u128 = dreps.map(|d| u128::from(d.deposit.0)).sum();
+    let proposals = gov.governance.proposals.values();
+    let obl_proposal: u128 = proposals.map(|p| u128::from(p.procedure.deposit.0)).sum();
     certs.total_stake_key_deposits = obl_stake;
+    certs.unusual.deposits = 0;
     debug!(
         epoch = new_epoch.0,
         obl_stake, obl_pool, obl_drep, obl_proposal, "totalObligation recalculated"

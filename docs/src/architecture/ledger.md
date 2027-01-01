@@ -52,6 +52,8 @@ flowchart TD
 | `ValidateAll` | Re-evaluate, verify `is_valid` flag | New blocks: from peers and self-forged |
 | `ApplyOnly` | Trust `is_valid` flag | ImmutableDB replay, Mithril import |
 
+An endorser block that a quorum has certified has a mode of its own, on every path that applies one. Nothing in it is judged, and a transaction that is invalid is not refused: it has the effect that it has in cardano-node 12.0.1, which applies these transactions without validation. `ApplyOnly` refuses what does not fit the ledger, because in a replay that is an error of ours.
+
 Invalid transactions (`is_valid: false`) skip normal input/output processing. Instead, collateral inputs are consumed and collateral return is added.
 
 ## Transaction Validation

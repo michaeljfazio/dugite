@@ -470,15 +470,15 @@ impl Rational {
     /// Returns false if either denominator is zero.
     ///
     /// Matches Haskell's exact rational comparison for governance thresholds.
-    pub fn is_met_by(&self, value_num: u64, value_den: u64) -> bool {
+    pub fn is_met_by(&self, value_num: u64, value_den: u128) -> bool {
         if self.denominator == 0 || value_den == 0 {
             return false;
         }
         // value_num / value_den >= numerator / denominator
         // ⟺ value_num * denominator >= numerator * value_den
-        // Use u128 to avoid overflow
+        // The left side fits into a u128. Where the right one does not, it is the larger one.
         (value_num as u128) * (self.denominator as u128)
-            >= (self.numerator as u128) * (value_den as u128)
+            >= (self.numerator as u128).saturating_mul(value_den)
     }
 
     /// Check if this rational is zero.
@@ -1815,7 +1815,7 @@ mod tests {
             denominator: u64::MAX,
         };
         // u64::MAX/u64::MAX == 1/1, and u64::MAX/u64::MAX >= 1/1 → true
-        assert!(threshold.is_met_by(u64::MAX, u64::MAX));
+        assert!(threshold.is_met_by(u64::MAX, u64::MAX.into()));
         // 1/2 < 1/1 → false
         assert!(!threshold.is_met_by(1, 2));
     }

@@ -593,7 +593,7 @@ fn acquire_cost_on_a_mainnet_sized_ledger() {
     ls.epochs.prev_protocol_version_major = 11;
     let accounts: Vec<Hash32> = ls.certs.reward_accounts.keys().copied().collect();
     let pulser = PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
-        fees: Lovelace(7),
+        fees: dugite_primitives::value::Pot(7),
         protocol_version: (11, 0),
         non_myopic: Default::default(),
         delta_r1: Lovelace(0),

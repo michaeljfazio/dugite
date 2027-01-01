@@ -20,6 +20,7 @@ use dugite_primitives::transaction::{ProtocolParamUpdate, Rational};
 use dugite_primitives::value::Lovelace;
 use imbl::HashMap as ImblHashMap;
 use imbl::HashSet as ImblHashSet;
+use serde::{Deserialize, Serialize};
 
 use crate::utxo::UtxoSet;
 use crate::utxo_diff::DiffSeq;
@@ -34,8 +35,8 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 pub struct UtxoSubState {
     pub utxo_set: UtxoSet,
     pub diff_seq: DiffSeq,
-    pub epoch_fees: Lovelace,
-    pub pending_donations: Lovelace,
+    pub epoch_fees: dugite_primitives::value::Pot,
+    pub pending_donations: dugite_primitives::value::Pot,
 }
 
 /// Delegation and pool state: stake credentials, pool registrations, reward accounts.
@@ -149,9 +150,160 @@ pub struct CertSubState {
     /// `dsIRewards . deltaTreasury`): treasury drained at the next epoch
     /// boundary and routed to reserves.
     pub pending_mir_delta_treasury: i128,
+    /// Empty but on a chain that has certified an invalid endorser block.
+    pub unusual: UnusualCerts,
+}
+
+/// What the other fields of [`CertSubState`] do not say after an endorser block with invalid
+/// transactions was applied (`crate::eras::certified`).
+///
+/// cardano-ledger keeps the delegators of a pool twice, in the account of each and in a set with
+/// the pool (`spsDelegators`), and the stake of the outputs beside the outputs (`InstantStake`).
+/// After valid transactions the one follows from the other, and here only one is kept. An invalid
+/// one may set them apart, and both are read: the stake of a pool is that of its set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnusualCerts {
+    /// `(pool, account)`: the pool lists the account, which delegates elsewhere or not at all.
+    pub listed: imbl::OrdSet<(Hash28, Hash32)>,
+    /// `(pool, account)`: the account delegates to the pool, which does not list it. The pool may
+    /// be one that is not registered.
+    pub not_listed: imbl::OrdSet<(Hash28, Hash32)>,
+    /// How much more than its outputs the instant stake of a credential is, as a `Word64`. Never
+    /// 0.
+    pub stake_beside_outputs: imbl::OrdMap<Hash32, u64>,
+    /// How much more `utxosDeposited` is than the deposits of what there is. The next epoch sets it
+    /// to those (`Shelley/Rules/Epoch.hs` L173-178), and no rule reads it before.
+    pub deposits: i128,
+}
+
+impl UnusualCerts {
+    pub fn is_empty(&self) -> bool {
+        !self.has_other_delegators() && self.stake_beside_outputs.is_empty() && self.deposits == 0
+    }
+
+    /// Whether the pools list other accounts than those that delegate to them.
+    pub fn has_other_delegators(&self) -> bool {
+        !(self.listed.is_empty() && self.not_listed.is_empty())
+    }
+
+    /// Of `(account, pool)` in the delegations, those that the pool lists, and the others that it
+    /// lists.
+    pub fn listed_by_pools<'a>(
+        &'a self,
+        delegations: impl Iterator<Item = (&'a Hash32, &'a Hash28)> + 'a,
+    ) -> impl Iterator<Item = (Hash28, Hash32)> + 'a {
+        let usual = delegations.map(|(account, pool)| (*pool, *account));
+        usual
+            .filter(|of| !self.not_listed.contains(of))
+            .chain(self.listed.iter().copied())
+    }
+
+    pub(crate) fn add_stake_beside_outputs(&mut self, credential: Hash32, coin: u64) {
+        if coin == 0 {
+            return;
+        }
+        let held = self.stake_beside_outputs.get(&credential);
+        match held.copied().unwrap_or(0).wrapping_add(coin) {
+            0 => self.stake_beside_outputs.remove(&credential),
+            sum => self.stake_beside_outputs.insert(credential, sum),
+        };
+    }
 }
 
 impl CertSubState {
+    /// The instant stake of `credential` after an output of `coin` is spent
+    /// (`applyUTxOConwayInstantStake`, `Conway/State/Stake.hs` L94-120). A credential without an
+    /// entry gets one of `coin`: `keepOrDeleteCompact` subtracts only from what is there.
+    ///
+    /// That happens after the stake has passed the end of `Word64`. The order then counts: what a
+    /// transaction makes comes first, and what it spends follows by the names of the outputs.
+    pub(crate) fn spend_stake(&mut self, credential: &Hash32, coin: u64) {
+        let stakes = &mut self.stake_distribution.stake_map;
+        if let Some(stake) = stakes.get_mut(credential) {
+            stake.0 = stake.0.wrapping_sub(coin);
+            if stake.0 == 0 {
+                stakes.remove(credential);
+            }
+        } else if coin > 0 {
+            stakes.insert(*credential, Lovelace(coin));
+            // The outputs have lost it.
+            self.unusual
+                .add_stake_beside_outputs(*credential, coin.wrapping_mul(2));
+        }
+    }
+
+    /// `unDelegReDelegStakePool` and the new delegation of the account (`State/CertState.hs`
+    /// L302-321): to `pool`, which is registered, or to none for an account that goes.
+    pub(crate) fn set_pool_delegation(&mut self, account: Hash32, pool: Option<Hash28>) {
+        let before = match pool {
+            Some(pool) => self.delegations.insert(account, pool),
+            None => self.delegations.remove(&account),
+        };
+        // To the pool that it delegates to already: nothing changes, not even where that pool
+        // does not list it.
+        if !self.unusual.has_other_delegators() || before == pool {
+            return;
+        }
+        if let Some(before) = before {
+            self.unusual.not_listed.remove(&(before, account));
+        }
+        if let Some(pool) = pool {
+            self.unusual.listed.remove(&(pool, account));
+        }
+    }
+
+    /// The same for a `pool` that may not be registered. Then no pool lists the account, and if
+    /// the pool registers later, it starts without delegators.
+    pub(crate) fn delegate_to_pool_unjudged(&mut self, account: Hash32, pool: Hash28) {
+        if self.delegations.get(&account) == Some(&pool) {
+            return;
+        }
+        self.set_pool_delegation(account, Some(pool));
+        if !self.pool_params.contains_key(&pool) {
+            self.unusual.not_listed.insert((pool, account));
+        }
+    }
+
+    /// The account no longer delegates, and its pool still lists it.
+    pub(crate) fn forget_pool_delegation(&mut self, account: &Hash32) {
+        if let Some(pool) = self.delegations.remove(account) {
+            if self.unusual.not_listed.remove(&(pool, *account)).is_none() {
+                self.unusual.listed.insert((pool, *account));
+            }
+        }
+    }
+
+    /// What POOLREAP does to the accounts (`Shelley/Rules/PoolReap.hs` L205-217): each that one of
+    /// the `retired` pools lists delegates no more, wherever it did. The pools are no longer
+    /// registered, and what they list goes with them.
+    pub(crate) fn end_delegations_to(&mut self, retired: &[Hash28]) {
+        if !self.unusual.has_other_delegators() {
+            self.delegations.retain(|_, pool| !retired.contains(pool));
+            return;
+        }
+        let unusual = &self.unusual;
+        let mut ends: Vec<Hash32> = Vec::new();
+        for (account, pool) in self.delegations.iter() {
+            if retired.contains(pool) && !unusual.not_listed.contains(&(*pool, *account)) {
+                ends.push(*account);
+            }
+        }
+        let listed = unusual.listed.iter();
+        ends.extend(
+            listed
+                .filter(|(pool, _)| retired.contains(pool))
+                .map(|(_, account)| *account),
+        );
+        for account in ends {
+            self.forget_pool_delegation(&account);
+        }
+        let listed = std::mem::take(&mut self.unusual.listed);
+        self.unusual.listed = listed
+            .into_iter()
+            .filter(|(pool, _)| !retired.contains(pool))
+            .collect();
+    }
+
     /// `(deltaReserves, deltaTreasury)` as cardano-ledger holds them: what each pot gains, so
     /// they add up to zero (`Shelley/Rules/Deleg.hs` L407-417, 8af7a3a915). The two fields
     /// here are the amounts by direction instead.

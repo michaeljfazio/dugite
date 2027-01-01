@@ -1197,7 +1197,8 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
                 .flat_map(|seats| seats.iter())
                 .map(|seat| {
                     // `sumAllActiveStake` is 1 when nothing is staked (`State/Stake.hs` L157-159).
-                    let (n, d) = (seat.stake.0, seat.total_active_stake.0.max(1));
+                    let total = u64::try_from(seat.total_active_stake).expect("a valid state");
+                    let (n, d) = (seat.stake.0, total.max(1));
                     let by = gcd(n, d);
                     ((n / by, d / by), seat.public_key.as_deref())
                 })

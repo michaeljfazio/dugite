@@ -87,7 +87,7 @@ pub struct ProtocolVersion {
 pub struct Scalars {
     pub reserves: u64,
     pub treasury: u64,
-    pub fees: u64,
+    pub fees: i128,
     pub deposits_stake: u64,
     pub deposits_drep: u64,
     pub deposits_proposal: u64,
@@ -943,8 +943,8 @@ mod tests {
         // Live (post-boundary, reset to 0 by handler) and snapshotted
         // (just-closed-epoch) fee pots, distinct so Bug 1 regressions
         // would show.
-        s.utxo.epoch_fees = Lovelace(999_999);
-        s.epochs.snapshots.ss_fee = Lovelace(123);
+        s.utxo.epoch_fees = dugite_primitives::value::Pot(999_999);
+        s.epochs.snapshots.ss_fee = dugite_primitives::value::Pot(123);
         s.epochs.protocol_params.protocol_version_major = 10;
         s.epochs.protocol_params.protocol_version_minor = 0;
         // Fabricate a pool registration so `pools.registered` ≠ 0.
@@ -1002,10 +1002,10 @@ mod tests {
     #[test]
     fn capture_reads_fees_from_live_utxo_epoch_fees() {
         let mut state = make_state();
-        state.utxo.epoch_fees = Lovelace(7_777_777);
+        state.utxo.epoch_fees = dugite_primitives::value::Pot(7_777_777);
         // `ss_fee` is the previous epoch's snapshotted fees — should be
         // IGNORED by the dump because the dump now fires pre-boundary.
-        state.epochs.snapshots.ss_fee = Lovelace(0);
+        state.epochs.snapshots.ss_fee = dugite_primitives::value::Pot(0);
         let dump = capture(&state, 5, 10, None);
         assert_eq!(dump.scalars.fees, 7_777_777);
     }
@@ -1079,13 +1079,14 @@ mod tests {
             pool_stake: HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
         let mut rewards = HashMap::new();
@@ -1146,13 +1147,14 @@ mod tests {
             pool_stake: HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
         let mut rewards = HashMap::new();
@@ -1186,13 +1188,14 @@ mod tests {
             pool_stake: HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
             stake_distribution: Arc::new(sd),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         }
     }

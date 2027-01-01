@@ -1052,7 +1052,11 @@ impl LedgerState {
     // 57: LAYOUT CHANGE. What Dijkstra adds to the state: a pool's BLS key, the keys in use
     //     (`bls_key_hashes`), the committee size and the age limit in a stake snapshot, and
     //     `last_eb_announcement`. No release has written version 56.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 57;
+    //
+    // 58: LAYOUT CHANGE. What an endorser block with invalid transactions leaves behind:
+    //     `unusual_certs`, `unusual` in a stake snapshot, and fees and donations that are
+    //     sums without a bound (`Pot`). No release has written version 57.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 58;
 
     /// The current on-disk snapshot layout version.
     ///

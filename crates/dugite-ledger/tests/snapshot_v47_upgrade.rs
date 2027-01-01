@@ -33,6 +33,9 @@
 //!
 //! And for version 55 -> 56 (the BLS keys of the pools, the terms of the Leios committee and the
 //! last EB announcement).
+//!
+//! And for version 57 -> 58 (what an endorser block with invalid transactions leaves behind, and
+//! sums without a bound).
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -229,12 +232,64 @@ fn added_in_56() -> Vec<(Vec<u8>, Vec<u8>)> {
     pairs
 }
 
-/// The canonical fixture as version 55 wrote it.
-fn v55_payload() -> Vec<u8> {
+/// The canonical fixture as version 57 wrote it.
+fn v57_payload() -> Vec<u8> {
     use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let now = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
-    let old = each_replaced(&now, &added_in_56());
+    let old = each_replaced(&now, &added_in_58());
+    assert_published(
+        &old,
+        "cdce870a807f9ee029eefa256d8fff6a5c66511a732f4ef3f49a56bc36e2ea4b",
+    );
+    old
+}
+
+/// What version 58 added, as in [`added_in_56`].
+fn added_in_58() -> Vec<(Vec<u8>, Vec<u8>)> {
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let snapshots = &state.epochs.snapshots;
+    let mark = snapshots.mark.as_ref().unwrap();
+    let unusual = &state.certs.unusual;
+    assert!(!unusual.is_empty() && mark.unusual.is_some());
+    // Before the terms of the committee, the last two fields of a stake snapshot.
+    let terms = (mark.leios_committee_size, mark.leios_max_key_age);
+    // After the BLS keys.
+    let bls: std::collections::BTreeSet<_> = state.certs.bls_key_hashes.iter().collect();
+    let mut pairs = vec![
+        (
+            bincode::serialize(&(&bls, unusual)).unwrap(),
+            bincode::serialize(&bls).unwrap(),
+        ),
+        (
+            bincode::serialize(&(mark.unusual, terms)).unwrap(),
+            bincode::serialize(&terms).unwrap(),
+        ),
+    ];
+    // 16 bytes for an amount that had 8.
+    let pulsing = state.gov.governance.pulsing_snapshot().unwrap();
+    use dugite_ledger::state::reward_pulser::PulsingRewUpdate;
+    let Some(PulsingRewUpdate::Complete(rewards)) = &state.epochs.rupd_snapshot else {
+        panic!("the fixture has one");
+    };
+    for amount in [
+        rewards.fees.0,
+        state.utxo.epoch_fees.0,
+        state.utxo.pending_donations.0,
+        snapshots.ss_fee.0,
+        mark.epoch_fees.0,
+        pulsing.pool_distr.total as i128,
+    ] {
+        assert!(amount > 255, "{amount}: it would be found elsewhere too");
+        let then = bincode::serialize(&u64::try_from(amount).unwrap()).unwrap();
+        pairs.push((bincode::serialize(&amount).unwrap(), then));
+    }
+    pairs
+}
+
+/// As version 55 wrote it.
+fn v55_payload() -> Vec<u8> {
+    let old = each_replaced(&v57_payload(), &added_in_56());
     assert_published(
         &old,
         "007c10c04b044cdc6fec6b6f197099471d410a7c4229d1ec953800012fe10112",
@@ -313,9 +368,10 @@ fn v48_payload() -> Vec<u8> {
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let pool_distr = &state.gov.governance.pulsing_snapshot().unwrap().pool_distr;
     assert!(pool_distr.individual.len() >= 2);
+    let total = u64::try_from(pool_distr.total).unwrap();
     older_payload(
         &v49_payload(),
-        &bincode::serialize(pool_distr).unwrap(),
+        &bincode::serialize(&(&pool_distr.individual, total)).unwrap(),
         &[],
         "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960",
     )
@@ -340,7 +396,7 @@ fn a_version_50_snapshot_is_refused_and_quarantined() {
 
     // Its hashes alone would not refuse it. A `Hash32` is written as 64 hex characters, which a
     // byte string takes too, so with the count of version 52, the parameters of version 55 and
-    // what version 56 added it loads with a wrong hash.
+    // what versions 56 and 58 added it loads with a wrong hash.
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let with_count = replaced(
         &v50_payload(),
@@ -351,7 +407,12 @@ fn a_version_50_snapshot_is_refused_and_quarantined() {
         .into_iter()
         .map(|(now, then)| (metadata_as_hash32(&then), metadata_as_hash32(&now)))
         .collect();
-    let misread = load_as_current(&each_replaced(&swap_params(&with_count, false), &back))
+    let as_57 = each_replaced(&swap_params(&with_count, false), &back);
+    let back: Vec<_> = added_in_58()
+        .into_iter()
+        .map(|(now, then)| (then, now))
+        .collect();
+    let misread = load_as_current(&each_replaced(&as_57, &back))
         .expect("nothing but the version byte refuses");
     let hashes: Vec<_> = misread
         .certs
@@ -380,6 +441,12 @@ fn snapshots_of_versions_52_to_54_are_refused_and_quarantined() {
 fn a_version_55_snapshot_is_refused_and_quarantined() {
     refused_quarantined_and_replayed(55, v55_payload());
     assert!(load_as_current(&v55_payload()).is_err());
+}
+
+#[test]
+fn a_version_57_snapshot_is_refused_and_quarantined() {
+    refused_quarantined_and_replayed(57, v57_payload());
+    assert!(load_as_current(&v57_payload()).is_err());
 }
 
 /// Loads `payload` with the version byte forged to the current version.

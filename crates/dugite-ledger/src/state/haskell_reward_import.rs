@@ -146,7 +146,7 @@ impl LedgerState {
         let monetary = self.epochs.rupd_monetary.ok_or("no monetary step")?;
         let (HaskellRewardUpdate::Pulsing { fees, .. }
         | HaskellRewardUpdate::Complete { fees, .. }) = update;
-        same("fees", self.epochs.snapshots.ss_fee.0.into(), *fees)?;
+        same("fees", self.epochs.snapshots.ss_fee.0, *fees)?;
 
         let go = self.epochs.snapshots.go.clone();
         let go = go.unwrap_or_else(|| StakeSnapshot::empty(self.epoch));

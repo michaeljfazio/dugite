@@ -361,8 +361,8 @@ impl SequenceState {
         let mut utxo = UtxoSubState {
             utxo_set: UtxoSet::new(),
             diff_seq: DiffSeq::new(),
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
         };
         let subs = tx.body.sub_transactions.iter();
         let inputs = tx

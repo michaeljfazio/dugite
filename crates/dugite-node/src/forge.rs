@@ -679,7 +679,7 @@ pub fn check_slot_leadership(
     slot: SlotNo,
     epoch_nonce: &Hash32,
     pool_stake: u64,
-    total_active_stake: u64,
+    total_active_stake: u128,
     active_slot_coeff_rational: (u64, u64),
 ) -> bool {
     if total_active_stake == 0 || pool_stake == 0 {

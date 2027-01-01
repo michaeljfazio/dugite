@@ -230,14 +230,14 @@ pub(crate) fn query_drep_expiry(
 pub(crate) fn build_pool_distr(
     snap: &dugite_ledger::state::StakeSnapshot,
     dijkstra: bool,
-) -> (Vec<crate::node::n2c_query::types::PoolDistrEntry>, u64) {
+) -> (Vec<crate::node::n2c_query::types::PoolDistrEntry>, u128) {
     // `spssNumDelegators`, from the pool's unfiltered delegator set:
     // a pool whose delegators all hold zero stake is still in
     // PoolDistr (at stake 0), a pool with no delegator is not.
     let delegators = &snap.pool_num_delegators;
     // `ssTotalActiveStake` of the snapshot — the denominator of
     // every ratio below and the `pdTotalActiveStake` field.
-    let total: u64 = snap.pool_stake.values().map(|l| l.0).sum();
+    let total = snap.total_active_stake();
     let mut entries: Vec<crate::node::n2c_query::types::PoolDistrEntry> = snap
         .pool_distr()
         .map(
@@ -266,31 +266,28 @@ pub(crate) fn build_pool_distr(
 /// nothing still counts as a delegator.
 fn build_live_stake_pools(
     ls: &dugite_ledger::LedgerState,
-) -> (Vec<super::n2c_query::StakePoolSnapshot>, u64) {
+) -> (Vec<super::n2c_query::StakePoolSnapshot>, u128) {
+    let certs = &ls.certs;
+    let stake_of = |account: &dugite_primitives::hash::Hash32| {
+        let of_outputs = certs.stake_distribution.stake_map.get(account);
+        let balance = certs.reward_accounts.get(account);
+        let of_outputs = of_outputs.map_or(0, |stake| stake.0);
+        of_outputs.wrapping_add(balance.map_or(0, |balance| balance.0))
+    };
     // `sumAllActiveStake` (`State/Stake.hs` L157-159): the stake of every account with a
     // delegation. It does not ask whether the pool is registered.
-    let mut total_active_stake = 0u64;
-    // Pool -> (stake, delegators).
+    let accounts = certs.delegations.keys();
+    let total_active_stake = accounts.map(|account| u128::from(stake_of(account))).sum();
+    // Pool -> (stake, delegators), of the accounts that it lists. One that delegates to none has no
+    // active stake.
     let mut pools: std::collections::HashMap<dugite_primitives::hash::Hash28, (u64, u64)> =
         std::collections::HashMap::new();
-    for (cred_hash, pool_id) in ls.certs.delegations.iter() {
-        let utxo_stake = ls
-            .certs
-            .stake_distribution
-            .stake_map
-            .get(cred_hash)
-            .map(|l| l.0)
-            .unwrap_or(0);
-        let reward_balance = ls
-            .certs
-            .reward_accounts
-            .get(cred_hash)
-            .map(|l| l.0)
-            .unwrap_or(0);
-        let (stake, delegators) = pools.entry(*pool_id).or_default();
-        *stake += utxo_stake + reward_balance;
+    for (pool, account) in certs.unusual.listed_by_pools(certs.delegations.iter()) {
+        let (stake, delegators) = pools.entry(pool).or_default();
+        if certs.delegations.contains_key(&account) {
+            *stake = stake.wrapping_add(stake_of(&account));
+        }
         *delegators += 1;
-        total_active_stake += utxo_stake + reward_balance;
     }
 
     // `getTotalStake` is `circulation`: maxLovelaceSupply MINUS RESERVES ONLY.
@@ -336,25 +333,6 @@ fn build_snapshot_stake_data(
     use super::n2c_query::types::LeiosSnapshotPart;
     use super::n2c_query::{PoolSnapshotEntry, SnapshotStakeData};
 
-    /// Reduce a ratio to lowest terms, because Haskell `Rational` is always normalised
-    /// and the wire form carries the reduced pair.
-    fn reduce(mut n: u64, mut d: u64) -> (u64, u64) {
-        if d == 0 {
-            return (0, 1);
-        }
-        let (mut a, mut b) = (n, d);
-        while b != 0 {
-            let t = a % b;
-            a = b;
-            b = t;
-        }
-        if a > 1 {
-            n /= a;
-            d /= a;
-        }
-        (n, d)
-    }
-
     // activeStake: credential -> (stake, delegated pool). Only DELEGATED credentials
     // appear: an undelegated credential has no `swdDelegation` to carry.
     let mut stake_entries = Vec::with_capacity(snap.stake_distribution.len());
@@ -371,15 +349,19 @@ fn build_snapshot_stake_data(
 
     // The ratio denominator is the snapshot's TOTAL active stake, summed over pools —
     // the same total `pdTotalActiveStake` reports.
-    let total_active: u64 = snap.pool_stake.values().map(|l| l.0).sum();
+    let total_active = snap.total_active_stake();
 
     let pool_entries: Vec<PoolSnapshotEntry> = snap
         .pool_params
         .iter()
         .map(|(pool_id, reg)| {
             let stake = snap.pool_stake.get(pool_id).map(|l| l.0).unwrap_or(0);
-            let (ratio_num, ratio_den) = reduce(stake, total_active);
-            let (margin_num, margin_den) = reduce(reg.margin_numerator, reg.margin_denominator);
+            let (ratio_num, ratio_den) = crate::node::n2c_query::reduced(stake, total_active);
+            let (margin_num, margin_den) = crate::node::n2c_query::reduced(
+                reg.margin_numerator,
+                reg.margin_denominator.into(),
+            );
+            let margin_den = margin_den as u64;
 
             // `spssNumDelegators` and `spssSelfDelegatedOwners` come from the pool's
             // UNFILTERED delegator set (`State/SnapShots.hs` L241, L256-257), which
@@ -400,8 +382,7 @@ fn build_snapshot_stake_data(
                     .get(&owner.to_hash32_padded())
                     .map(|l| l.0)
                     .unwrap_or(0);
-                self_delegated_owners_stake =
-                    self_delegated_owners_stake.saturating_add(owner_stake);
+                self_delegated_owners_stake = self_delegated_owners_stake.wrapping_add(owner_stake);
                 self_delegated_owners.push(owner.as_ref().to_vec());
             }
             // Sets are ordered on the wire.
@@ -453,47 +434,15 @@ fn build_snapshot_stake_data(
 
 /// Build the `GetDRepState` (tag 25) entries from the ledger.
 ///
-/// Each delegator keeps its credential TYPE, read from byte 28 of its
-/// `vote_delegations` key ([`typed_hash32_to_credential`]); the encoder puts
+/// Each delegator keeps its credential TYPE, read from byte 28 of its key
+/// ([`typed_hash32_to_credential`]); the encoder puts
 /// the set in `Credential`'s ledger order.
 pub(crate) fn build_drep_snapshots(
     ls: &dugite_ledger::LedgerState,
 ) -> Vec<crate::node::n2c_query::DRepSnapshot> {
-    // Build DRep snapshots with delegator lookup.
-    //
-    // Previously this was an O(N_dreps × N_delegations) scan — for each
-    // DRep we filtered the entire `vote_delegations` map.  At preview
-    // epoch 29 (~200 DReps × ~10 000 delegations) that was ~2 M ops per
-    // snapshot rebuild, blocking `post_block_apply_updates` at 1 Hz.
-    // Issue #702.
-    //
-    // Invert the iteration: a single O(N_delegations) pass over the
-    // delegations map groups stake credentials by DRep hash; then the
-    // per-DRep lookup is O(1).  Total: O(N_dreps + N_delegations).
-    let mut delegators_by_drep: std::collections::HashMap<
-        dugite_primitives::hash::Hash32,
-        Vec<(u8, [u8; 28])>,
-    > = std::collections::HashMap::with_capacity(ls.gov.governance.dreps.len());
-    for (stake_cred, drep_target) in &ls.gov.governance.vote_delegations {
-        // `DRep::credential_hash32` covers both Key and Script credentials
-        // and matches the form used to key `dreps` (script-DRep delegators
-        // would be silently mis-matched by `Hash28::to_hash32_padded`).
-        if let Some(target_hash) = drep_target.credential_hash32() {
-            delegators_by_drep
-                .entry(target_hash)
-                .or_default()
-                .push(typed_hash32_to_credential(stake_cred));
-        }
-    }
-
-    ls.gov
-        .governance
-        .dreps
-        .iter()
-        .map(|(hash, drep)| {
-            let delegators = delegators_by_drep.remove(hash).unwrap_or_default();
-            drep_snapshot(hash, drep, delegators)
-        })
+    let dreps = ls.gov.governance.dreps.iter();
+    dreps
+        .map(|(hash, drep)| drep_snapshot(hash, drep))
         .collect()
 }
 
@@ -509,17 +458,13 @@ fn build_pulser_drep_state(
         .pulsing_snapshot()
         .iter()
         .flat_map(|snap| snap.drep_state.iter())
-        .map(|(hash, drep)| {
-            let delegators = drep.delegs.iter().map(typed_hash32_to_credential).collect();
-            drep_snapshot(hash, drep, delegators)
-        })
+        .map(|(hash, drep)| drep_snapshot(hash, drep))
         .collect()
 }
 
 fn drep_snapshot(
     hash: &dugite_primitives::hash::Hash32,
     drep: &dugite_ledger::state::DRepRegistration,
-    delegators: Vec<(u8, [u8; 28])>,
 ) -> crate::node::n2c_query::DRepSnapshot {
     crate::node::n2c_query::DRepSnapshot {
         // DRep hash keys are Hash32 padded from 28-byte credential hashes.
@@ -531,7 +476,8 @@ fn drep_snapshot(
         anchor_url: drep.anchor.as_ref().map(|a| a.url.clone()),
         anchor_hash: drep.anchor.as_ref().map(|a| a.data_hash.as_ref().to_vec()),
         expiry_epoch: drep.drep_expiry.0,
-        delegators,
+        // `drepDelegs`, which the DRep keeps beside what the accounts say.
+        delegators: drep.delegs.iter().map(typed_hash32_to_credential).collect(),
     }
 }
 
@@ -758,14 +704,18 @@ pub(crate) fn build_ledger_state_detail(
         })
         .collect();
 
-    // `spsDelegators`: every account delegating to the pool.
+    // `spsDelegators`.
     let mut delegators: HashMap<dugite_primitives::hash::Hash28, Vec<(u8, [u8; 28])>> =
         HashMap::new();
-    for (cred, pool) in ls.certs.delegations.iter() {
+    let listed = ls
+        .certs
+        .unusual
+        .listed_by_pools(ls.certs.delegations.iter());
+    for (pool, cred) in listed {
         delegators
-            .entry(*pool)
+            .entry(pool)
             .or_default()
-            .push(typed_hash32_to_credential(cred));
+            .push(typed_hash32_to_credential(&cred));
     }
     let stake_pools: Vec<LedgerStakePoolState> = ls
         .certs
@@ -778,14 +728,10 @@ pub(crate) fn build_ledger_state_detail(
         })
         .collect();
 
-    let drep_deposits: u64 = ls.gov.governance.dreps.values().map(|d| d.deposit.0).sum();
-    let proposal_deposits: u64 = ls
-        .gov
-        .governance
-        .proposals
-        .values()
-        .map(|p| p.procedure.deposit.0)
-        .sum();
+    let dreps = ls.gov.governance.dreps.values();
+    let drep_deposits: i128 = dreps.map(|d| i128::from(d.deposit.0)).sum();
+    let proposals = ls.gov.governance.proposals.values();
+    let proposal_deposits: i128 = proposals.map(|p| i128::from(p.procedure.deposit.0)).sum();
 
     let pending_mir = |rewards: &HashMap<dugite_primitives::hash::Hash32, i128>| {
         let entry = |(cred, coin): (&dugite_primitives::hash::Hash32, &i128)| {
@@ -829,12 +775,11 @@ pub(crate) fn build_ledger_state_detail(
                 (credential_type, credential_hash, stake.0)
             })
             .collect(),
-        deposited: ls
-            .certs
-            .total_stake_key_deposits
-            .saturating_add(ls.certs.pool_deposits.values().sum::<u64>())
-            .saturating_add(drep_deposits)
-            .saturating_add(proposal_deposits),
+        deposited: ls.certs.unusual.deposits
+            + i128::from(ls.certs.total_stake_key_deposits)
+            + i128::from(ls.certs.pool_deposits.values().sum::<u64>())
+            + drep_deposits
+            + proposal_deposits,
         fees: ls.utxo.epoch_fees.0,
         donation: ls.utxo.pending_donations.0,
         num_dormant_epochs: ls.gov.governance.num_dormant_epochs,
@@ -1579,7 +1524,7 @@ impl QueryConstants {
         // the unclamped total. Clamping here keeps the invariant where the value is made.
         let (pool_distr, pool_distr_total_active_stake) = {
             match ls.epochs.snapshots.set.as_ref() {
-                None => (Vec::new(), 1u64),
+                None => (Vec::new(), 1),
                 Some(snap) => build_pool_distr(snap, ls.era >= Era::Dijkstra),
             }
         };
@@ -1685,15 +1630,14 @@ impl QueryConstants {
                 })
                 .collect();
 
-            let total_mark_stake = pools.iter().map(|p| p.mark_stake).sum();
-            let total_set_stake = pools.iter().map(|p| p.set_stake).sum();
-            let total_go_stake = pools.iter().map(|p| p.go_stake).sum();
-
+            let total = |snap: &Option<dugite_ledger::state::StakeSnapshot>| {
+                snap.as_ref().map_or(0, |snap| snap.total_active_stake())
+            };
             StakeSnapshotsResult {
                 pools,
-                total_mark_stake,
-                total_set_stake,
-                total_go_stake,
+                total_mark_stake: total(&ls.epochs.snapshots.mark),
+                total_set_stake: total(&ls.epochs.snapshots.set),
+                total_go_stake: total(&ls.epochs.snapshots.go),
             }
         };
 
@@ -4136,25 +4080,22 @@ mod tests {
     /// credential delegating its vote must come out as `[1, hash]`, and the
     /// set must be in `Credential`'s ledger order (script first).
     ///
-    /// The delegators are put in `vote_delegations` under the key the ledger
-    /// itself writes (`Credential::to_typed_hash32`), so byte 28 is exactly
-    /// what block apply and snapshot import leave there.
+    /// The delegators are put in `delegs` under the key the ledger itself writes
+    /// (`Credential::to_typed_hash32`), so byte 28 is exactly what block apply and
+    /// snapshot import leave there.
     #[test]
     fn drep_state_from_ledger_keeps_each_delegator_credential_type() {
-        use dugite_primitives::transaction::DRep;
         let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
         let drep_cred = Credential::VerificationKey(Hash28::from_bytes([0x11; 28]));
         let script_staker = Credential::Script(Hash28::from_bytes([0xf0; 28]));
         let key_staker = Credential::VerificationKey(Hash28::from_bytes([0x01; 28]));
         {
             let gov = Arc::make_mut(&mut ls.gov.governance);
-            gov.dreps
-                .insert(drep_cred.to_typed_hash32(), drep_with(0, 200));
-            let target = DRep::KeyHash(Hash28::from_bytes([0x11; 28]).to_hash32_padded());
-            gov.vote_delegations
-                .insert(key_staker.to_typed_hash32(), target.clone());
-            gov.vote_delegations
-                .insert(script_staker.to_typed_hash32(), target);
+            let mut drep = drep_with(0, 200);
+            for staker in [&key_staker, &script_staker] {
+                drep.delegs.insert(staker.to_typed_hash32());
+            }
+            gov.dreps.insert(drep_cred.to_typed_hash32(), drep);
         }
 
         let dreps = build_drep_snapshots(&ls);
@@ -4239,7 +4180,7 @@ mod tests {
         ls.epochs.rupd_fold.exact_from_mark = true;
         ls.epochs.rupd_fold.fold = Some(RewardFold::new(&delegations));
         ls.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
-            fees: Lovelace(7),
+            fees: dugite_primitives::value::Pot(7),
             protocol_version: (11, 0),
             non_myopic: Default::default(),
             delta_r1: Lovelace(0),
@@ -4638,12 +4579,12 @@ mod tests {
         // (tau = 0.2): rPot = ssFee + deltaR1, deltaT1 = floor(tau * rPot), R = rPot - deltaT1.
         let delta_r1: u64 = 135_000_000_000_000;
         let r_pot = delta_r1 + FEES_SS;
-        snap.fees = Lovelace(FEES_SS);
+        snap.fees = Lovelace(FEES_SS).into();
         snap.delta_r1 = Lovelace(delta_r1);
         snap.delta_t1 = Lovelace(r_pot / 5);
         snap.r = Lovelace(r_pot - r_pot / 5);
         ls.epochs.rupd_snapshot = Some(PulsingRewUpdate::Complete(snap));
-        ls.epochs.snapshots.ss_fee = Lovelace(FEES_SS);
+        ls.epochs.snapshots.ss_fee = dugite_primitives::value::Pot::from(Lovelace(FEES_SS));
 
         let Some(PulsingRewUpdate::Complete(s)) = ls.epochs.rupd_snapshot.as_ref() else {
             unreachable!()
@@ -4711,8 +4652,8 @@ mod tests {
             .stake_distribution
             .stake_map
             .insert(script_staker, Lovelace(0));
-        ls.utxo.epoch_fees = Lovelace(31);
-        ls.utxo.pending_donations = Lovelace(5);
+        ls.utxo.epoch_fees = dugite_primitives::value::Pot(31);
+        ls.utxo.pending_donations = dugite_primitives::value::Pot(5);
         {
             let gov = Arc::make_mut(&mut ls.gov.governance);
             gov.num_dormant_epochs = 3;
@@ -5378,6 +5319,52 @@ mod tests {
             ]
         );
         assert_eq!(dec.u64().unwrap(), 5_000_000, "pdTotalActiveStake");
+    }
+
+    /// What a certified endorser block with invalid transactions may leave behind: an account
+    /// that Q lists and that delegates to none, and one that delegates to Q and is not listed.
+    /// `mkStakePoolSnapShot` (cardano-ledger 12.0.1, `State/SnapShots.hs` L214-261) goes by the
+    /// lists, `sumAllActiveStake` by the accounts, and `utxosDeposited` by the transactions.
+    #[test]
+    fn pools_have_the_delegators_that_they_list() {
+        let (snap, pool_p, pool_q) = zero_stake_delegator_snapshot();
+        let account = |byte| Hash32::from_bytes([byte; 32]);
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.certs.pool_params = snap.pool_params.clone();
+        for (byte, pool, stake) in [
+            (0xA1, Some(pool_p), 10),
+            (0xA3, None, 100),
+            (0xA5, Some(pool_q), 7),
+        ] {
+            let rewards = &mut ls.certs.reward_accounts;
+            rewards.insert(account(byte), Lovelace(stake));
+            if let Some(pool) = pool {
+                ls.certs.delegations.insert(account(byte), pool);
+            }
+        }
+        let usual = build_ledger_state_detail(&ls).deposited;
+        let unusual = &mut ls.certs.unusual;
+        unusual.listed.insert((pool_q, account(0xA3)));
+        unusual.not_listed.insert((pool_q, account(0xA5)));
+        unusual.deposits = -5;
+
+        let (pools, total) = build_live_stake_pools(&ls);
+        let mut pools: Vec<_> = pools
+            .iter()
+            .map(|p| (p.pool_id.as_slice(), p.stake, p.delegator_count))
+            .collect();
+        pools.sort();
+        assert_eq!(pools, [(pool_p.as_ref(), 10, 1), (pool_q.as_ref(), 0, 1)]);
+        assert_eq!(total, 17);
+
+        let detail = build_ledger_state_detail(&ls);
+        let of_q = detail
+            .stake_pools
+            .iter()
+            .find(|p| p.params.pool_id == pool_q.as_ref());
+        let listed = typed_hash32_to_credential(&account(0xA3));
+        assert_eq!(of_q.unwrap().delegators, [listed]);
+        assert_eq!(detail.deposited, usual - 5);
     }
 
     /// The bytes of the reply to `GetStakeDistribution2` for a ledger with the pools P, Q

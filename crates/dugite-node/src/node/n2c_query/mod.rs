@@ -43,6 +43,7 @@ pub use types::{
 
 #[allow(unused_imports)]
 pub use encoding::encode_query_result;
+pub(crate) use encoding::reduced;
 
 /// Handler for local state queries.
 ///

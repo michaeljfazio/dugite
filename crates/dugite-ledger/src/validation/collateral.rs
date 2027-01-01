@@ -75,7 +75,7 @@ pub(crate) fn check_collateral(
     // after this loop is Haskell's `collateralBalance` / `sumAllValue
     // utxoCollateral`, needed for `CollateralContainsNonADA`'s payload
     // (#1050).
-    let mut collateral_value = 0u64;
+    let mut collateral_value = 0i128;
     let mut collateral_multi_asset: BTreeMap<PolicyId, BTreeMap<AssetName, i128>> = BTreeMap::new();
     let mut script_locked_inputs: Vec<String> = Vec::new();
     // Haskell's `utxoCollateral = Map.restrictKeys utxo collateral`: only the
@@ -111,7 +111,7 @@ pub(crate) fn check_collateral(
                 script_locked_inputs.push(col_input.to_string());
             }
 
-            collateral_value = collateral_value.saturating_add(output.value.coin.0);
+            collateral_value += i128::from(output.value.coin.0);
             // Accumulate multi-asset from collateral inputs
             for (policy, assets) in &output.value.multi_asset {
                 for (name, qty) in assets {
@@ -142,7 +142,10 @@ pub(crate) fn check_collateral(
     // (un-netted) `Value` of the collateral inputs. Snapshotted here, before
     // `collateral_return` is folded into `collateral_multi_asset` below.
     let collateral_balance_value = dugite_primitives::value::Value {
-        coin: dugite_primitives::value::Lovelace(collateral_value),
+        // Only for the error.
+        coin: dugite_primitives::value::Lovelace(
+            u64::try_from(collateral_value).unwrap_or(u64::MAX),
+        ),
         multi_asset: multi_asset_i128_to_value(&collateral_multi_asset),
     };
 
@@ -166,9 +169,9 @@ pub(crate) fn check_collateral(
                     .or_insert(0) -= *qty as i128;
             }
         }
-        collateral_value as i128 - col_return.value.coin.0 as i128
+        collateral_value - col_return.value.coin.0 as i128
     } else {
-        collateral_value as i128
+        collateral_value
     };
 
     // Net collateral (inputs minus return) must be pure ADA. Haskell's

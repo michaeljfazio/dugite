@@ -83,7 +83,7 @@ fuzz_target!(|data: &[u8]| {
     state.epoch = EpochNo(epoch);
     state.epochs.treasury = Lovelace(treasury);
     state.epochs.reserves = Lovelace(reserves);
-    state.utxo.epoch_fees = Lovelace(epoch_fees);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(epoch_fees));
 
     // Seed pools from fuzz data (1-8 pools)
     let num_pools = ((data.get(32).copied().unwrap_or(0) % 8) + 1) as usize;

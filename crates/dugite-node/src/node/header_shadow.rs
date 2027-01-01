@@ -916,7 +916,7 @@ impl HeaderShadow {
         let quorum = view.leios_quorum.clone()?;
         let committee = Arc::clone(view.leios_committee());
         Some(Box::new(move |announcing, certificate| {
-            let total = committee.first().map_or(0, |s| s.total_active_stake.0);
+            let total = committee.first().map_or(0, |s| s.total_active_stake);
             let seats = committee.iter().map(|seat| Seat {
                 stake: seat.stake.0,
                 public_key: seat.public_key.as_deref(),

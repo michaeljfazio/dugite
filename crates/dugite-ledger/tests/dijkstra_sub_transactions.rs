@@ -35,8 +35,7 @@ fn total(ledger: &LedgerState) -> u64 {
             .values()
             .map(|p| p.procedure.deposit.0)
             .sum::<u64>()
-        + ledger.utxo.epoch_fees.0
-        + ledger.utxo.pending_donations.0
+        + u64::try_from(ledger.utxo.epoch_fees.0 + ledger.utxo.pending_donations.0).unwrap()
 }
 
 /// Both ways accept it, no lovelace appears or goes, and a node that replays the block without
@@ -1912,7 +1911,10 @@ fn every_level_names_the_same_treasury() {
         }
     };
     let after = accepted("a donation before changes nothing", with(T, T));
-    assert_eq!(after.ledger.utxo.pending_donations, Lovelace(5));
+    assert_eq!(
+        after.ledger.utxo.pending_donations,
+        dugite_primitives::value::Pot(5)
+    );
     refused_in_sub("the sub's", "Treasury value mismatch", with(T + 5, T));
     refused("the top level's", "Treasury value mismatch", with(T, T + 5));
     refused_in_sub("also when phase 2 fails", "Treasury value mismatch", |w| {

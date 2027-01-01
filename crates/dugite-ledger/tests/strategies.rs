@@ -518,7 +518,7 @@ pub fn arb_ledger_state(config: LedgerStateConfig) -> impl Strategy<Value = Ledg
                 state.epoch = EpochNo(cfg.epoch);
                 state.epochs.treasury = Lovelace(treasury);
                 state.epochs.reserves = Lovelace(reserves);
-                state.utxo.epoch_fees = Lovelace(fee_pot);
+                state.utxo.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(fee_pot));
 
                 // ── Pools ────────────────────────────────────────────────────
                 let mut pool_map = HashMap::new();
@@ -650,20 +650,21 @@ pub fn arb_ledger_state(config: LedgerStateConfig) -> impl Strategy<Value = Ledg
                     },
                     pool_params: state.certs.pool_params.clone(),
                     stake_distribution: Arc::new(HashMap::new()),
-                    epoch_fees: Lovelace(fee_pot),
+                    epoch_fees: dugite_primitives::value::Pot::from(Lovelace(fee_pot)),
                     epoch_block_count: 0,
                     epoch_blocks_by_pool: Arc::new(HashMap::new()),
                     pool_num_delegators: Default::default(),
                     pool_self_delegated_owners: Default::default(),
                     leios_committee_size: 0,
                     leios_max_key_age: 0,
+                    unusual: None,
                     committee: Default::default(),
                 };
                 state.epochs.snapshots = EpochSnapshots {
                     mark: Some(snapshot.clone()),
                     set: Some(snapshot.clone()),
                     go: Some(snapshot),
-                    ss_fee: Lovelace(fee_pot),
+                    ss_fee: dugite_primitives::value::Pot::from(Lovelace(fee_pot)),
                     bprev_block_count: 0,
                     bprev_blocks_by_pool: Arc::new(HashMap::new()),
                     rupd_ready: cfg.epoch >= 2,

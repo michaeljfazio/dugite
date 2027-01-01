@@ -72,7 +72,7 @@ struct PassedOn {
 struct Tally {
     until: DateTime<Utc>,
     votes: BTreeMap<u16, LeiosVote>,
-    total_stake: u64,
+    total_stake: u128,
     quorum: Rational,
     stake_for: HashMap<Hash32, u128>,
 }
@@ -109,7 +109,7 @@ impl Votes {
         let tally = votes.by_slot.entry(slot).or_insert_with(|| Tally {
             until,
             votes: BTreeMap::new(),
-            total_stake: seat.total_active_stake.0,
+            total_stake: seat.total_active_stake,
             quorum: committee.quorum.clone(),
             stake_for: HashMap::new(),
         });
@@ -296,7 +296,7 @@ mod tests {
         let seat = |(i, key): (usize, &VotingKey)| LeiosSeat {
             pool: Hash28::from_bytes([i as u8; 28]),
             stake: Lovelace(40 - 10 * i as u64),
-            total_active_stake: Lovelace(100),
+            total_active_stake: 100,
             public_key: Some(key.public_key().to_vec()),
         };
         let seats = Arc::new(keys.iter().enumerate().map(seat).collect());

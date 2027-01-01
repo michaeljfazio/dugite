@@ -58,7 +58,7 @@ impl Committee {
     }
 
     fn verify(&self, quorum: Rational, cert: &LeiosCert) -> Result<(), CertificateError> {
-        verify_certificate(&self.seats(), self.total(), &quorum, MESSAGE, cert)
+        verify_certificate(&self.seats(), self.total().into(), &quorum, MESSAGE, cert)
     }
 }
 
@@ -276,11 +276,12 @@ fn the_quorum_is_a_share_of_the_stake() {
         Err(CertificateError::InsufficientWeight { .. })
     ));
     // The comparison is exact: one lovelace of the whole supply, and terms near 2^64.
-    let whole = 45_000_000_000_000_000;
+    let whole = 45_000_000_000_000_000u64;
     committee.0[0].0 = whole / 4 * 3 - 1;
     let one = certificate(3, &[(0, 1)]);
-    let verify =
-        |quorum, seats: &[Seat<'_>]| verify_certificate(seats, whole, &quorum, MESSAGE, &one);
+    let verify = |quorum, seats: &[Seat<'_>]| {
+        verify_certificate(seats, whole.into(), &quorum, MESSAGE, &one)
+    };
     assert!(verify(quorum(3, 4), &committee.seats()).is_err());
     committee.0[0].0 += 1;
     assert_eq!(verify(quorum(3, 4), &committee.seats()), Ok(()));

@@ -181,6 +181,10 @@ async fn a_block_that_cannot_certify_has_transactions() {
 /// The quorum vouches for the transactions. Nobody asks again whether they are valid, and only an
 /// endorser block that does not decode is not certified (`applyEraEndorserBlock`,
 /// ouroboros-consensus 12.0.1 `Shelley/Leios.hs` L181-188).
+///
+/// Shown for an endorser block whose transaction spends what is not there: it is certified, and the
+/// block is adopted. What other invalid ones do to the ledger is in
+/// `dugite-ledger/tests/dijkstra_certified_endorser_block.rs`.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_quorum_says_is_not_judged_again() {
     // It spends what is not there.
@@ -364,7 +368,7 @@ async fn votes_certify_only_with_the_quorum() {
         let seat = dugite_ledger::state::LeiosSeat {
             pool: f.h.creds.pool_id,
             stake: dugite_primitives::value::Lovelace(40),
-            total_active_stake: dugite_primitives::value::Lovelace(100),
+            total_active_stake: 100,
             public_key: Some(leios::key_with_proof(&VOTER).0),
         };
         let signature = leios::sign(&leios::secret_of_seed(&VOTER), header.as_ref());

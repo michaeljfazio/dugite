@@ -21,6 +21,13 @@ impl Lovelace {
         self.0.checked_add(other.0).map(Lovelace)
     }
 
+    /// The sum as cardano-ledger has it in an account (`CompactForm Coin`, a `Word64`): past the
+    /// largest one it starts again at 0. Only an account with a balance that came from nothing
+    /// gets there.
+    pub fn wrapping_add(self, other: Self) -> Self {
+        Lovelace(self.0.wrapping_add(other.0))
+    }
+
     pub fn checked_sub(self, other: Self) -> Option<Self> {
         self.0.checked_sub(other.0).map(Lovelace)
     }
@@ -43,6 +50,49 @@ impl std::ops::Sub for Lovelace {
 impl std::ops::AddAssign for Lovelace {
     fn add_assign(&mut self, rhs: Self) {
         self.0 = self.0.saturating_add(rhs.0);
+    }
+}
+
+/// An amount in a pot of the ledger: the fees and the donations of an epoch.
+///
+/// cardano-ledger holds these as `Coin`, an `Integer`, and an account or an output as
+/// `CompactForm Coin`, a `Word64`, which is [`Lovelace`]. The difference shows only after an
+/// invalid transaction that was applied without validation: the collateral of one may return more
+/// than it spends, and the fees become negative.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub struct Pot(pub i128);
+
+impl Pot {
+    /// The amount as a [`Lovelace`], if it is one.
+    pub fn lovelace(self) -> Option<Lovelace> {
+        u64::try_from(self.0).ok().map(Lovelace)
+    }
+}
+
+impl From<Lovelace> for Pot {
+    fn from(amount: Lovelace) -> Self {
+        Pot(amount.0.into())
+    }
+}
+
+impl std::ops::AddAssign<Lovelace> for Pot {
+    fn add_assign(&mut self, amount: Lovelace) {
+        // 2^63 amounts fit.
+        self.0 += i128::from(amount.0);
+    }
+}
+
+impl PartialEq<Lovelace> for Pot {
+    fn eq(&self, amount: &Lovelace) -> bool {
+        self.0 == i128::from(amount.0)
+    }
+}
+
+impl std::fmt::Display for Pot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} lovelace", self.0)
     }
 }
 

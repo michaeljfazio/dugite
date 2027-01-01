@@ -1667,7 +1667,7 @@ fn elected_at(h: &Harness, block: &Block, stake: u64) -> bool {
     dugite_crypto::vrf::check_leader_value_full_rational(
         &dugite_consensus::slot_leader::vrf_leader_value(&block.header.vrf_result.output),
         stake,
-        stake + OTHER_STAKE,
+        (stake + OTHER_STAKE).into(),
         f_num,
         f_den,
     )

@@ -827,7 +827,7 @@ pub struct VotingStakePoolDistr {
     /// `NonZero Coin` upstream, so never 0. Not always the sum of
     /// `individual`: a distribution without active stake is seeded with 1 and
     /// the deposits are added on top.
-    pub total: u64,
+    pub total: u128,
 }
 
 impl Default for VotingStakePoolDistr {
@@ -1251,22 +1251,19 @@ impl StakeDistributionState {
         if coin == 0 {
             return;
         }
-        *self.stake_map.entry(cred).or_insert(Lovelace(0)) += Lovelace(coin);
+        // `Word64` arithmetic. Only outputs that came from nothing reach its end.
+        let stake = self.stake_map.entry(cred).or_insert(Lovelace(0));
+        stake.0 = stake.0.wrapping_add(coin);
+        if stake.0 == 0 {
+            self.stake_map.remove(&cred);
+        }
     }
 
-    /// Subtract a spent UTxO output's coin from a credential's instant stake.
-    ///
-    /// Same rule as [`Self::add_stake`]: the `Just old` arm of
-    /// `keepOrDeleteCompact` maps a zero result to `Nothing`, i.e. the entry is
-    /// DELETED rather than left at zero. A credential with no entry is left
-    /// alone (a consistent state never spends stake it never added).
+    /// Subtract `coin` from the instant stake of a credential, as a `Word64` where no entry is
+    /// 0. This moves a stake to one that is known; the rule for a spent output is
+    /// [`substates::CertSubState::spend_stake`].
     pub(crate) fn sub_stake(&mut self, cred: &Hash32, coin: u64) {
-        if let Some(stake) = self.stake_map.get_mut(cred) {
-            stake.0 = stake.0.saturating_sub(coin);
-            if stake.0 == 0 {
-                self.stake_map.remove(cred);
-            }
-        }
+        self.add_stake(*cred, coin.wrapping_neg());
     }
 }
 
@@ -1304,6 +1301,7 @@ pub(crate) fn pool_delegator_data<'a>(
     delegated_pools: impl Iterator<Item = &'a Hash28>,
     delegation_of: impl Fn(&Hash32) -> Option<&'a Hash28>,
     pool_params: &HashMap<Hash28, PoolRegistration>,
+    unusual: &substates::UnusualCerts,
 ) -> (HashMap<Hash28, u64>, HashMap<Hash28, Vec<Hash28>>) {
     let mut counts: HashMap<Hash28, u64> = HashMap::new();
     for pool_id in delegated_pools {
@@ -1311,12 +1309,32 @@ pub(crate) fn pool_delegator_data<'a>(
             *counts.entry(*pool_id).or_insert(0) += 1;
         }
     }
+    for (pool_id, _) in &unusual.not_listed {
+        match counts.get_mut(pool_id) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => {
+                counts.remove(pool_id);
+            }
+        }
+    }
+    for (pool_id, _) in &unusual.listed {
+        *counts.entry(*pool_id).or_insert(0) += 1;
+    }
+    let lists = |pool_id: &Hash28, owner: &Hash28| {
+        let account = owner.to_hash32_padded();
+        let delegates = delegation_of(&account) == Some(pool_id);
+        if !unusual.has_other_delegators() {
+            return delegates;
+        }
+        let entry = (*pool_id, account);
+        unusual.listed.contains(&entry) || (delegates && !unusual.not_listed.contains(&entry))
+    };
     let mut owners: HashMap<Hash28, Vec<Hash28>> = HashMap::new();
     for (pool_id, reg) in pool_params {
         let mut here: Vec<Hash28> = reg
             .owners
             .iter()
-            .filter(|o| delegation_of(&o.to_hash32_padded()) == Some(pool_id))
+            .filter(|owner| lists(pool_id, owner))
             .copied()
             .collect();
         if !here.is_empty() {
@@ -1346,7 +1364,7 @@ pub struct EpochSnapshots {
     /// Snapshot from two epochs ago ("go") — used for reward distribution
     pub go: Option<StakeSnapshot>,
     /// Fee pot for the next RUPD (Haskell's `ssFee`).
-    pub ss_fee: Lovelace,
+    pub ss_fee: dugite_primitives::value::Pot,
     /// Block production from the previous epoch (Haskell's `nesBprev`).
     ///
     /// At each NEWEPOCH boundary: `bprev = current epoch blocks`, then
@@ -1385,7 +1403,7 @@ impl Default for EpochSnapshots {
             mark: None,
             set: None,
             go: None,
-            ss_fee: Lovelace(0),
+            ss_fee: dugite_primitives::value::Pot(0),
             bprev_block_count: 0,
             bprev_blocks_by_pool: Arc::new(HashMap::new()),
             rupd_ready: false,
@@ -1403,7 +1421,7 @@ impl Default for EpochSnapshots {
 pub struct IssuerView {
     pub vrf_keyhash: Hash32,
     pub pool_stake: u64,
-    pub total_active_stake: u64,
+    pub total_active_stake: u128,
 }
 
 impl EpochSnapshots {
@@ -1452,8 +1470,16 @@ impl StakeSnapshot {
         Some(IssuerView {
             vrf_keyhash: reg.vrf_keyhash,
             pool_stake,
-            total_active_stake: self.pool_stake.values().map(|s| s.0).sum(),
+            total_active_stake: self.total_active_stake(),
         })
+    }
+
+    /// `ssTotalActiveStake`: the stake of all accounts that delegate to a pool.
+    pub fn total_active_stake(&self) -> u128 {
+        match &self.unusual {
+            Some(unusual) => unusual.total_active_stake,
+            None => self.pool_stake.values().map(|s| u128::from(s.0)).sum(),
+        }
     }
 
     /// The pools of this snapshot's `PoolDistr`: those registered when it was taken.
@@ -1504,11 +1530,9 @@ impl StakeSnapshot {
         let voting = committee.iter().filter(|seat| seat.public_key.is_some());
         let stake: u128 = voting.map(|seat| u128::from(seat.stake.0)).sum();
         // The weight of a seat is its share of the total, which counts as 1 if it is 0.
-        let total = committee
-            .first()
-            .map_or(0, |seat| seat.total_active_stake.0);
+        let total = committee.first().map_or(0, |seat| seat.total_active_stake);
         stake.saturating_mul(u128::from(threshold.denominator))
-            >= u128::from(total.max(1)).saturating_mul(u128::from(threshold.numerator))
+            >= total.max(1).saturating_mul(u128::from(threshold.numerator))
     }
 
     /// The pools with a seat, the largest first, and what each seat has.
@@ -1519,7 +1543,7 @@ impl StakeSnapshot {
         let mut candidates: Vec<_> = self.pool_distr().collect();
         candidates.sort_unstable_by_key(|(id, stake, _)| (std::cmp::Reverse(stake.0), **id));
         candidates.truncate(usize::from(self.leios_committee_size));
-        let total_active_stake = Lovelace(self.pool_stake.values().map(|s| s.0).sum());
+        let total_active_stake = self.total_active_stake();
         let seat = |(id, stake, pool): (&Hash28, Lovelace, &PoolRegistration)| LeiosSeat {
             pool: *id,
             stake,
@@ -1563,7 +1587,7 @@ pub struct StakeSnapshot {
     pub stake_distribution: Arc<HashMap<Hash32, Lovelace>>,
     /// Fee pot from the epoch this snapshot was captured (Haskell's _feeSS).
     /// Used by `calculate_rewards` (via the set snapshot) for RUPD deltaT1.
-    pub epoch_fees: Lovelace,
+    pub epoch_fees: dugite_primitives::value::Pot,
     /// Total blocks produced in the epoch this snapshot was captured.
     /// Used for eta = actual_blocks / expected_blocks in reward calculation.
     pub epoch_block_count: u64,
@@ -1590,9 +1614,24 @@ pub struct StakeSnapshot {
     /// `msLeiosMaxKeyAge`: for how many epochs after its registration a pool's BLS key counts.
     /// 0 before Dijkstra.
     pub leios_max_key_age: u32,
+    /// What does not follow from the rest as it does on every chain of valid transactions.
+    pub unusual: Option<UnusualStake>,
     /// What [`Self::leios_committee`] has computed.
     #[serde(skip)]
     pub committee: KeptCommittee,
+}
+
+/// The stake of a [`StakeSnapshot`] that was taken after an endorser block with invalid
+/// transactions was applied (`crate::eras::certified`).
+///
+/// The set of delegators that cardano-ledger keeps with each pool is then another one than the
+/// delegations of the accounts say, or a balance has wrapped. So the stakes of the pools do not
+/// add up to the total, and the owners that count for a pledge are those of
+/// [`StakeSnapshot::pool_self_delegated_owners`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnusualStake {
+    /// `ssTotalActiveStake`, which is an `Integer`.
+    pub total_active_stake: u128,
 }
 
 /// The committee of a [`StakeSnapshot`], once it was asked for. A copy of the snapshot has it too.
@@ -1653,13 +1692,14 @@ impl StakeSnapshot {
             pool_stake: HashMap::new(),
             pool_params: Arc::new(HashMap::new()),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: HashMap::new(),
             pool_self_delegated_owners: HashMap::new(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: KeptCommittee::default(),
         }
     }
@@ -1743,7 +1783,7 @@ pub struct LeiosSeat {
     pub pool: Hash28,
     /// `seatWeight` is `stake / total`, the pool's share of the active stake.
     pub stake: Lovelace,
-    pub total_active_stake: Lovelace,
+    pub total_active_stake: u128,
     /// The uncompressed public key, `None` for a pool that has none or whose key is too old:
     /// it has the seat all the same.
     pub public_key: Option<Vec<u8>>,
@@ -1963,8 +2003,8 @@ impl LedgerState {
             utxo: UtxoSubState {
                 utxo_set: UtxoSet::new(),
                 diff_seq: DiffSeq::new(),
-                epoch_fees: Lovelace(0),
-                pending_donations: Lovelace(0),
+                epoch_fees: dugite_primitives::value::Pot(0),
+                pending_donations: dugite_primitives::value::Pot(0),
             },
             certs: CertSubState {
                 delegations: ImblHashMap::new(),
@@ -1984,6 +2024,7 @@ impl LedgerState {
                 pending_mir_delta_reserves: 0,
                 pending_mir_delta_treasury: 0,
                 bls_key_hashes: Default::default(),
+                unusual: Default::default(),
             },
             gov: GovSubState {
                 governance: Arc::new(GovernanceState::default()),
@@ -2177,6 +2218,32 @@ impl LedgerState {
             pool_deposits.insert(*pool_id, pool.deposit);
         }
 
+        // `spsDelegators`, where the layout has it, against the accounts. They differ only on a
+        // chain that has certified an invalid endorser block.
+        let pools = &hs.new_epoch_state.cert_state.pstate.stake_pools;
+        if !pools.is_empty() && pools.values().all(|pool| pool.delegators.is_some()) {
+            let lists = |pool: &HaskellStakePoolState| pool.delegators.as_ref().map_or(0, Vec::len);
+            let listed: usize = pools.values().map(lists).sum();
+            let other = pools.iter().find_map(|(pool_id, pool)| {
+                let mut of_pool = pool.delegators.iter().flatten();
+                of_pool.find_map(|(tag, hash)| {
+                    let account = haskell_credential_to_hash32(*tag, hash);
+                    (delegations.get(&account) != Some(pool_id)).then_some((pool_id, hash))
+                })
+            });
+            if let Some((pool_id, account)) = other {
+                return Err(format!(
+                    "pool {pool_id} lists the delegator {account}, which does not delegate to it"
+                ));
+            }
+            if listed != delegations.len() {
+                return Err(format!(
+                    "the pools list {listed} delegators, and {} accounts delegate",
+                    delegations.len()
+                ));
+            }
+        }
+
         // ── Future pool params ───────────────────────────────────────────
         let mut future_pool_params = ImblHashMap::new();
         for (pool_id, pool) in &hs.new_epoch_state.cert_state.pstate.future_pool_params {
@@ -2275,7 +2342,7 @@ impl LedgerState {
         .map_err(|e| format!("mark snapshot: {e}"))?;
         mark_snapshot.leios_committee_size = wire.mark_leios_committee_size;
         mark_snapshot.leios_max_key_age = wire.mark_leios_max_key_age;
-        let mark_active_stake: u64 = mark_snapshot.pool_stake.values().map(|s| s.0).sum();
+        let mark_active_stake = mark_snapshot.total_active_stake();
         let mut set_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.set,
             EpochNo(hs.epoch.0.saturating_sub(1)),
@@ -2308,7 +2375,7 @@ impl LedgerState {
             mark: Some(mark_snapshot),
             set: Some(set_snapshot),
             go: Some(go_snapshot),
-            ss_fee: Lovelace(hs.new_epoch_state.snapshots.fee),
+            ss_fee: dugite_primitives::value::Pot::from(Lovelace(hs.new_epoch_state.snapshots.fee)),
             bprev_block_count,
             bprev_blocks_by_pool: Arc::new(bprev_blocks_by_pool),
             rupd_ready: true,
@@ -2631,8 +2698,10 @@ impl LedgerState {
             utxo: UtxoSubState {
                 utxo_set: UtxoSet::new(),
                 diff_seq: DiffSeq::new(),
-                epoch_fees: Lovelace(hs.new_epoch_state.fees),
-                pending_donations: Lovelace(hs.new_epoch_state.donation),
+                epoch_fees: dugite_primitives::value::Pot::from(Lovelace(hs.new_epoch_state.fees)),
+                pending_donations: dugite_primitives::value::Pot::from(Lovelace(
+                    hs.new_epoch_state.donation,
+                )),
             },
             certs: CertSubState {
                 // Convert std::HashMap (built above) → imbl::HashMap for CertSubState.
@@ -2680,6 +2749,8 @@ impl LedgerState {
                     .iter()
                     .copied()
                     .collect(),
+                // Checked above for the delegators of pools.
+                unusual: Default::default(),
             },
             gov: GovSubState {
                 governance: Arc::new(gov),
@@ -2879,6 +2950,7 @@ impl LedgerState {
             pending_retirements: c.pending_retirements.clone(),
             vrf_key_hashes: c.vrf_key_hashes.clone(),
             bls_key_hashes: c.bls_key_hashes.clone(),
+            unusual: c.unusual.clone(),
             reward_accounts: c.reward_accounts.clone(),
             stake_key_deposits: c.stake_key_deposits.clone(),
             pool_deposits: c.pool_deposits.clone(),
@@ -3680,20 +3752,20 @@ impl LedgerState {
         &self,
         slot: u64,
         pool_id: &dugite_primitives::hash::Hash28,
-    ) -> (u64, u64) {
+    ) -> (u64, u128) {
         match self
             .epochs
             .snapshots
             .issuer_snapshot(self.epoch.0, self.epoch_of_slot(slot))
         {
             Some(s) => {
-                let total: u64 = s.pool_stake.values().map(|stake| stake.0).sum();
+                let total = s.total_active_stake();
                 let pool = s.pool_stake.get(pool_id).map(|stake| stake.0).unwrap_or(0);
                 (pool, total)
             }
             None => {
                 let pool_stake = self.live_pool_stake();
-                let total: u64 = pool_stake.values().sum();
+                let total = pool_stake.values().copied().map(u128::from).sum();
                 let pool = pool_stake.get(pool_id).copied().unwrap_or(0);
                 (pool, total)
             }
@@ -3729,7 +3801,7 @@ impl LedgerState {
                 Some(IssuerView {
                     vrf_keyhash: reg.vrf_keyhash,
                     pool_stake: *pool_stake.get(pool_id)?,
-                    total_active_stake: pool_stake.values().sum(),
+                    total_active_stake: pool_stake.values().copied().map(u128::from).sum(),
                 })
             }
         }
@@ -4503,6 +4575,7 @@ impl LedgerState {
             self.certs.delegations.values(),
             |k| self.certs.delegations.get(k),
             &self.certs.pool_params,
+            &self.certs.unusual,
         );
         let snap = StakeSnapshot {
             epoch: self.epoch,
@@ -4512,11 +4585,12 @@ impl LedgerState {
             pool_stake,
             pool_params: Arc::clone(&self.certs.pool_params),
             stake_distribution: Arc::new(snapshot_stake),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -4910,8 +4984,8 @@ fn check_imported_leios_committee(
     }
     for (index, (ours, theirs)) in computed.iter().zip(imported).enumerate() {
         let (num, den) = theirs.weight;
-        let same_weight = u128::from(ours.stake.0) * u128::from(den)
-            == u128::from(num) * u128::from(ours.total_active_stake.0);
+        let same_weight =
+            u128::from(ours.stake.0) * u128::from(den) == u128::from(num) * ours.total_active_stake;
         if !same_weight || ours.public_key != theirs.public_key {
             return Err(format!(
                 "ssLeiosCommittee: seat {index} is not that of pool {}, which the set snapshot \
@@ -5015,6 +5089,7 @@ fn convert_stake_snapshot(
         delegations.values(),
         |k| delegations.get(k),
         &snapshot_pool_params,
+        &Default::default(),
     );
     for (pool_id, pool) in &snap.pool_params {
         let Some(n) = pool.num_delegators else {
@@ -5038,11 +5113,12 @@ fn convert_stake_snapshot(
         pool_stake,
         pool_params: Arc::new(snapshot_pool_params),
         stake_distribution: Arc::new(stake_distribution),
-        epoch_fees: Lovelace(0), // Not stored per-snapshot in Haskell
-        epoch_block_count: 0,    // Not stored per-snapshot in Haskell
+        epoch_fees: dugite_primitives::value::Pot(0), // Not stored per-snapshot in Haskell
+        epoch_block_count: 0,                         // Not stored per-snapshot in Haskell
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     })
 }

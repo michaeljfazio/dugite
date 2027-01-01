@@ -109,7 +109,7 @@ pub(crate) enum CannotLead {
 
 impl CannotLead {
     /// `None` for a pool with stake.
-    pub(crate) fn of(pool_stake: u64, total_active_stake: u64, registered: bool) -> Option<Self> {
+    pub(crate) fn of(pool_stake: u64, total_active_stake: u128, registered: bool) -> Option<Self> {
         if total_active_stake == 0 {
             Some(Self::NoStakeDistribution)
         } else if pool_stake > 0 {

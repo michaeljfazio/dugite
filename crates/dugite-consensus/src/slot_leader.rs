@@ -32,7 +32,7 @@ pub fn is_slot_leader(
 pub fn is_slot_leader_rational(
     vrf_output: &[u8],
     sigma_num: u64,
-    sigma_den: u64,
+    sigma_den: u128,
     f_num: u64,
     f_den: u64,
 ) -> bool {
@@ -182,7 +182,7 @@ pub fn compute_leader_schedule(
     epoch_start_slot: u64,
     epoch_length: u64,
     pool_stake: u64,
-    total_active_stake: u64,
+    total_active_stake: u128,
     f_num: u64,
     f_den: u64,
 ) -> Vec<LeaderSlot> {
@@ -1095,7 +1095,7 @@ mod tests {
         let epoch_len = 200u64;
         // sigma = 1/1, f = 1/20  (same rational values used by compute_leader_schedule)
         let sigma_num = 1u64;
-        let sigma_den = 1u64;
+        let sigma_den = 1u128;
         let f_num = 1u64;
         let f_den = 20u64;
 

@@ -954,7 +954,7 @@ impl LedgerState {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct PoolDistribution {
     pools: HashMap<Hash28, (Hash32, u64)>,
-    total_active_stake: u64,
+    total_active_stake: u128,
     /// `llvCommittee`, from the same snapshot. Empty before Dijkstra.
     leios_committee: Arc<Vec<LeiosSeat>>,
 }
@@ -970,7 +970,7 @@ impl PoolDistribution {
                     Some((*id, (registered.vrf_keyhash, stake.0)))
                 })
                 .collect(),
-            total_active_stake: snapshot.pool_stake.values().map(|s| s.0).sum(),
+            total_active_stake: snapshot.total_active_stake(),
             leios_committee: snapshot.leios_committee(),
         }
     }
@@ -984,7 +984,7 @@ impl PoolDistribution {
         // No snapshot yet, see `LedgerState::issuer_view_for_slot`.
         let stake = ledger.live_pool_stake();
         Self {
-            total_active_stake: stake.values().sum(),
+            total_active_stake: stake.values().copied().map(u128::from).sum(),
             leios_committee: Arc::default(),
             pools: stake
                 .into_iter()

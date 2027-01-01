@@ -10,7 +10,6 @@
 
 use super::LedgerState;
 use crate::ledger_seq::LedgerSeq;
-use crate::state::BlockValidationMode;
 use crate::utxo::{UtxoLookup, UtxoSet};
 use dugite_primitives::block::Point;
 use dugite_primitives::leios::EndorserBlock;
@@ -70,9 +69,8 @@ impl EndorsedState {
     pub fn of(ledger: &LedgerState, endorser_block: &EndorserBlock) -> Result<Self, String> {
         let mut state = ledger.clone_for_mempool();
         state.keep_outputs_named_by(endorser_block);
-        let diff = state.apply_endorser_block(endorser_block, BlockValidationMode::ApplyOnly)?;
+        let diff = state.apply_certified_endorser_block(endorser_block)?;
         state.utxo.utxo_set = UtxoSet::absent();
-        // What one transaction made and another one spent is in both lists.
         let made = diff
             .inserts
             .into_iter()

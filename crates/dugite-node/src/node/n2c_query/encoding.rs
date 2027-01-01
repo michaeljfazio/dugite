@@ -1312,22 +1312,26 @@ pub(crate) fn encode_protocol_params_cbor(
 pub(crate) fn encode_reduced_rational(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     num: u64,
-    den: u64,
+    den: impl Into<u128>,
 ) {
-    fn gcd(mut a: u64, mut b: u64) -> u64 {
-        while b != 0 {
-            let t = b;
-            b = a % b;
-            a = t;
-        }
-        a
-    }
+    let (num, den) = reduced(num, den.into());
+    enc.tag(minicbor::data::Tag::new(30)).ok();
+    enc.array(2).ok();
+    enc.u64(num).ok();
+    encode_coin(enc, den as i128);
+}
+
+/// `num % den` in lowest terms, and `0 % 1` without a denominator.
+pub(crate) fn reduced(num: u64, den: u128) -> (u64, u128) {
     if den == 0 {
-        encode_tagged_rational(enc, 0, 1);
-        return;
+        return (0, 1);
     }
-    let g = gcd(num, den).max(1);
-    encode_tagged_rational(enc, num / g, den / g);
+    let (mut a, mut b) = (u128::from(num), den);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    // The divisor is not above `num`, or `num` is 0 and it is `den`.
+    ((u128::from(num) / a) as u64, den / a)
 }
 
 pub(crate) fn encode_tagged_rational(
@@ -1471,7 +1475,7 @@ fn encode_leios_seats(enc: &mut minicbor::Encoder<&mut Vec<u8>>, seats: &[LeiosS
     let indefinite = open_variable_array(enc, seats.len());
     for seat in seats {
         enc.array(2).ok();
-        encode_reduced_rational(enc, seat.stake.0, seat.total_active_stake.0);
+        encode_reduced_rational(enc, seat.stake.0, seat.total_active_stake);
         encode_seat_key(enc, seat);
     }
     close_if_indefinite(enc, indefinite);
@@ -1489,7 +1493,7 @@ fn encode_leios_committee(
         enc.array(seats.len() as u64).ok();
         for seat in seats {
             enc.array(3).ok();
-            encode_reduced_rational(enc, seat.stake.0, seat.total_active_stake.0);
+            encode_reduced_rational(enc, seat.stake.0, seat.total_active_stake);
             encode_seat_key(enc, seat);
             enc.bytes(seat.pool.as_ref()).ok();
         }
@@ -1554,7 +1558,7 @@ fn encode_pool_id_u64_map(enc: &mut minicbor::Encoder<&mut Vec<u8>>, entries: &[
 fn encode_stake_distribution2(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     pools: &[crate::node::n2c_query::types::StakePoolSnapshot],
-    total_active_stake: u64,
+    total_active_stake: u128,
 ) {
     enc.array(2).ok();
     let included: Vec<_> = pools.iter().filter(|p| p.delegator_count > 0).collect();
@@ -1576,13 +1580,13 @@ fn encode_stake_distribution2(
             }
         },
     );
-    enc.u64(total_active_stake).ok();
+    encode_coin(enc, total_active_stake as i128);
 }
 
 fn encode_pool_distr2(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     pools: &[crate::node::n2c_query::types::PoolDistrEntry],
-    total_active_stake: u64,
+    total_active_stake: u128,
 ) {
     // SL.PoolDistr: array(2)[pool_map, total_active_stake]
     // Each pool entry: array(3)[stake_rational, compact_lovelace, vrf_hash]
@@ -1642,7 +1646,7 @@ fn encode_pool_distr2(
     // epoch) the whole reply is undecodable. This encoder clamped the ratio DENOMINATOR
     // on the line above and then wrote the unclamped value here. A real cardano-node
     // emits 1 here.
-    enc.u64(total_active_stake.max(1)).ok();
+    encode_coin(enc, total_active_stake.max(1) as i128);
 }
 
 // ─── Stake encoding ───────────────────────────────────────────────────────────
@@ -1718,9 +1722,9 @@ fn encode_stake_snapshots(
         },
     );
     // Totals (NonZero Coin — must be >= 1)
-    enc.u64(snapshots.total_mark_stake.max(1)).ok();
-    enc.u64(snapshots.total_set_stake.max(1)).ok();
-    enc.u64(snapshots.total_go_stake.max(1)).ok();
+    encode_coin(enc, snapshots.total_mark_stake.max(1) as i128);
+    encode_coin(enc, snapshots.total_set_stake.max(1) as i128);
+    encode_coin(enc, snapshots.total_go_stake.max(1) as i128);
 }
 
 /// `GetStakePools` reply: `Set (KeyHash StakePool)` through cardano-binary's
@@ -3201,6 +3205,25 @@ pub(crate) fn encode_non_myopic(
     enc.u64(nm.reward_pot).ok();
 }
 
+/// `EncCBOR Coin`: an `Integer`, with a sign. cborg writes one that no head can hold as a bignum
+/// (`encodeInteger`).
+fn encode_coin(enc: &mut minicbor::Encoder<&mut Vec<u8>>, coin: i128) {
+    match minicbor::data::Int::try_from(coin) {
+        Ok(coin) => {
+            enc.int(coin).ok();
+        }
+        Err(_) => {
+            let negative = coin < 0;
+            let magnitude = if negative { !coin } else { coin };
+            let bytes = magnitude.to_be_bytes();
+            let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
+            enc.tag(minicbor::data::Tag::new(if negative { 3 } else { 2 }))
+                .ok();
+            enc.bytes(&bytes[zeros..]).ok();
+        }
+    }
+}
+
 /// Encode `SnapShots` as cardano-node 12.0.1 writes it, in every era and for every version of
 /// the protocol: `array(4)[Mark, Set, Go, fee]` with each snapshot wrapped
 /// (cardano-ledger-core 12.0.1 `State/SnapShots.hs` L417-426, L489-497, L563-570):
@@ -3220,7 +3243,7 @@ pub(crate) fn encode_snapshots(
     mark: &SnapshotStakeData,
     set: &SnapshotStakeData,
     go: &SnapshotStakeData,
-    fee: u64,
+    fee: i128,
 ) {
     enc.array(4).ok();
     // MarkSnapShot
@@ -3236,7 +3259,7 @@ pub(crate) fn encode_snapshots(
     // GoSnapShot
     enc.array(1).ok();
     encode_snap_shot(enc, go);
-    enc.u64(fee).ok();
+    encode_coin(enc, fee);
 }
 
 pub(crate) fn encode_snap_shot(
@@ -3308,7 +3331,7 @@ fn encode_stake_pool_snap_shot(
 ) {
     enc.array(11).ok();
     enc.u64(pe.stake).ok();
-    encode_rational(enc, pe.ratio_num, pe.ratio_den);
+    encode_reduced_rational(enc, pe.ratio_num, pe.ratio_den);
     // spssSelfDelegatedOwners :: Set (KeyHash Staking) (`SnapShots.hs` L189, L286).
     // `EncCBOR (Set a) = encodeSet encCBOR` (`EncCBOR.hs` L321-322), which at
     // version >= 9 is tag 258 then `variableListLenEncoding`: a definite array up
@@ -3448,11 +3471,11 @@ fn encode_ledger_state(
     // ── [1] UTxOState = array(6)[utxosUtxo, utxosDeposited, utxosFees, utxosGovState, utxosInstantStake, utxosDonation] ──
     enc.array(6).ok();
     enc.map(0).ok(); // utxosUtxo — empty; matches the REAL cardano-node answer for these two debug queries (QFNoTables)
-    enc.u64(detail.deposited).ok(); // utxosDeposited
-    enc.u64(detail.fees).ok(); // utxosFees
+    encode_coin(enc, detail.deposited); // utxosDeposited
+    encode_coin(enc, detail.fees); // utxosFees
     encode_gov_state(enc, gov); // utxosGovState = ConwayGovState = array(7) — REAL data (#1027), shared with GetGovState (tag 24)
     encode_instant_stake(enc, &detail.instant_stake); // utxosInstantStake
-    enc.u64(detail.donation).ok(); // utxosDonation
+    encode_coin(enc, detail.donation); // utxosDonation
 
     // ── [2] lsLastEbAnnouncement, `StrictMaybe EbAnnouncement` (`State/Leios.hs` L152-158) ──
     match &detail.last_eb_announcement {
@@ -3844,7 +3867,7 @@ fn encode_debug_epoch_state(
     snap_mark: &SnapshotStakeData,
     snap_set: &SnapshotStakeData,
     snap_go: &SnapshotStakeData,
-    snap_fee: u64,
+    snap_fee: i128,
     gov: &crate::node::n2c_query::types::GovStateSnapshot,
     retiring: &[(Vec<u8>, u64)],
     dreps: &[crate::node::n2c_query::types::DRepSnapshot],
@@ -4161,7 +4184,7 @@ fn encode_pulsing_reward_update(
 
     // RewardSnapShot
     enc.array(8).ok();
-    enc.u64(p.fees).ok();
+    encode_coin(enc, p.fees);
     enc.array(2).ok();
     enc.u64(p.rew_prot_ver.0).ok();
     enc.u64(p.rew_prot_ver.1).ok();
@@ -4260,7 +4283,7 @@ fn encode_debug_new_epoch_state(
     snap_mark: &SnapshotStakeData,
     snap_set: &SnapshotStakeData,
     snap_go: &SnapshotStakeData,
-    snap_fee: u64,
+    snap_fee: i128,
     gov: &crate::node::n2c_query::types::GovStateSnapshot,
     retiring: &[(Vec<u8>, u64)],
     dreps: &[crate::node::n2c_query::types::DRepSnapshot],
@@ -5322,7 +5345,7 @@ mod tests {
             delta_treasury: delta_t1 as u64,
             // dugite's `compute_reward_update` convention: positive debits.
             delta_reserves: delta_r1 - delta_r2,
-            delta_fee: CompletedRewardUpdateSnapshot::wire_delta_fee(fees_ss),
+            delta_fee: CompletedRewardUpdateSnapshot::wire_delta_fee(fees_ss.into()),
             rs: vec![],
             non_myopic: NonMyopicSnapshot::default(),
         }));
@@ -6050,6 +6073,7 @@ mod tests {
             );
             let stake = d.u64().unwrap();
             let (ratio_num, ratio_den) = rational(d);
+            let ratio_den = ratio_den.into();
             assert_eq!(d.tag().unwrap().as_u64(), 258);
             let mut self_delegated_owners = Vec::new();
             for _ in 0..d.array().unwrap().unwrap() {
@@ -6095,7 +6119,7 @@ mod tests {
     /// `SnapShots`, read through its wrappers.
     fn read_snapshots(
         snapshots: &[u8],
-    ) -> ([crate::node::n2c_query::types::SnapshotStakeData; 3], u64) {
+    ) -> ([crate::node::n2c_query::types::SnapshotStakeData; 3], i128) {
         let mut d = Decoder::new(snapshots);
         assert_eq!(d.array().unwrap(), Some(4));
         assert_eq!(d.array().unwrap(), Some(3), "MarkSnapShot");
@@ -6107,7 +6131,7 @@ mod tests {
         assert_eq!(d.array().unwrap(), Some(0), "an empty LeiosCommittee");
         assert_eq!(d.array().unwrap(), Some(1), "GoSnapShot");
         let go = read_snap_shot(&mut d);
-        let fee = d.u64().unwrap();
+        let fee = d.u64().unwrap().into();
         ([mark, set, go], fee)
     }
 
@@ -11048,7 +11072,7 @@ mod pulsing_golden_tests {
         let stake = d.u64().unwrap();
         let (ratio_num, ratio_den) = {
             let (n, den) = rational(d);
-            (n as u64, den as u64)
+            (n as u64, den as u128)
         };
         assert_eq!(d.tag().unwrap().as_u64(), 258);
         let n = d.array().unwrap().unwrap();
@@ -11089,7 +11113,7 @@ mod pulsing_golden_tests {
         assert_eq!(d.u8().unwrap(), 0, "Pulsing is sum tag 0");
         // RewardSnapShot
         assert_eq!(d.array().unwrap(), Some(8));
-        let fees = d.u64().unwrap();
+        let fees = d.u64().unwrap().into();
         assert_eq!(d.array().unwrap(), Some(2));
         let rew_prot_ver = (d.u64().unwrap(), d.u64().unwrap());
         let rew_non_myopic = non_myopic(&mut d);
@@ -11337,7 +11361,7 @@ mod dijkstra_reply_tests {
         LeiosSeat {
             pool: Hash28::from_bytes([pool; 28]),
             stake: Lovelace(2),
-            total_active_stake: Lovelace(6),
+            total_active_stake: 6,
             public_key: key.map(|k| vec![k; 192]),
         }
     }

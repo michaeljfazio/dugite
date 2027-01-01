@@ -6,8 +6,8 @@
 //! the announcing block. Three callers do that:
 //!
 //! - Before a block that certifies it, `applyEndorserBlockNoValidation` (`Dijkstra/Block.hs`
-//!   L149-170). A quorum has judged the transactions, so they are applied as the endorser block
-//!   has them. Only the endorser block itself has to be the announced one.
+//!   L149-170). A quorum has judged the transactions, so none is refused, not even one that is
+//!   invalid ([`super::certified`]). Only the endorser block itself has to be the announced one.
 //! - Before a block of ours that certifies it, in the same way, on a copy of the state
 //!   ([`crate::state::ledger_view::EndorsedState`]).
 //! - Before a vote, with every check, on a copy of the state ([`BeforeVote`]).
@@ -19,6 +19,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::leios::{EndorserBlock, LeiosPoint};
 use dugite_primitives::protocol_params::ProtocolParameters;
+use dugite_primitives::transaction::TransactionInput;
 
 use super::conway::ConwayRules;
 use crate::plutus::{run_phase2_parallel_pooled_cancellable, PlutusError};
@@ -79,15 +80,40 @@ impl LedgerState {
         Ok(diff)
     }
 
-    /// Leave nothing in the UTxO set but the outputs that the transactions name, as far as they
-    /// are there before the first one. For a copy, whose set may be one that cannot change.
+    /// Apply an endorser block that the last block announces and a quorum has certified:
+    /// `applyEndorserBlockNoValidation`. What it changes in the UTxO set is returned.
+    ///
+    /// An error is about the endorser block itself and leaves the state as it was. Whatever the
+    /// transactions are, they have the effect that they have in cardano-node.
+    pub fn apply_certified_endorser_block(
+        &mut self,
+        endorser_block: &EndorserBlock,
+    ) -> Result<UtxoDiff, String> {
+        let Some(announced) = self.last_eb_announcement else {
+            return Err("EbWasNotAnnounced".into());
+        };
+        let params = &self.epochs.protocol_params;
+        check_references(params, &announced, endorser_block)?;
+        let diff = super::certified::apply(self, endorser_block);
+        if let Some(announced) = &mut self.last_eb_announcement {
+            announced.is_applied = true;
+        }
+        Ok(diff)
+    }
+
+    /// Leave nothing in the UTxO set but the outputs that the transactions name or make, as far as
+    /// they are there before the first one. For a copy, whose set may be one that cannot change.
     pub(crate) fn keep_outputs_named_by(&mut self, endorser_block: &EndorserBlock) {
         let mut outputs = UtxoSet::new();
         let transactions = endorser_block.transactions.iter();
-        for input in transactions.flat_map(|tx| tx.all_inputs()) {
+        let mut keep = |input: &TransactionInput| {
             if let Some(output) = self.utxo.utxo_set.lookup(input) {
                 outputs.insert(input.clone(), output);
             }
+        };
+        for tx in transactions {
+            tx.all_inputs().for_each(&mut keep);
+            super::certified::inputs_made_by(tx).for_each(|input| keep(&input));
         }
         self.utxo.utxo_set = outputs;
     }

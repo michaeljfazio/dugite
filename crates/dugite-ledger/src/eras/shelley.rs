@@ -409,12 +409,11 @@ impl EraRules for ShelleyRules {
         // Step 0: Flush pending treasury donations.
         if utxo.pending_donations.0 > 0 {
             let flushed = utxo.pending_donations;
-            epochs.treasury.0 = epochs
-                .treasury
-                .0
-                .checked_add(flushed.0)
+            epochs.treasury = flushed
+                .lovelace()
+                .and_then(|donated| epochs.treasury.checked_add(donated))
                 .expect("treasury overflow on pending-donations flush");
-            utxo.pending_donations = Lovelace(0);
+            utxo.pending_donations = dugite_primitives::value::Pot(0);
             debug!(
                 epoch = new_epoch.0,
                 donations_lovelace = flushed.0,
@@ -689,7 +688,7 @@ impl EraRules for ShelleyRules {
         // short fee pot for the NEXT reward update.
         if epochs.rupd_pulser_started {
             let drained = epochs.snapshots.ss_fee;
-            utxo.epoch_fees = Lovelace(utxo.epoch_fees.0.saturating_sub(drained.0));
+            utxo.epoch_fees.0 -= drained.0;
         }
 
         // MIR rule — Haskell NEWEPOCH ordering: applyRUpd → MIR → EPOCH(SNAP → POOLREAP
@@ -802,6 +801,7 @@ impl EraRules for ShelleyRules {
             certs.delegations.values(),
             |k| certs.delegations.get(k),
             &certs.pool_params,
+            &certs.unusual,
         );
         epochs.snapshots.mark = Some(StakeSnapshot {
             pool_num_delegators,
@@ -820,6 +820,7 @@ impl EraRules for ShelleyRules {
             epoch_blocks_by_pool: Arc::clone(&consensus.epoch_blocks_by_pool),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 
@@ -1182,7 +1183,7 @@ impl EraRules for ShelleyRules {
             // accumulates `tx.body.fee.0` (always 0 for decoded Byron txs),
             // so the two modes hold different `ss_fee` at the fork and
             // diverge forever.
-            utxo.epoch_fees = Lovelace(0);
+            utxo.epoch_fees = dugite_primitives::value::Pot(0);
             return Ok(());
         }
 
@@ -1449,8 +1450,8 @@ mod tests {
         UtxoSubState {
             utxo_set,
             diff_seq: DiffSeq::new(),
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
         }
     }
 
@@ -1475,6 +1476,7 @@ mod tests {
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
             bls_key_hashes: Default::default(),
+            unusual: Default::default(),
         }
     }
 
@@ -1849,7 +1851,7 @@ mod tests {
         let mut utxo = make_utxo_sub(vec![]);
         // Simulate ValidateAll's Byron path having accumulated real implicit
         // fees (inputs - outputs) over the Byron era.
-        utxo.epoch_fees = Lovelace(123_456_789);
+        utxo.epoch_fees = dugite_primitives::value::Pot(123_456_789);
         let mut certs = make_cert_sub();
         let mut gov = make_gov_sub();
         let mut epochs = make_epoch_sub();
@@ -1981,7 +1983,7 @@ mod tests {
         let mut epochs = make_epoch_sub();
         let mut consensus = make_consensus_sub();
 
-        utxo.epoch_fees = Lovelace(1_000_000);
+        utxo.epoch_fees = dugite_primitives::value::Pot(1_000_000);
         consensus.epoch_block_count = 100;
 
         let result = rules.process_epoch_transition(
@@ -2248,7 +2250,7 @@ mod tests {
         let mut epochs = make_epoch_sub();
         let mut consensus = make_consensus_sub();
 
-        utxo.pending_donations = Lovelace(5_000_000);
+        utxo.pending_donations = dugite_primitives::value::Pot(5_000_000);
         epochs.treasury = Lovelace(100_000_000);
 
         let result = rules.process_epoch_transition(
@@ -2391,13 +2393,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::clone(&certs.pool_params),
             stake_distribution: Arc::new(stake_dist),
-            epoch_fees: Lovelace(500_000_000), // 500 ADA fees
+            epoch_fees: dugite_primitives::value::Pot(500_000_000), // 500 ADA fees
             epoch_block_count: 100,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -2408,7 +2411,7 @@ mod tests {
         let mut blocks_by_pool = HashMap::new();
         blocks_by_pool.insert(pool_id, 50);
         epochs.snapshots.bprev_blocks_by_pool = Arc::new(blocks_by_pool);
-        epochs.snapshots.ss_fee = Lovelace(500_000_000);
+        epochs.snapshots.ss_fee = dugite_primitives::value::Pot(500_000_000);
 
         // Set reserves high enough for expansion.
         let initial_reserves = 10_000_000_000_000_000u64; // 10B ADA
@@ -2521,8 +2524,8 @@ mod tests {
         // F1: the fee pot MUST be non-zero and `ss_fee` non-zero, or the drain
         // is invisible — `saturating_sub` on a zero pot masks it, which is why
         // the sibling test could not have caught the ungated drain.
-        utxo.epoch_fees = Lovelace(7_777_777);
-        epochs.snapshots.ss_fee = Lovelace(5_555_555);
+        utxo.epoch_fees = dugite_primitives::value::Pot(7_777_777);
+        epochs.snapshots.ss_fee = dugite_primitives::value::Pot(5_555_555);
 
         let pool_id = Hash28::from_bytes([1u8; 28]);
         let owner_key = Hash28::from_bytes([2u8; 28]);
@@ -2569,13 +2572,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::clone(&certs.pool_params),
             stake_distribution: Arc::new(stake_dist),
-            epoch_fees: Lovelace(500_000_000), // 500 ADA fees
+            epoch_fees: dugite_primitives::value::Pot(500_000_000), // 500 ADA fees
             epoch_block_count: 100,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -2586,7 +2590,7 @@ mod tests {
         let mut blocks_by_pool = HashMap::new();
         blocks_by_pool.insert(pool_id, 50);
         epochs.snapshots.bprev_blocks_by_pool = Arc::new(blocks_by_pool);
-        epochs.snapshots.ss_fee = Lovelace(500_000_000);
+        epochs.snapshots.ss_fee = dugite_primitives::value::Pot(500_000_000);
 
         // Set reserves high enough for expansion.
         let initial_reserves = 10_000_000_000_000_000u64; // 10B ADA

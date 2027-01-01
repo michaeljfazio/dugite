@@ -728,7 +728,7 @@ mod tests {
                     bls_key: None,
                 },
             ],
-            total_active_stake,
+            total_active_stake: total_active_stake.into(),
             // `GetPoolDistr2` answers from the frozen `set` snapshot, not
             // from `stake_pools` (#964). The fixture mirrors the live pools so
             // the filter tests still read naturally, but through the field the
@@ -749,7 +749,7 @@ mod tests {
                     bls_key: None,
                 },
             ],
-            pool_distr_total_active_stake: total_active_stake,
+            pool_distr_total_active_stake: total_active_stake.into(),
             // Pool 1 carries a 100 ADA proposal deposit, so an answer taken from
             // `stake_pools` or `pool_distr` is visibly wrong.
             spo_voting_stake: vec![(vec![1u8; 28], 700_000_000), (vec![2u8; 28], 400_000_000)],

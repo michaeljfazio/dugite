@@ -381,8 +381,8 @@ mod tests {
         UtxoSubState {
             utxo_set: UtxoSet::new(),
             diff_seq: DiffSeq::new(),
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
         }
     }
     fn make_cert_sub() -> CertSubState {
@@ -406,6 +406,7 @@ mod tests {
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
             bls_key_hashes: Default::default(),
+            unusual: Default::default(),
         }
     }
     fn make_gov_sub() -> GovSubState {
@@ -534,7 +535,7 @@ mod tests {
         ctx.dijkstra_genesis = Some(&dijkstra_genesis);
 
         let mut utxo = make_utxo_sub();
-        utxo.pending_donations = Lovelace(123_456_789);
+        utxo.pending_donations = dugite_primitives::value::Pot(123_456_789);
         let mut certs = make_cert_sub();
         let mut gov = make_gov_sub();
         let mut consensus = make_consensus_sub();
@@ -978,7 +979,7 @@ mod tests {
         };
         let seats = |size| {
             let seat = |seat: crate::state::LeiosSeat| {
-                assert_eq!(seat.total_active_stake, Lovelace(180));
+                assert_eq!(seat.total_active_stake, 180);
                 (seat.pool, seat.stake.0, seat.public_key.map(|key| key[0]))
             };
             let committee = snapshot(size).leios_committee();
@@ -1098,7 +1099,7 @@ mod tests {
         let mut ctx = make_ctx(&params, &delegates, Some(&genesis));
         ctx.dijkstra_genesis = Some(&dijkstra_genesis);
         let mut utxo = make_utxo_sub();
-        utxo.pending_donations = Lovelace(42);
+        utxo.pending_donations = dugite_primitives::value::Pot(42);
         let mut certs = make_cert_sub();
         let mut gov = make_gov_sub();
         let mut consensus = make_consensus_sub();
@@ -1460,8 +1461,8 @@ mod tests {
             let mut utxo = UtxoSubState {
                 utxo_set,
                 diff_seq: DiffSeq::new(),
-                epoch_fees: Lovelace(0),
-                pending_donations: Lovelace(0),
+                epoch_fees: dugite_primitives::value::Pot(0),
+                pending_donations: dugite_primitives::value::Pot(0),
             };
             let mut certs = CertSubState {
                 delegations: imbl::HashMap::new(),
@@ -1483,6 +1484,7 @@ mod tests {
                 pending_mir_delta_reserves: 0,
                 pending_mir_delta_treasury: 0,
                 bls_key_hashes: Default::default(),
+                unusual: Default::default(),
             };
             let mut epochs = EpochSubState {
                 snapshots: crate::state::EpochSnapshots::default(),

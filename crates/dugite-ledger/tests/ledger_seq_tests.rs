@@ -48,13 +48,13 @@ fn fee_delta(slot: u64, hash_byte: u8, running_fees: u64, block_no: u64) -> Ledg
     let mut delta = LedgerDelta::new(SlotNo(slot), h(hash_byte), BlockNo(block_no));
     delta.block_fields = BlockFieldsDelta {
         fees_collected: Lovelace(1_000_000),
-        epoch_fees: Lovelace(running_fees),
+        epoch_fees: dugite_primitives::value::Pot::from(Lovelace(running_fees)),
         epoch_block_count: block_no,
         evolving_nonce: h(hash_byte),
         candidate_nonce: h(hash_byte),
         lab_nonce: h(hash_byte),
         pool_block_increment: None,
-        pending_donations: Lovelace(0),
+        pending_donations: dugite_primitives::value::Pot(0),
         era: Era::Conway,
         pending_avvm_return: 0,
         era_start: None,
@@ -348,7 +348,8 @@ fn checkpoint_reconstruction_consistent_with_sequential_at_every_index() {
             .state_at(SlotNo(i as u64), &h(i))
             .unwrap_or_else(|| panic!("slot {} should be in window", i));
         assert_eq!(
-            state.utxo.epoch_fees.0, expected_fees,
+            state.utxo.epoch_fees.0,
+            i128::from(expected_fees),
             "epoch_fees mismatch at slot {}",
             i
         );
@@ -411,7 +412,7 @@ fn delegation_register_and_deregister_reflected_in_tip_state() {
         credential_hash: cred,
         pool_id: pool,
     });
-    d1.block_fields.epoch_fees = Lovelace(1_000_000);
+    d1.block_fields.epoch_fees = dugite_primitives::value::Pot(1_000_000);
     d1.block_fields.epoch_block_count = 1;
     seq.push(d1);
 
@@ -428,7 +429,7 @@ fn delegation_register_and_deregister_reflected_in_tip_state() {
         credential_hash: cred,
         pointer: None,
     });
-    d2.block_fields.epoch_fees = Lovelace(2_000_000);
+    d2.block_fields.epoch_fees = dugite_primitives::value::Pot(2_000_000);
     d2.block_fields.epoch_block_count = 2;
     seq.push(d2);
 
@@ -837,7 +838,10 @@ fn large_window_k_432_maintains_correct_tip() {
     // After k+50 pushes, tip is the (k+50)th delta, epoch_fees = (k+50)*1_000_000.
     // But since delta.block_fields.epoch_fees IS the running total, the tip's
     // epoch_fees = running = (k+50) * 1_000_000.
-    assert_eq!(seq.tip_state().utxo.epoch_fees.0, (k + 50) * 1_000_000);
+    assert_eq!(
+        seq.tip_state().utxo.epoch_fees.0,
+        i128::from((k + 50) * 1_000_000)
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1000,13 +1004,13 @@ fn apply_block_with_inserts(
     delta.utxo_diff = diff;
     delta.block_fields = BlockFieldsDelta {
         fees_collected: Lovelace(0),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: block_no,
         evolving_nonce: h(hash_byte),
         candidate_nonce: h(hash_byte),
         lab_nonce: h(hash_byte),
         pool_block_increment: None,
-        pending_donations: Lovelace(0),
+        pending_donations: dugite_primitives::value::Pot(0),
         era: Era::Conway,
         pending_avvm_return: 0,
         era_start: None,

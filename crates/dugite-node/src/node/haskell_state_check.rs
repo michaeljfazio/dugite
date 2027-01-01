@@ -309,7 +309,7 @@ fn as_in_a_state_file(view: &mut LedgerStateSnapshot) {
         .into_iter()
         .flatten()
     {
-        snapshot.epoch_fees = dugite_primitives::value::Lovelace(0);
+        snapshot.epoch_fees = dugite_primitives::value::Pot(0);
         snapshot.epoch_block_count = 0;
         snapshot.epoch_blocks_by_pool.clear();
     }
@@ -547,7 +547,7 @@ fn check_wire_only(wire: &HaskellLedgerState, ledger: &LedgerState) -> usize {
         ("go", &nes.snapshots.go, &snapshots.go),
     ] {
         let Some(ours) = ours else { continue };
-        let total: u128 = ours.pool_stake.values().map(|s| u128::from(s.0)).sum();
+        let total = ours.total_active_stake();
         let mut wrong = Vec::new();
         for (id, pool) in &wire.pool_params {
             let Some((stake, (n, d))) = pool.stake else {
