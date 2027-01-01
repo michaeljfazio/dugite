@@ -403,7 +403,9 @@ async fn what_the_mempool_has_is_not_fetched() {
         transactions,
     } = fetched();
     let [mut first, _] = payments();
-    first.raw_cbor = Some(transactions[0].clone());
+    // As it comes to the mempool: without the flag that it has in a block.
+    first = dugite_serialization::with_validity(first, true);
+    assert_ne!(first.raw_cbor.as_ref(), Some(&transactions[0]), "control");
     let size = transactions[0].len();
     h.node.mempool.add_tx(first.hash, first, size).unwrap();
     let mut asked = Asked::for_a_body(&net, point, body.len() as u32);

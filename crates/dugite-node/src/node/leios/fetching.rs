@@ -9,6 +9,7 @@ use dugite_network::protocol::leios_fetch::client::ReplyHandler;
 use dugite_network::protocol::leios_fetch::Bitmap;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::leios::{EbReference, EndorserBlockLimits, LeiosPoint};
+use dugite_serialization::leios::endorsed_transaction;
 use dugite_storage::{EbStoreError, EndorserBlocks};
 use tracing::{debug, info, warn};
 
@@ -247,9 +248,9 @@ impl LeiosNet {
         let named: HashMap<Hash32, usize> = named.map(|(i, r)| (r.tx_hash, i)).collect();
         let pooled = self.mempool.snapshot().txs;
         let pooled = pooled.iter().filter_map(|tx| {
-            let bytes = tx.raw_cbor.as_ref()?;
-            let index = named.get(&blake2b_256(bytes))?;
-            Some((*index, bytes.clone()))
+            let bytes = endorsed_transaction(tx);
+            let index = named.get(&blake2b_256(&bytes))?;
+            Some((*index, bytes))
         });
         pooled.collect()
     }

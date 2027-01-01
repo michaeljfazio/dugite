@@ -14,11 +14,12 @@ use crate::decode::era_dijkstra::decode_endorsed_transaction;
 use crate::decode::header_fields::{read_fixed_bytes, read_header_hash32};
 use crate::decode::helpers::{read_hash32, read_word16, read_word32};
 use crate::decode::reader::Reader;
-use crate::encode::block::encode_block_certs;
+use crate::encode::block::{encode_block_certs, encode_dijkstra_transaction_in_block};
 use crate::error::SerializationError;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::blake2b_256;
 use dugite_primitives::leios::{EbReference, EndorserBlock, LeiosVote, MAX_ENDORSER_BLOCK_BYTES};
+use dugite_primitives::transaction::Transaction;
 
 pub fn encode_leios_vote(vote: &LeiosVote) -> Vec<u8> {
     let mut buf = encode_array_header(3);
@@ -57,6 +58,15 @@ pub fn encode_endorser_block(references: &[EbReference]) -> Vec<u8> {
         buf.extend(encode_bytes(reference.tx_hash.as_ref()));
         buf.extend(encode_uint(reference.size.into()));
     }
+    buf
+}
+
+/// The bytes of a transaction that an endorser block names: as a block has it, with its flag, and
+/// not as it came to the mempool (`originalBytes` of a `DijkstraTopTx`, which the decoder of a
+/// `MempoolTx` makes with `mkMemoizedEra`; cardano-ledger 12.0.1 `Dijkstra/Tx.hs` L247-266).
+pub fn endorsed_transaction(tx: &Transaction) -> Vec<u8> {
+    let mut buf = Vec::new();
+    encode_dijkstra_transaction_in_block(&mut buf, tx);
     buf
 }
 
