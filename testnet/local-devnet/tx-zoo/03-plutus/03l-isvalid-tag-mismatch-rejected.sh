@@ -63,7 +63,7 @@ REG_OUT=$((SCRIPT_AMT - FEE))
 # This is the IsValidTagMismatch attack pattern (#522):
 #   declared: is_valid=false  (--script-invalid)
 #   evaluated: is_valid=true  (always-true script passes Phase-2)
-cardano-cli conway transaction build-raw \
+"$ZOO_CLI_FLAGGED" conway transaction build-raw \
     --tx-in         "$SCRIPT_TXIN" \
     --tx-in-script-file "$SCRIPT" \
     --tx-in-inline-datum-present \
@@ -78,12 +78,16 @@ cardano-cli conway transaction build-raw \
     --script-invalid \
     --protocol-params-file "$PPARAMS" \
     --out-file      "$RAW" >/dev/null
-cardano-cli conway transaction sign \
+"$ZOO_CLI_FLAGGED" conway transaction sign \
     --testnet-magic "$LD_MAGIC" \
     --tx-body-file  "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --out-file      "$SIGNED" >/dev/null
 
+if [ "$LD_CLI_ERA" = dijkstra ]; then
+    zoo_expect_flag_refused "$NAME" "$SIGNED"
+    exit $?
+fi
 # The submission MUST be rejected by dugite (IsValidTagMismatch at admission).
 # zoo_submit returns non-zero when the node rejects the tx.
 if TXID=$(zoo_submit "$SIGNED" 2>/dev/null); then

@@ -17,7 +17,7 @@
 # crates/dugite-uplc/src/tx_info_populate.rs `check_v1_output_restrictions`:
 #   if !conway_or_later && !tx.body.reference_inputs.is_empty() { ... reject ... }
 # The pre-Conway `ReferenceInputsNotSupported`-class reject arm is DEAD CODE
-# on this devnet (Conway PV10) — documented here rather than exercised,
+# on this devnet (Conway and later) — documented here rather than exercised,
 # since there is no PV/era knob on this devnet to flip it back on.
 set -euo pipefail
 ZOO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

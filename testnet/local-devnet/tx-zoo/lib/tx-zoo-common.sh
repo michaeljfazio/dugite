@@ -547,6 +547,21 @@ zoo_record() {
         >> "$ZOO_RESULTS_CSV"
 }
 
+# zoo_run_case <script>: one case. It has to leave a row of its own: everything that judges a zoo
+# run counts rows, so a case that ends without one gets a FAIL row here, whatever its exit code.
+zoo_run_case() {
+    local name before after rc=0
+    name=$(basename "$1" .sh)
+    before=$(grep -cF ",$name," "$ZOO_RESULTS_CSV" 2>/dev/null || true)
+    "$1" 2>>"$ZOO_LOGS/$name.log" || rc=$?
+    after=$(grep -cF ",$name," "$ZOO_RESULTS_CSV" 2>/dev/null || true)
+    if [ "${after:-0}" -le "${before:-0}" ]; then
+        zoo_record "$name" FAIL "" "harness: no result: exit $rc without a row"
+        [ "$rc" -ne 0 ] || rc=1
+    fi
+    return "$rc"
+}
+
 # ---- Negative-test helpers ----
 # An answer of an earlier run must not pass for this one's, however the script ends.
 rm -f "$ZOO_LOGS/$(basename "$0" .sh).refusal.txt"
@@ -597,6 +612,53 @@ zoo_expect_failure() {
     zoo_fail "$desc: $why: ${out:0:400}"
     zoo_record "$name" FAIL "" "$why$note"
     return 1
+}
+
+# The name of a rule that has one name in Conway and another in Dijkstra: the one of the era the
+# devnet is in, so that an answer with the other era's name still fails.
+zoo_rule_of_era() { # <conway> <dijkstra>
+    if [ "$LD_CLI_ERA" = dijkstra ]; then echo "$2"; else echo "$1"; fi
+}
+
+# For a transaction that an older protocol version refused: $1=name $2=signed file $3=address of its
+# change. PASS only when the relay takes it and cardano-node has it in its ledger too: an acceptance
+# by dugite alone proves nothing, so without the soft pass of zoo_wait_all_observers.
+zoo_expect_accepted() {
+    local name="$1" signed="$2" addr="$3" txid pv
+    pv=$(jq -r '.protocolVersion.major // empty' "$(zoo_pparams_file)")
+    txid=$(zoo_submit "$signed") || { zoo_record "$name" FAIL "" "refused-at-pv$pv-must-be-accepted"; return 1; }
+    if zoo_wait_inclusion "$txid" 120 "$addr" \
+            && ZOO_SOCKET="$LD_CARDANO_BP_SOCK" zoo_wait_inclusion "$txid" 180 "$addr"; then
+        zoo_record "$name" PASS "$txid" "accepted-at-pv$pv by dugite and cardano-node"
+        return 0
+    fi
+    zoo_record "$name" FAIL "$txid" "not-included at pv$pv"
+    return 1
+}
+
+# A transaction marked phase-2 invalid cannot be submitted in Dijkstra: the mempool format has no such
+# mark, and the older format is decoded only with "true" in its place (cardano-ledger 12.0.1
+# Dijkstra/Tx.hs, decodeDijkstraTopTxInMempool: "Value `false` not allowed for `isPhase2Valid`").
+# `cardano-cli dijkstra` has no --script-invalid for that reason. So in Dijkstra the scripts that need
+# one build it with the Conway commands of the real cardano-cli ($ZOO_CLI_FLAGGED) and then call
+#   zoo_expect_flag_refused <name> <signed file>
+# which passes when both nodes refuse the bytes. Neither cli reads the file, so lib/submit-raw.py
+# sends it. A node that cannot decode a transaction closes the connection without an answer; any
+# answer means that the flag was read.
+ZOO_CLI_FLAGGED=cardano-cli
+[ "$LD_CLI_ERA" != dijkstra ] || ZOO_CLI_FLAGGED="$CARDANO_CLI_BIN"
+
+zoo_expect_flag_refused() {
+    local name="$1" signed="$2" sock out rc
+    for sock in "$ZOO_SOCKET" "$LD_CARDANO_BP_SOCK"; do
+        out=$(python3 "$ZOO_LIB/submit-raw.py" --socket "$sock" --magic "$LD_MAGIC" --era 7 --in "$signed") && rc=0 || rc=$?
+        if [ "$rc" -ne 1 ] || [ "$out" != "refused: the node closed the connection" ]; then
+            zoo_fail "$name: $sock did not refuse the flag: ${out:0:400}"
+            zoo_record "$name" FAIL "" "is_valid=false not refused by $sock: ${out:0:80}"
+            return 1
+        fi
+    done
+    zoo_record "$name" PASS "" "is_valid=false refused by both nodes at decoding"
 }
 
 # ---- Who refused? ----

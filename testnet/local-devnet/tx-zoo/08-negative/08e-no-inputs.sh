@@ -33,4 +33,5 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --out-file "$SIGNED"
 
 # The text of cardano-node 11.2.4 when no input is unspent.
-zoo_expect_failure "$NAME" "no-inputs submit" "$SIGNED" "All inputs are spent"
+WANT=$(zoo_rule_of_era "All inputs are spent" AllInputsAreSpent)
+zoo_expect_failure "$NAME" "no-inputs submit" "$SIGNED" "$WANT"

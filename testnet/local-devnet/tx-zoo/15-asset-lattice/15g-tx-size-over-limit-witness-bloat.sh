@@ -68,7 +68,7 @@ if grep -qiE 'MaxTxSizeUTxO|TxTooLarge|too large' <<<"$OUT"; then
     zoo_ok "$NAME: rejected with a size failure at ${SIZE}B"
     zoo_record "$NAME" PASS "" "rejected-MaxTxSizeUTxO-witness-bloat"
 else
-    got=$(echo "$OUT" | grep -m1 -oE '\(Conway[A-Za-z]*Failure[^)]*' | cut -c1-110)
+    got=$(echo "$OUT" | grep -m1 -oE '\(Conway[A-Za-z]*Failure[^)]*' | cut -c1-110 || true)
     zoo_fail "$NAME: rejected, but as '${got:-unknown}' not a size failure"
     zoo_record "$NAME" FAIL "" "rejected-wrong-reason-want-MaxTxSizeUTxO"; exit 1
 fi

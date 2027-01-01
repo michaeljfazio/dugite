@@ -115,7 +115,7 @@ fi
 
 # Rejected, but for a different reason than Haskell gives. That is a P2
 # reject-reason divergence, and saying so beats calling it a pass.
-REASON=$(echo "$OUT" | grep -oE '\(Conway[A-Za-z]*Failure[^)]*' | head -1 | cut -c1-120)
+REASON=$(echo "$OUT" | grep -oE '\(Conway[A-Za-z]*Failure[^)]*' | head -1 | cut -c1-120 || true)
 zoo_fail "rejected, but not as MissingScriptWitnessesUTXOW: ${REASON:-$(echo "$OUT" | head -1 | cut -c1-120)}"
 zoo_record "$NAME" FAIL "" "rejected-wrong-reason"
 exit 1

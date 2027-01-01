@@ -659,8 +659,8 @@ def main(argv=None):
     p_sign.add_argument(
         "--type",
         dest="env_type",
-        default="Tx ConwayEra",
-        help="text-envelope type written to --out (default: Tx ConwayEra)",
+        default="Tx %sEra" % ("Dijkstra" if os.environ.get("LD_CLI_ERA") == "dijkstra" else "Conway"),
+        help="text-envelope type written to --out (default: of the era the devnet is in)",
     )
 
     args = ap.parse_args(argv)
