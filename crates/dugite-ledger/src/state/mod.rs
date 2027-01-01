@@ -182,9 +182,10 @@ pub struct LedgerState {
     /// (Haskell `shelleyAfterVoting`, `Shelley/Ledger/Ledger.hs` L299-310). A hard
     /// fork by protocol version is known once there are k of them.
     ///
-    /// `None` is not 0: the number is unknown, in a state imported without it. A 0
-    /// there would refuse the first block of the next hard fork. It is known again
-    /// from the next epoch on.
+    /// `None` is not 0: the number is unknown. A 0 there would refuse the first block
+    /// of the next hard fork. It is known again from the next epoch on. This is only a
+    /// safeguard: genesis sets the count, an import takes it from Haskell's state, and a
+    /// snapshot of a version without it is refused.
     pub blocks_after_voting: Option<u32>,
     /// The endorser block that the last block announces (`lsLastEbAnnouncement`, cardano-ledger
     /// 12.0.1). `None` before Dijkstra.
@@ -282,8 +283,8 @@ pub struct LedgerState {
     /// rollback gets exactly the configuration the node started with.
     pub genesis_config: Option<Arc<genesis_config::GenesisConfig>>,
     /// One-shot phase-2 time-translation horizon for the NEXT `apply_block`
-    /// call (#733 corrections 5/6): the conservative apply-time horizon
-    /// (`EraHistory::phase2_apply_horizon_slot`) computed by the async
+    /// call (#733 corrections 5/6): the horizon
+    /// (`EraHistory::forecast_horizon`) computed by the async
     /// caller at the PRE-block ledger tip, set under the same write lock as
     /// the apply (deterministic — never resolved via `try_read` inside
     /// apply). Consumed (`take()`) by `apply_block`. `None` ⇒ the
@@ -3257,6 +3258,24 @@ impl LedgerState {
             return Vec::new();
         }
         self.forks_until(u64::MAX).collect()
+    }
+
+    /// What this ledger knows of hard forks around a block at `slot`: the epoch of the last one
+    /// that the tick to it takes, and the epoch of the next one. How far ahead the time of a slot
+    /// is known depends on both (`EraHistory::forecast_horizon`), and Haskell asks for them in
+    /// this way: `applyChainTickLedgerResult` (ouroboros-consensus 12.0.1
+    /// `HardFork/Combinator/Ledger.hs` L159-205) gives the block
+    /// `mostRecentTransitionInfo cfg extended`, where `extended` is the state after
+    /// `extendToSlot`, and before the epoch's own rules.
+    ///
+    /// As a safeguard, a voted fork is taken to be known where the blocks after the voting
+    /// deadline are not counted ([`Self::blocks_after_voting`]): to refuse a valid block would
+    /// cut the node off. No state is without the count today.
+    pub fn forks_around(&self, slot: u64) -> (Option<u64>, Option<u64>) {
+        let epoch = self.epoch_of_slot(slot);
+        let (started, next): (Vec<_>, Vec<_>) =
+            (self.known_forks().into_iter().map(|(_, at)| at)).partition(|at| *at <= epoch);
+        (started.last().copied(), next.first().copied())
     }
 
     /// The era the ledger will be in after the NEXT epoch tick, see

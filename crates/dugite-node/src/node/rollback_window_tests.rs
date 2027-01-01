@@ -120,9 +120,17 @@ pub(super) async fn restart(
     h: Harness,
     storage: &dugite_storage::StorageConfig,
 ) -> (Harness, bool) {
+    restart_with(h, |dir| build_node(dir, storage.clone())).await
+}
+
+/// As [`restart`], with the node that `build` makes.
+pub(super) async fn restart_with(
+    h: Harness,
+    build: impl FnOnce(&std::path::Path) -> super::Node,
+) -> (Harness, bool) {
     let crash = crash_image(h).await;
     list_snaps(crash.path(), "at restart");
-    let node = build_node(crash.path(), storage.clone());
+    let node = build(crash.path());
     let (tx, rx) = mpsc::channel(16);
     let (peer_tx, peer_rx) = mpsc::channel(16);
     let mut h = Harness {

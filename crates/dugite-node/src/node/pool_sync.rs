@@ -47,7 +47,7 @@ use tokio::sync::{watch, RwLock};
 use tracing::{debug, info};
 
 use super::forge_snapshot::{
-    mempool_params, mempool_slot, with_horizon, CheckedAgain, JudgeBy, JudgedPool,
+    horizon_at, mempool_params, mempool_slot, CheckedAgain, JudgeBy, JudgedPool,
 };
 use super::linked_task::{joined, LinkedTasks};
 use super::local_state::ForkSwitch;
@@ -301,7 +301,10 @@ impl PoolSync {
             let eras = self.era_history.blocking_read();
             let by = JudgeBy {
                 slot,
-                slot_config: with_horizon(live.slot_config, &eras, &live.tip.point),
+                slot_config: dugite_ledger::plutus::SlotConfig {
+                    safe_zone_horizon_slot: horizon_at(&eras, &live, slot),
+                    ..live.slot_config
+                },
                 era: eras.current_era(),
                 rerun_phase2,
                 evict: evict.iter().copied().collect(),

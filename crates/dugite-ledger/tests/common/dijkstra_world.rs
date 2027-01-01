@@ -4,15 +4,21 @@
 
 use dugite_crypto::keys::PaymentSigningKey;
 use dugite_crypto::leios::hash_public_key;
+use dugite_ledger::eras::endorser_block::{BeforeVote, NotValid};
 use dugite_ledger::state::{
-    BlockValidationMode, LedgerError, LedgerState, PoolRegistration, RegisteredBlsKey,
+    BlockValidationMode, EbAnnouncement, LedgerError, LedgerState, PoolRegistration,
+    RegisteredBlsKey,
 };
 use dugite_ledger::validation::validate_transaction_with_context;
 use dugite_primitives::address::{Address, EnterpriseAddress, PointerAddress};
-use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
+use dugite_primitives::block::{
+    Block, BlockHeader, EbReferencesAnnouncement, OperationalCert, Point, ProtocolVersion,
+    VrfOutput,
+};
 use dugite_primitives::credentials::{Credential, Pointer};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, blake2b_224_tagged, Hash28, Hash32};
+use dugite_primitives::leios::EndorserBlock;
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
@@ -501,6 +507,31 @@ impl World {
     pub fn clone_of_ledger_applies(&self, mode: BlockValidationMode) -> Result<(), LedgerError> {
         let block = block_of(vec![self.tx.clone()]);
         self.ledger.clone().apply_block(&block, mode).map(|_| ())
+    }
+
+    /// The transaction is judged as the only one of an endorser block, before a vote on it.
+    /// `horizon` is the first slot without a known time.
+    pub fn before_a_vote(&self, horizon: Option<u64>) -> Result<(), NotValid> {
+        let (slot, hash) = (SlotNo(1), Hash32::from_bytes([1; 32]));
+        let endorser_block = EndorserBlock {
+            hash: Hash32::from_bytes([0xeb; 32]),
+            size: 40,
+            transactions_size: 600,
+            transactions: vec![self.tx.clone()],
+        };
+        let mut ledger = self.ledger.clone_for_mempool();
+        ledger.tip.point = Point::Specific(slot, hash);
+        ledger.last_eb_announcement = Some(EbAnnouncement {
+            announcement: EbReferencesAnnouncement {
+                hash: endorser_block.hash,
+                size: endorser_block.size,
+            },
+            issuer: key_hash(OPERATOR),
+            slot,
+            header_hash: hash,
+            is_applied: false,
+        });
+        BeforeVote(ledger).validate(&endorser_block, horizon, &|| false)
     }
 
     /// What STAKER's account holds.

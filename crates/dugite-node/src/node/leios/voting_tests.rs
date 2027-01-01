@@ -10,7 +10,7 @@ use tracing::instrument::WithSubscriber;
 
 use super::*;
 use crate::leios_headers::Election;
-use crate::node::era_tag_tests::pool_credentials;
+use crate::node::era_tag_tests::{pool_credentials, EPOCH_LENGTH};
 use crate::node::forge_clock_tests::Capture;
 use crate::node::forging_control::ForgingControl;
 use crate::node::leios::voting::{make_ready, NotVoted, Voter};
@@ -497,4 +497,34 @@ async fn a_block_that_is_being_applied_does_not_hold_a_vote_up() {
     drop(applying);
     v.shown().await;
     v.running().await;
+}
+
+/// A transaction that runs a script may not reach past the time that is known from our tip
+/// (`validateEndorserBlock`, ouroboros-consensus 12.0.1 `Shelley/Ledger/Ledger.hs` L335-412, with
+/// the `epochInfoLedger` of the state after the announcing block): the first epoch boundary at or
+/// after the safe zone, `3k/f` slots after the tip. This one is invalid for its input too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vote_looks_as_far_ahead_as_its_tip_allows() {
+    let v = Voting::new(VOTER).await;
+    let slot = v.slot_ago(10).await;
+    let safe_zone = v.h.node.ledger_state.read().await.stability_window_3kf;
+    assert_eq!(safe_zone, 240, "3 * 40 / 0.5");
+    let horizon = (slot.0 + 1 + safe_zone).next_multiple_of(EPOCH_LENGTH);
+    for (i, (before, is_past)) in [(horizon - 1, false), (horizon, true)].iter().enumerate() {
+        let header = Hash32::from_bytes([i as u8 + 1; 32]);
+        let of = Announced::RunsV4(*before);
+        let slot = SlotNo(slot.0 + i as u64);
+        assert!(
+            slot.0 + 1 + safe_zone <= horizon,
+            "control: the same horizon"
+        );
+        v.accepted(slot, header, of, IN_TIME).await;
+        v.tip(slot, header, of).await;
+        v.stored(slot, of);
+        let Err(NotVoted::Invalid(why)) = v.ready(slot, header, of).await else {
+            panic!("its input does not exist");
+        };
+        assert!(why.contains("BadInputsUTxO"), "{why}");
+        assert_eq!(why.contains("OutsideForecast"), *is_past, "{before}: {why}");
+    }
 }

@@ -916,3 +916,31 @@ fn the_conway_genesis_survives_a_snapshot_rollback_into_the_hard_fork() {
         "the hard fork after the rollback seeds the genesis constitution"
     );
 }
+
+/// The forks around a slot are those of the state after `extendToSlot` (`HardFork/Combinator/
+/// State.hs`): the ones that the tick takes are over, and only a trigger can tell of another one,
+/// since no block has followed the voting deadline of the new era's epoch.
+#[test]
+fn the_forks_around_a_slot_are_those_of_the_ticked_state() {
+    let in_epoch = |epoch: u64| epoch * EPOCH + 100;
+    let mut ls = ledger_at(Era::Babbage, 8);
+    for epoch in 0..3 {
+        assert_eq!(ls.forks_around(in_epoch(epoch)), (None, None));
+    }
+    schedule_pv(&mut ls, 9);
+    assert_eq!(ls.forks_around(in_epoch(0)), (None, Some(1)));
+    assert_eq!(ls.forks_around(EPOCH - 1), (None, Some(1)));
+    assert_eq!(ls.forks_around(EPOCH), (Some(1), None));
+    assert_eq!(ls.forks_around(in_epoch(2)), (Some(1), None));
+
+    ls.hard_fork_triggers.insert(Era::Dijkstra, 3);
+    assert_eq!(ls.forks_around(in_epoch(0)), (None, Some(1)));
+    assert_eq!(ls.forks_around(in_epoch(1)), (Some(1), Some(3)));
+    assert_eq!(ls.forks_around(in_epoch(3)), (Some(3), None));
+
+    let k = ls.security_param as u32;
+    for (count, known) in [(Some(k - 1), None), (Some(k), Some(1)), (None, Some(1))] {
+        ls.blocks_after_voting = count;
+        assert_eq!(ls.forks_around(in_epoch(0)), (None, known), "{count:?}");
+    }
+}

@@ -250,7 +250,7 @@ async fn the_horizon_is_counted_from_the_tip_and_not_from_the_mempools_slot() {
         let history = f.validator.era_history.read().await;
         let horizon = |tip| {
             history
-                .safe_zone_horizon_slot(SlotNo(tip))
+                .forecast_horizon(Some(SlotNo(tip)), None, None)
                 .expect("bounded")
         };
         let boundary = horizon(500_000);
@@ -271,5 +271,60 @@ async fn the_horizon_is_counted_from_the_tip_and_not_from_the_mempools_slot() {
         let shown = format!("{verdict:?}");
         assert_eq!(verdict.is_ok(), taken, "tip {tip}, ttl {ttl}: {shown}");
         assert_eq!(shown.contains("PastHorizon"), !taken, "{shown}");
+    }
+}
+
+/// A hard fork that is known has the horizon at the end of the new era's first epoch, for the
+/// mempool as for a block. Before it is known, the same tip has the horizon an epoch earlier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_known_hard_fork_lets_a_submitted_tx_reach_further() {
+    use dugite_ledger::state::FuturePParams;
+    let p = params();
+    let f = fixture(ledger_with_funds(1, 0, 0, &p));
+    let shape = Shape {
+        fee: 2_000_000,
+        ex_units: Some(ExUnits {
+            mem: 100_000,
+            steps: 100_000_000,
+        }),
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    // The first slot of an epoch: its safe zone ends before the next one.
+    let (epoch, tip, [next, after]) = {
+        let history = f.validator.era_history.read().await;
+        let (epoch, _) = history.slot_to_epoch(SlotNo(500_000)).unwrap();
+        let start = |n| {
+            let epoch = dugite_primitives::time::EpochNo(epoch.0 + n);
+            history.epoch_first_slot(epoch).unwrap().0
+        };
+        (epoch, start(0), [start(1), start(2)])
+    };
+    {
+        let mut ls = f.validator.ledger.write().await;
+        ls.set_shelley_transition(0, 21_600, 2);
+        ls.epoch = epoch;
+        assert_eq!(ls.epoch_of_slot(tip + 1), epoch.0);
+        ls.tip.point = point((tip, Hash32::from_bytes([1; 32])));
+        let mut pp = p.clone();
+        pp.protocol_version_major = 12;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::DefinitePParamsUpdate(Box::new(pp));
+    }
+    for (is_certain, horizon) in [(false, next), (true, after)] {
+        {
+            let mut ls = f.validator.ledger.write().await;
+            let k = ls.security_param as u32;
+            ls.blocks_after_voting = Some(if is_certain { k } else { k - 1 });
+            assert_eq!(ls.known_hard_fork().is_some(), is_certain);
+        }
+        for (ttl, taken) in [(horizon - 1, true), (horizon, false)] {
+            let verdict = f
+                .validator
+                .validate_tx(CONWAY, &tx_bytes_until(0, shape, &p, ttl));
+            let shown = format!("{verdict:?}");
+            assert_eq!(verdict.is_ok(), taken, "certain: {is_certain}, {shown}");
+            assert_eq!(shown.contains("PastHorizon"), !taken, "{shown}");
+        }
     }
 }

@@ -43,7 +43,7 @@ use tracing::{debug, error, info};
 use super::connection_lifecycle::FetchedBlock;
 use super::forge_check::{BuiltOn, Elected, ForgeContext, ForgeMode, LeadershipChecks};
 use super::forge_clock::SlotSignal;
-use super::forge_snapshot::{forge_snapshot, select_time, with_horizon, SELECT_FOR};
+use super::forge_snapshot::{forge_snapshot, horizon_at, select_time, SELECT_FOR};
 use super::forging_control::{ForgingControl, ForgingSession};
 use super::pool_sync::PoolSync;
 
@@ -168,11 +168,12 @@ impl Forger {
     ) -> Option<Vec<Transaction>> {
         let mut base = on.view()?;
         let ledger = base.state();
-        // Keyed on the tip of the state built on, as the post-block sweep keys it on the
-        // block it applied.
-        let slot_config = {
+        // That of the state built on, as it is before the change to the epoch of `slot`
+        // (`horizon_at`).
+        let mut slot_config = ledger.slot_config;
+        slot_config.safe_zone_horizon_slot = {
             let eras = self.era_history.read().await;
-            with_horizon(ledger.slot_config, &eras, &ledger.tip.point)
+            horizon_at(&eras, ledger, slot.0)
         };
         let (basis, leaving): (Option<Phase2Basis>, HashSet<TransactionHash>) =
             self.pool_sync.for_a_block();

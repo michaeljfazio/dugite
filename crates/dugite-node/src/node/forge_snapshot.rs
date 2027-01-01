@@ -168,7 +168,7 @@ pub(super) struct JudgedPool<'a> {
 pub(super) struct JudgeBy {
     /// [`mempool_slot`].
     pub(super) slot: u64,
-    /// [`with_horizon`].
+    /// With the horizon, [`horizon_at`] the slot.
     pub(super) slot_config: dugite_ledger::plutus::SlotConfig,
     /// The era that the pooled txs are to be of. The era history's: it can be ahead of a ledger
     /// that was rolled back over a hard fork, and no tx is read back into an old era.
@@ -429,7 +429,7 @@ fn read_in_new_era(
 /// Every judgement of a submitted or pooled tx uses it: admission, the sweep after a block, the
 /// re-decode after a hard fork and the pass after a rollback. If one of them used another slot,
 /// a tx would be admitted and swept at once, or refused and yet kept. The safe-zone horizon is
-/// NOT anchored here but at the tip: [`with_horizon`].
+/// NOT anchored here but at the tip: [`horizon_at`].
 pub(crate) fn mempool_slot(tip: &dugite_primitives::block::Point) -> SlotNo {
     match tip.slot() {
         Some(slot) if !tip.denotes_origin() => SlotNo(slot.0.saturating_add(1)),
@@ -475,22 +475,18 @@ pub(crate) fn mempool_params(
     )
 }
 
-/// `config` with the safe-zone horizon of a ledger whose tip is `tip`: a script tx with a
-/// validity bound at or past it is refused (`TimeTranslationPastHorizon`).
+/// How far ahead the time of a slot is known to a block at `slot`, or to a transaction judged
+/// there, on top of `ledger`: a script transaction with a validity bound at or past it is refused
+/// (`TimeTranslationPastHorizon`).
 ///
-/// It takes the tip, not a slot, so that [`mempool_slot`] cannot be passed for it:
-/// `safe_zone_horizon_slot` itself goes to the next slot, and one more would move the horizon
-/// by a whole epoch when the safe zone ends exactly at a boundary.
-pub(crate) fn with_horizon(
-    mut config: dugite_ledger::plutus::SlotConfig,
+/// It is counted from the tip and not from `slot`, which only says what hard forks there are.
+pub(crate) fn horizon_at(
     history: &dugite_consensus::EraHistory,
-    tip: &dugite_primitives::block::Point,
-) -> dugite_ledger::plutus::SlotConfig {
-    let tip_slot = tip.slot().unwrap_or(SlotNo(0));
-    if let Some(horizon) = history.safe_zone_horizon_slot(tip_slot) {
-        config.safe_zone_horizon_slot = Some(horizon);
-    }
-    config
+    ledger: &LedgerState,
+    slot: u64,
+) -> Option<u64> {
+    let (started, next) = ledger.forks_around(slot);
+    history.forecast_horizon(ledger.tip.point.slot(), started, next)
 }
 
 #[derive(Debug)]

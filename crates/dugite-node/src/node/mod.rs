@@ -10183,9 +10183,11 @@ impl Node {
                                     if matches!(validation_mode, BlockValidationMode::ValidateAll)
                                         && fork_block.era >= dugite_primitives::era::Era::Babbage
                                     {
-                                        let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                                        self.era_history.read().await.phase2_apply_horizon_slot(
-                                            dugite_primitives::time::SlotNo(pre_tip),
+                                        let history = self.era_history.read().await;
+                                        forge_snapshot::horizon_at(
+                                            &history,
+                                            &ls,
+                                            fork_block.slot().0,
                                         )
                                     } else {
                                         None
@@ -11264,15 +11266,12 @@ impl Node {
             let mut ls = self.ledger_state.write().await;
             self.ensure_failed_apply_is_undoable(&ls).await;
             // #733: per-block apply horizon snapshot at the pre-block
-            // ledger tip (one-shot, conservative — sound across HF windows).
+            // ledger tip (one-shot).
             ls.phase2_apply_horizon = if matches!(validation_mode, BlockValidationMode::ValidateAll)
                 && block.era >= dugite_primitives::era::Era::Babbage
             {
-                let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                self.era_history
-                    .read()
-                    .await
-                    .phase2_apply_horizon_slot(dugite_primitives::time::SlotNo(pre_tip))
+                let history = self.era_history.read().await;
+                forge_snapshot::horizon_at(&history, &ls, block.slot().0)
             } else {
                 None
             };
@@ -14991,6 +14990,10 @@ mod fetch_test_net;
 mod fetched_block_check_tests;
 #[cfg(test)]
 mod forecast_gap_tests;
+#[cfg(test)]
+mod forecast_horizon_replay_tests;
+#[cfg(test)]
+mod forecast_horizon_tests;
 #[cfg(test)]
 mod forge_check_tests;
 #[cfg(test)]
