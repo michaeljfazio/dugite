@@ -665,8 +665,7 @@ fn snapshot_at(
                 .map_err(PooledTxRefusal::NotApplied)?;
             // `txNonDistinctRefScriptsSize` over the state the tx applies to: every input of an
             // accepted tx resolves in `view`, and an outpoint names one output for ever, so this
-            // is what the block rule counts (or, below PV 11, no less: that rule does not see
-            // the outputs of the block's own txs). `0` before Conway.
+            // is what the block rule counts. `0` before Conway.
             Ok(dugite_mempool::capacity::ref_scripts_bytes(tx, view, era))
         },
     )
@@ -1224,9 +1223,8 @@ pub(super) mod tests {
         assert_eq!(forged, expected, "5 of the 6 spenders fit in 1 MiB");
     }
 
-    /// A phase-2-invalid tx is charged for the scripts it references, and from protocol version
-    /// 11 the txs after it see its collateral return, script included (`totalRefScriptSizeInBlock`
-    /// threads `collOuts` for `IsValid False`).
+    /// A phase-2-invalid tx is charged for the scripts it references, and the txs after it see its
+    /// collateral return, script included.
     #[test]
     fn a_phase2_invalid_tx_and_the_readers_of_its_collateral_return_count() {
         const FEE: u64 = 20_000_000;
@@ -1288,10 +1286,10 @@ pub(super) mod tests {
         );
     }
 
-    /// From protocol version 11 the block rule also counts a reference script created by an
-    /// EARLIER tx of the block (`totalRefScriptSizeInBlock`, cardano-ledger-conway 1.24.0.2
-    /// `Conway/Rules/Bbody.hs` L371-384), so the selection must measure against the state the
-    /// selected txs leave, not against the chain's UTxO alone (#1889).
+    /// The block rule also counts a reference script created by an EARLIER tx of the block
+    /// (`Conway/Rules/Ledgers.hs` L207-230 of cardano-ledger 12.0.1), so the selection must
+    /// measure against the state the selected txs leave, not against the chain's UTxO alone
+    /// (#1889).
     #[test]
     fn a_reference_script_created_in_the_block_counts_against_the_block_limit() {
         let mut ls = ledger();
