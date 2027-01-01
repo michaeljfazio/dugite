@@ -501,7 +501,9 @@ async fn transactions_that_could_not_be_stored_are_asked_for_again() {
 async fn a_body_without_room_is_asked_for_again_when_it_is_certified() {
     let (_h, net) = net(100).await;
     let Fetched { point, body, .. } = fetched();
-    for slot in 0..dugite_storage::leios_db::Limits::default().files as u64 {
+    const FILES: u64 = 4;
+    net.store.limit_files(FILES as usize);
+    for slot in 0..FILES {
         let slot = SlotNo(point.slot.0 + 1 + slot);
         let _ = net
             .store
