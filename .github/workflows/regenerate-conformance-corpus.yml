@@ -1,11 +1,11 @@
 name: Regenerate Conformance Corpus
 
+# Run by hand only, when a new corpus is to be adopted. cardano-ledger's ImpSpec is randomised
+# without a fixed seed, and a ledger-rules vector is named by its position. So each run makes
+# another corpus, even from the same pins, and the expected file
+# (tests/conformance/expected/ledger_rules_replay.tsv) fits only the one it was written for. A
+# run that nobody asked for would publish a corpus that nobody can adopt as it is.
 on:
-  schedule:
-    # Weekly Sunday 02:00 UTC — keeps corpus current with upstream cardano-ledger HEAD.
-    # The cabal store cache (keyed on GHC version + sources.toml SHA) avoids full
-    # cold rebuilds; only changed packages are recompiled.
-    - cron: "0 2 * * 0"
   workflow_dispatch:
     inputs:
       area:
@@ -37,14 +37,6 @@ on:
         required: false
         default: ""
 
-  push:
-    branches:
-      - main
-    # Only the pins: they are what changes the vectors. A change of the scripts alone would publish
-    # the same corpus again under a new tag; the weekly run or a dispatch exercises it.
-    paths:
-      - "tests/conformance/upstream/sources.toml"
-
 permissions:
   contents: write
   pull-requests: write
@@ -60,7 +52,6 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Apply workflow_dispatch pin overrides to sources.toml
-        if: github.event_name == 'workflow_dispatch'
         env:
           OC_SHA: ${{ github.event.inputs.ouroboros_consensus_sha }}
           CL_SHA: ${{ github.event.inputs.cardano_ledger_sha }}
@@ -268,10 +259,9 @@ jobs:
       # Adopt the new corpus by opening a PR that bumps manifest.toml (the
       # release tag and the SHA-256 pinned for every asset).
       #
-      # Regenerating a corpus is useless if nothing ever points at it: this
-      # workflow ran weekly and published releases that `manifest.toml` never
-      # referenced, so the pinned corpus silently drifted ~2 months out of date
-      # while CI kept happily testing against the stale one.
+      # Regenerating a corpus is useless if nothing ever points at it. The PR
+      # needs more than the pin: the expected file of the ledger-rules vectors
+      # has to be made again for the new ones.
       #
       # This opens a PR rather than pushing to main ON PURPOSE. Adopting a
       # corpus can legitimately require code changes — e.g. plutus 1.66.0.0
