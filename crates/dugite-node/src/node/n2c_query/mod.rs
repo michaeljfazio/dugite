@@ -562,9 +562,20 @@ impl QueryHandler {
                 }
             }
         };
-        // The result goes into a byte string with its length in front, so it is made whole.
-        let whole = self.detached().in_pieces(None);
-        match whole.handle_shelley_query(u32::from(inner_tag), decoder) {
+        // The result goes into a byte string with its length in front. Only the whole UTxO set
+        // is too large to be made first: it is measured and then written as it is read. No
+        // other query's reply has the set in it (that of `DebugNewEpochState` has an empty one,
+        // as cardano-node's).
+        if inner_tag == 7 {
+            return utxo::handle_utxo_whole_unless(
+                &self.state,
+                &self.utxo_provider,
+                levels,
+                self.pieces.as_ref(),
+                &|| self.abandoned.load(Ordering::Relaxed),
+            );
+        }
+        match self.handle_shelley_query(u32::from(inner_tag), decoder) {
             // A refusal stays one: the marker has to lead the text.
             QueryResult::Error(reason) => {
                 match dugite_network::protocol::local_state_query::server::refusal_reason(&reason) {
@@ -643,6 +654,7 @@ impl QueryHandler {
             7 => utxo::handle_utxo_whole_unless(
                 &self.state,
                 &self.utxo_provider,
+                0,
                 self.pieces.as_ref(),
                 &|| self.abandoned.load(Ordering::Relaxed),
             ),
@@ -799,7 +811,8 @@ pub(crate) fn encode_result_value(result: &QueryResult) -> Vec<u8> {
 ///
 /// Not as in cardano-node, on purpose: `decodeShelleyQuery` calls itself for the inner query
 /// (`Shelley/Ledger/Query.hs` L846), without a bound. Each level costs one more copy of the
-/// whole reply. cardano-cli and dugite-cli never put one `GetCBOR` into another.
+/// reply, that of the whole UTxO set apart. cardano-cli and dugite-cli never put one `GetCBOR`
+/// into another.
 const MAX_GET_CBOR_LEVELS: usize = 4;
 
 fn too_many_get_cbor() -> String {

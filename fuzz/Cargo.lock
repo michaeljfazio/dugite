@@ -764,7 +764,7 @@ dependencies = [
  "dugite-serialization",
  "dugite-uplc",
  "hex",
- "minicbor 0.26.5",
+ "minicbor",
  "num-bigint",
  "rand 0.9.4",
  "reqwest",
@@ -786,7 +786,7 @@ dependencies = [
  "dugite-primitives",
  "dugite-serialization",
  "futures",
- "minicbor 0.26.5",
+ "minicbor",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -811,7 +811,7 @@ dependencies = [
  "fiat-crypto",
  "hex",
  "kes-summed-ed25519",
- "minicbor 0.26.5",
+ "minicbor",
  "rand 0.9.4",
  "rand_chacha",
  "serde",
@@ -847,7 +847,7 @@ dependencies = [
  "hex",
  "imbl",
  "libfuzzer-sys",
- "minicbor 0.25.1",
+ "minicbor",
  "num-bigint",
  "num-rational",
  "serde",
@@ -868,7 +868,7 @@ dependencies = [
  "dugite-serialization",
  "dugite-uplc",
  "imbl",
- "minicbor 0.26.5",
+ "minicbor",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -925,7 +925,7 @@ dependencies = [
  "hex",
  "hickory-resolver",
  "libc",
- "minicbor 0.26.5",
+ "minicbor",
  "num-bigint",
  "parking_lot",
  "rand 0.9.4",
@@ -948,7 +948,7 @@ dependencies = [
  "crc32fast",
  "derive_more",
  "hex",
- "minicbor 0.26.5",
+ "minicbor",
  "num-bigint",
  "num-rational",
  "num-traits",
@@ -1000,7 +1000,7 @@ dependencies = [
  "crc32fast",
  "dugite-primitives",
  "hex",
- "minicbor 0.26.5",
+ "minicbor",
  "num-bigint",
  "num-traits",
  "serde",
@@ -1024,7 +1024,7 @@ dependencies = [
  "fs2",
  "libc",
  "memmap2",
- "minicbor 0.26.5",
+ "minicbor",
  "parking_lot",
  "rand 0.9.4",
  "serde",
@@ -1047,7 +1047,7 @@ dependencies = [
  "hex",
  "imbl",
  "k256",
- "minicbor 0.26.5",
+ "minicbor",
  "num-bigint",
  "num-traits",
  "ripemd",
@@ -2037,31 +2037,11 @@ checksum = "6877bb514081ee2a7ff5ef9de3281f14a4dd4bceac4c09388074a6b5df8a139a"
 
 [[package]]
 name = "minicbor"
-version = "0.25.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0452a60c1863c1f50b5f77cd295e8d2786849f35883f0b9e18e7e6e1b5691b0"
-dependencies = [
- "minicbor-derive 0.15.3",
-]
-
-[[package]]
-name = "minicbor"
 version = "0.26.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a309f581ade7597820083bc275075c4c6986e57e53f8d26f88507cfefc8c987"
 dependencies = [
- "minicbor-derive 0.16.2",
-]
-
-[[package]]
-name = "minicbor-derive"
-version = "0.15.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd2209fff77f705b00c737016a48e73733d7fbccb8b007194db148f03561fb70"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
+ "minicbor-derive",
 ]
 
 [[package]]

@@ -174,57 +174,97 @@ pub const MAX_UTXO_QUERY_ENTRIES: usize = 500_000;
 /// bytes are the only thing that does. The provider reads the acquired
 /// point without holding the ledger lock (`UtxoQueryProvider::utxos_all_in_order`).
 ///
+/// Inside `get_cbor` of `GetCBOR` the reply begins with its length, so the set is read twice:
+/// once to measure it, and once to write it.
+///
 /// `abandoned` is asked before each entry: once it says that nobody waits for the answer
 /// (the client has left, or the node stops), the walk ends there.
 pub(crate) fn handle_utxo_whole_unless(
     state: &NodeStateSnapshot,
     utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
+    get_cbor: usize,
     pieces: Option<&tokio::sync::mpsc::Sender<Vec<u8>>>,
     abandoned: &dyn Fn() -> bool,
 ) -> QueryResult {
-    debug!("Query: GetUTxOWhole");
-    let query = "GetUTxOWhole";
+    use super::encoding::UtxoMapWriter;
+    debug!(get_cbor, "Query: GetUTxOWhole");
+    let query = match get_cbor {
+        0 => "GetUTxOWhole",
+        _ => "GetCBOR: GetUTxOWhole",
+    };
     let Some(era) = ShelleyBasedEra::from_hfc_index(state.era) else {
         return QueryResult::refused(format!("{query}: no Shelley-based era {}", state.era));
     };
-    let mut reply = super::encoding::UtxoMapWriter::new(era, pieces);
-    if let Some(provider) = utxo_provider {
-        let at = acquired_point(state);
-        // As `utxo_reply`: an output its era's `TxOut` cannot hold refuses the reply.
-        let mut refused: Option<String> = None;
-        let stopped = || Some(format!("{query}: stopped, nobody waits for the answer"));
-        // The walk ends at the first such output: nothing after it is read.
-        let walked = provider.utxos_all_in_order(&at, &mut |utxo| {
-            if abandoned() {
-                refused = stopped();
-                return false;
+    let write = |reply: &mut UtxoMapWriter<'_>| match utxo_provider {
+        Some(provider) => write_whole(query, state, provider.as_ref(), era, reply, abandoned),
+        None => Ok(()),
+    };
+    let mut reply = match get_cbor {
+        0 => UtxoMapWriter::new(era, pieces),
+        levels => {
+            let mut measured = UtxoMapWriter::measuring(era);
+            if let Err(not_answered) = write(&mut measured) {
+                return *not_answered;
             }
-            match field_outside_era(era, &utxo) {
-                Some(field) => {
-                    refused = Some(format!(
-                        "{query}: output {}#{} carries {field}, which a {era:?} TxOut cannot hold",
-                        hex::encode(&utxo.tx_hash),
-                        utxo.output_index
-                    ));
-                    false
-                }
-                None => {
-                    let taken = reply.entry(&utxo);
-                    if !taken {
-                        refused = stopped();
-                    }
-                    taken
-                }
-            }
-        });
-        if walked.is_none() {
-            return unpinnable(query, &at);
+            UtxoMapWriter::in_cbor(levels, measured.map_len(), era, pieces)
         }
-        if let Some(refused) = refused {
-            return QueryResult::refused(refused);
-        }
+    };
+    match write(&mut reply) {
+        Ok(()) => match reply.finish() {
+            Ok(reply) => QueryResult::UtxoEncoded(reply),
+            Err(why) => not_taken(query, why),
+        },
+        Err(not_answered) => *not_answered,
     }
-    QueryResult::UtxoEncoded(reply.finish())
+}
+
+/// Give every output at the acquired point to `reply`, or say why the query is not answered.
+fn write_whole(
+    query: &str,
+    state: &NodeStateSnapshot,
+    provider: &dyn UtxoQueryProvider,
+    era: ShelleyBasedEra,
+    reply: &mut super::encoding::UtxoMapWriter<'_>,
+    abandoned: &dyn Fn() -> bool,
+) -> Result<(), Box<QueryResult>> {
+    use super::encoding::NotTaken;
+    let at = acquired_point(state);
+    let mut ended: Option<QueryResult> = None;
+    // The walk ends at the first output that is not written: nothing after it is read.
+    let walked = provider.utxos_all_in_order(&at, &mut |utxo| {
+        ended = if abandoned() {
+            Some(not_taken(query, NotTaken::ClientLeft))
+        } else if let Some(field) = field_outside_era(era, &utxo) {
+            // As `utxo_reply`: an output its era's `TxOut` cannot hold refuses the reply.
+            Some(QueryResult::refused(format!(
+                "{query}: output {}#{} carries {field}, which a {era:?} TxOut cannot hold",
+                hex::encode(&utxo.tx_hash),
+                utxo.output_index
+            )))
+        } else {
+            let taken = reply.entry(&utxo);
+            taken.err().map(|why| not_taken(query, why))
+        };
+        ended.is_none()
+    });
+    if walked.is_none() {
+        return Err(Box::new(unpinnable(query, &at)));
+    }
+    ended.map_or(Ok(()), |ended| Err(Box::new(ended)))
+}
+
+fn not_taken(query: &str, why: super::encoding::NotTaken) -> QueryResult {
+    use super::encoding::NotTaken;
+    match why {
+        NotTaken::ClientLeft => {
+            QueryResult::refused(format!("{query}: stopped, nobody waits for the answer"))
+        }
+        NotTaken::OtherLength => QueryResult::Error(
+            dugite_network::protocol::local_state_query::server::failed_query(format!(
+                "{query}: the set was not the same when it was read again"
+            )),
+        ),
+    }
 }
 
 /// Handle GetUTxOByTxIn (tag 15).
@@ -263,7 +303,7 @@ mod tests {
         state: &NodeStateSnapshot,
         utxo_provider: &Option<Arc<dyn UtxoQueryProvider>>,
     ) -> QueryResult {
-        handle_utxo_whole_unless(state, utxo_provider, None, &|| false)
+        handle_utxo_whole_unless(state, utxo_provider, 0, None, &|| false)
     }
 
     /// A provider that actually honours the acquired point.
@@ -757,24 +797,96 @@ mod tests {
                 QueryResult::UtxoEncoded(streamed) => assert_eq!(streamed, listed, "{n} entries"),
                 other => panic!("expected an encoded UTxO map, got {other:?}"),
             }
-            // The same in pieces, taken by another thread as they come.
-            let (pieces_tx, mut pieces) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-            let reader = std::thread::spawn(move || {
-                let mut taken = Vec::new();
-                while let Some(piece) = pieces.blocking_recv() {
-                    taken.push(piece);
+            // The same in pieces, and in `GetCBOR`s one in another.
+            for get_cbor in 0..=4 {
+                let mut expected = listed.clone();
+                for _ in 0..get_cbor {
+                    let mut wrapped = vec![0x81];
+                    let mut enc = minicbor::Encoder::new(&mut wrapped);
+                    enc.tag(minicbor::data::Tag::new(24)).unwrap();
+                    enc.bytes(&expected[1..]).unwrap();
+                    expected = wrapped;
                 }
-                taken
-            });
-            let rest = handle_utxo_whole_unless(&state, &provider, Some(&pieces_tx), &|| false);
-            drop(pieces_tx);
-            let taken = reader.join().expect("the reader");
-            let QueryResult::UtxoEncoded(rest) = rest else {
-                panic!("expected the end of a UTxO map, got {rest:?}");
-            };
-            assert_eq!(taken.is_empty(), n < 5_000, "{n} entries");
-            let whole = [taken.concat(), rest].concat();
-            assert!(whole == listed, "{n} entries in {} pieces", taken.len());
+                let (whole, pieces) = whole_in_pieces(&state, &provider, get_cbor);
+                assert_eq!(pieces == 0, n < 5_000, "{n} entries");
+                let whole = whole.expect("a reply");
+                assert!(whole == expected, "{n} entries, {get_cbor} times GetCBOR");
+                let result = handle_utxo_whole_unless(&state, &provider, get_cbor, None, &|| false);
+                let QueryResult::UtxoEncoded(at_once) = result else {
+                    panic!("expected an encoded UTxO map, got {result:?}");
+                };
+                assert!(at_once == expected, "{n} entries, {get_cbor} times GetCBOR");
+            }
+        }
+    }
+
+    /// What a client gets of a reply in pieces, and how many pieces came before the end of it.
+    fn whole_in_pieces(
+        state: &NodeStateSnapshot,
+        provider: &Option<Arc<dyn UtxoQueryProvider>>,
+        get_cbor: usize,
+    ) -> (Result<Vec<u8>, String>, usize) {
+        let (pieces_tx, mut pieces) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        let reader = std::thread::spawn(move || {
+            let mut taken = Vec::new();
+            while let Some(piece) = pieces.blocking_recv() {
+                taken.push(piece);
+            }
+            taken
+        });
+        let rest = handle_utxo_whole_unless(state, provider, get_cbor, Some(&pieces_tx), &|| false);
+        drop(pieces_tx);
+        let taken = reader.join().expect("the reader");
+        let whole = match rest {
+            QueryResult::UtxoEncoded(rest) => Ok([taken.concat(), rest].concat()),
+            QueryResult::Error(why) => Err(why),
+            other => panic!("expected the end of a UTxO map, got {other:?}"),
+        };
+        (whole, taken.len())
+    }
+
+    /// The length is sent before the set. If the set is another one when it is read again, that
+    /// is a fault of this node, and the reply does not end as if it were whole. It never has more
+    /// bytes than it has announced.
+    #[test]
+    fn a_set_of_another_length_ends_no_reply() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Changing([usize; 2], AtomicUsize);
+        impl UtxoQueryProvider for Changing {
+            fn utxos_at_address_bytes(
+                &self,
+                _addr_bytes: &[u8],
+                _at: &UtxoViewPoint,
+            ) -> Option<Vec<super::super::types::UtxoSnapshot>> {
+                Some(vec![])
+            }
+            fn utxos_all(
+                &self,
+                _at: &UtxoViewPoint,
+            ) -> Option<Vec<super::super::types::UtxoSnapshot>> {
+                let n = self.0[self.1.fetch_add(1, Ordering::SeqCst)];
+                let output = |i: usize| {
+                    let hash = [&(i as u64).to_be_bytes()[..], &[0; 24]].concat();
+                    make_utxo(hash, 0, vec![0x61; 29], 1_000_000)
+                };
+                Some((0..n).map(output).collect())
+            }
+        }
+        let state = super::super::types::NodeStateSnapshot::default();
+        for lengths in [
+            [5, 6],
+            [6, 5],
+            [5_000, 5_001],
+            [5_001, 5_000],
+            [5_000, 9_000],
+        ] {
+            let changing: Arc<dyn UtxoQueryProvider> =
+                Arc::new(Changing(lengths, AtomicUsize::new(0)));
+            let (reply, pieces) = whole_in_pieces(&state, &Some(changing), 1);
+            let why = reply.expect_err("the lengths differ");
+            assert!(why.starts_with("failed: GetCBOR: GetUTxOWhole"), "{why}");
+            let most = lengths[0] * 90 / (64 * 1024);
+            assert!(pieces <= most, "{lengths:?}: {pieces} of at most {most}");
         }
     }
 

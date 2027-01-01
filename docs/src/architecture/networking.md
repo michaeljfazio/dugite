@@ -156,9 +156,9 @@ All BlockQuery messages are wrapped in the Hard Fork Combinator (HFC) envelope. 
 | 4 | GetStakeDistribution | Pool stake distribution with pledge |
 | 5 | GetNonMyopicMemberRewards | Estimated rewards per pool for given stake amounts |
 | 6 | GetUTxOByAddress | UTxO set filtered by address (Cardano wire format `Map<[tx_hash, index], {0: addr, 1: value, 2: datum}>`) |
-| 7 | GetUTxOWhole | Entire UTxO set (expensive; used by testing tools) |
+| 7 | GetUTxOWhole | Entire UTxO set (expensive; used by testing tools). Sent as it is read, so the node holds a small part of the reply, and a client that reads slowly does not hold up block apply |
 | 8 | DebugEpochState | Simplified epoch state summary (treasury, reserves, active stake totals) |
-| 9 | GetCBOR | Meta-query that wraps the result of an inner query in CBOR `tag(24)`, returning raw bytes |
+| 9 | GetCBOR | Meta-query that wraps the result of an inner query in CBOR `tag(24)`, returning raw bytes. Around `GetUTxOWhole` the set is read twice, first to find the length that the reply begins with |
 | 10 | GetFilteredDelegationsAndRewardAccounts | Delegation targets and reward balances for a set of stake credentials |
 | 11 | GetGenesisConfig | System start, epoch length, slot length, and security parameter |
 | 12 | DebugNewEpochState | Simplified new epoch state summary (epoch number, block count, snapshot state) |
