@@ -175,6 +175,37 @@ async fn of_the_size_of(h: &Harness, dir: &std::path::Path) {
     h.node.ledger_seq.write().await.reset_anchor(anchor);
 }
 
+/// Gives the ledger of `h` what a made one of mainnet's size has, with the rewards that the next
+/// epoch change pays. Its pool keeps most of the stake, so that it still leads.
+async fn of_the_made_size(h: &Harness) {
+    use super::forge_cost_tests::{ledger_before_an_epoch_change, MAINNET};
+    let made = ledger_before_an_epoch_change(&MAINNET, 2_000);
+    let mut ls = h.node.ledger_state.write().await;
+    let ours = ls.epochs.snapshots.mark.take().expect("its pool");
+    ls.certs = made.certs;
+    let pools = ours.pool_params.iter().map(|(k, v)| (*k, v.clone()));
+    Arc::make_mut(&mut ls.certs.pool_params).extend(pools);
+    ls.gov = made.gov;
+    let params = ls.epochs.protocol_params.clone();
+    ls.epochs = made.epochs;
+    ls.epochs.prev_protocol_params = params.clone();
+    ls.epochs.protocol_params = params;
+    ls.consensus.epoch_blocks_by_pool = made.consensus.epoch_blocks_by_pool;
+    ls.consensus.epoch_block_count = made.consensus.epoch_block_count;
+    let snapshots = &mut ls.epochs.snapshots;
+    for snapshot in [&mut snapshots.mark, &mut snapshots.set, &mut snapshots.go] {
+        let snapshot = snapshot.as_mut().expect("a snapshot");
+        for (pool, registration) in ours.pool_params.iter() {
+            let stake = Lovelace(1_000_000_000_000_000_000);
+            snapshot.pool_stake.insert(*pool, stake);
+            Arc::make_mut(&mut snapshot.pool_params).insert(*pool, registration.clone());
+        }
+    }
+    println!("COST ledger: {} accounts", ls.certs.reward_accounts.len());
+    let anchor = ls.clone_without_utxos();
+    h.node.ledger_seq.write().await.reset_anchor(anchor);
+}
+
 /// Our block in the first slot after `tip` that we lead: how long after the start of that slot it
 /// is announced, and how many transactions it has. They are chosen before the slot.
 async fn ours(h: &mut Harness, tip: (u64, Hash32)) -> (Duration, usize, (u64, Hash32)) {
@@ -476,6 +507,88 @@ fn cost_of_an_epoch_change_on_a_real_ledger() {
     }
 }
 
+/// The same on a made ledger: of the size of the real one in `DUGITE_LEDGER_DIR`, to see what the
+/// made one is worth, of a tenth of mainnet, and of mainnet.
+#[test]
+#[ignore = "a measurement on 1.4M accounts, meaningful in release only"]
+fn cost_of_an_epoch_change_on_a_made_ledger() {
+    use super::forge_cost_tests::{ledger_before_an_epoch_change, Size, MAINNET};
+    use dugite_ledger::BlockValidationMode::ApplyOnly;
+    let _support = dugite_serialization::supported::for_tests::support_dijkstra();
+    let mut sizes = vec![];
+    if let Some(dir) = std::env::var_os("DUGITE_LEDGER_DIR") {
+        let state = std::path::PathBuf::from(dir).join("state.bin");
+        let real = dugite_ledger::LedgerState::load_snapshot(&state).unwrap();
+        let gov = &real.gov.governance;
+        let of_drep = gov.dreps.values().map(|d| d.delegs.len() as u32);
+        let votes: usize = gov.votes_by_action.values().map(|v| v.len()).sum();
+        sizes.push(Size {
+            accounts: real.certs.reward_accounts.len() as u32,
+            pool_delegations: real.certs.delegations.len() as u32,
+            drep_delegations: gov.vote_delegations.len() as u32,
+            largest_drep: of_drep.max().unwrap_or(0),
+            dreps: gov.dreps.len() as u32,
+            pools: real.certs.pool_params.len() as u32,
+            proposals: gov.proposals.len() as u32,
+            votes_per_proposal: (votes.checked_div(gov.proposals.len()).unwrap_or(0))
+                .min(gov.dreps.len()) as u32,
+        });
+    }
+    sizes.push(Size {
+        accounts: MAINNET.accounts / 10,
+        pool_delegations: MAINNET.pool_delegations / 10,
+        drep_delegations: MAINNET.drep_delegations / 10,
+        largest_drep: MAINNET.largest_drep / 10,
+        ..MAINNET
+    });
+    sizes.push(MAINNET);
+    for size in sizes {
+        let heap = heap_in_use();
+        let start = Instant::now();
+        let ls = ledger_before_an_epoch_change(&size, 2_000);
+        println!("COST {size:?}, made in {:?}", start.elapsed());
+        let mib = heap_in_use()
+            .zip(heap)
+            .map(|(b, a)| b.saturating_sub(a) >> 20);
+        println!("COST   {mib:?} MiB");
+        let first = ls.first_slot_of_epoch(ls.epoch.0 + 1);
+        let rewards: u64 = ls.certs.reward_accounts.values().map(|r| r.0).sum();
+        let (mut ticks, mut firsts, mut seconds) = (vec![], vec![], vec![]);
+        for _ in 0..10 {
+            let mut copy = ls.clone_for_mempool();
+            let start = Instant::now();
+            let ticked = copy.ticked_to_later_epoch(SlotNo(first)).unwrap().unwrap();
+            ticks.push(start.elapsed());
+            drop(ticked);
+            let number = copy.tip.block_number.0;
+            let mut prev = *copy.tip.point.hash().unwrap();
+            for (i, times) in [(0, &mut firsts), (1, &mut seconds)] {
+                let slot = first + 20 * i;
+                let mut block = super::mempool_state_tests::block(slot, number + 1 + i, prev, &[]);
+                block.era = copy.era_at_slot_after_tick(slot);
+                prev = block.header.header_hash;
+                let start = Instant::now();
+                copy.apply_block(&block, ApplyOnly).unwrap();
+                times.push(start.elapsed());
+            }
+            let now: u64 = copy.certs.reward_accounts.values().map(|r| r.0).sum();
+            assert!(now > rewards, "the epoch change pays rewards");
+            assert_eq!(copy.epoch.0, ls.epoch.0 + 1);
+        }
+        for (what, mut times) in [
+            ("the epoch change on a copy", ticks),
+            ("the first block of the epoch", firsts),
+            ("the second", seconds),
+        ] {
+            times.sort();
+            println!(
+                "COST   {what}, 10 times: {:?} to {:?}, median {:?}",
+                times[0], times[9], times[5]
+            );
+        }
+    }
+}
+
 /// Our slot in the first seconds of an epoch, on the accounts of a real ledger: before the
 /// epoch has a block, and while a peer's first one is applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -516,19 +629,21 @@ async fn delay_of_a_forged_block_at_an_epoch_change() {
 }
 
 /// Our slot comes while a peer's block is applied, the first one of an epoch, on the accounts of
-/// a real ledger: how late the check is, and when the block is made and on the chain or lost.
+/// the real ledger in `DUGITE_LEDGER_DIR`, or else on a made one of mainnet's size: how late the check is, and when the block is made and on the chain or lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement on a real ledger, meaningful in release only"]
 async fn delay_of_a_forged_block_during_an_epoch_change() {
     use super::era_tag_tests::EPOCH_LENGTH;
     let dir = std::env::var_os("DUGITE_LEDGER_DIR").map(std::path::PathBuf::from);
-    let dir = dir.expect("DUGITE_LEDGER_DIR");
     let (mut h, tip, _) = node_with_a_full_pool(Kind::Payment(0), 100).await;
     let (_, cbor) = h
         .honest_leader_block(Era::Conway, PV, tip.0 + 1, EPOCH_LENGTH, 2, tip.1)
         .await;
     let last = *h.deliver(&cbor).await.hash();
-    of_the_size_of(&h, &dir).await;
+    match &dir {
+        Some(dir) => of_the_size_of(&h, dir).await,
+        None => of_the_made_size(&h).await,
+    }
     let (first, cbor) = h
         .honest_leader_block(Era::Conway, PV, EPOCH_LENGTH, EPOCH_LENGTH + 200, 3, last)
         .await;

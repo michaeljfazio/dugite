@@ -83,16 +83,46 @@ fn live_proposal(i: u32) -> GovActionId {
     }
 }
 
-/// The DRep of delegator `d`: the first [`LARGEST_DREP`] on DRep 0, the rest falling off as 1/n.
-fn drep_of(d: u32) -> u32 {
-    if d < LARGEST_DREP {
+/// How much there is of each thing in a ledger.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Size {
+    pub accounts: u32,
+    pub pool_delegations: u32,
+    pub drep_delegations: u32,
+    pub largest_drep: u32,
+    pub dreps: u32,
+    pub pools: u32,
+    pub proposals: u32,
+    pub votes_per_proposal: u32,
+}
+
+/// Assumed, and not read from the chain.
+pub(super) const MAINNET: Size = Size {
+    accounts: ACCOUNTS,
+    pool_delegations: POOL_DELEGATIONS,
+    drep_delegations: DREP_DELEGATIONS,
+    largest_drep: LARGEST_DREP,
+    dreps: DREPS,
+    pools: POOLS,
+    proposals: PROPOSALS,
+    votes_per_proposal: VOTES_PER_PROPOSAL,
+};
+
+/// The DRep of delegator `d`: the first `largest_drep` on DRep 0, the rest falling off as 1/n.
+fn drep_of(size: &Size, d: u32) -> u32 {
+    if d < size.largest_drep {
         return 0;
     }
-    let x = f64::from(d - LARGEST_DREP) / f64::from(DREP_DELEGATIONS - LARGEST_DREP);
-    (f64::from(DREPS - 1).powf(x) as u32).clamp(1, DREPS - 1)
+    let rest = size.drep_delegations - size.largest_drep;
+    let x = f64::from(d - size.largest_drep) / f64::from(rest);
+    (f64::from(size.dreps - 1).powf(x) as u32).clamp(1, size.dreps - 1)
 }
 
 fn mainnet_sized_ledger() -> LedgerState {
+    ledger_of(&MAINNET)
+}
+
+pub(super) fn ledger_of(size: &Size) -> LedgerState {
     let mut p = params();
     p.protocol_version_major = 11;
     p.key_deposit = Lovelace(DEPOSIT);
@@ -108,10 +138,10 @@ fn mainnet_sized_ledger() -> LedgerState {
             Credential::VerificationKey(hash28(i, 0xD0))
         }
     };
-    let dreps: Vec<Credential> = (0..DREPS).map(drep_cred).collect();
+    let dreps: Vec<Credential> = (0..size.dreps).map(drep_cred).collect();
     let gov = std::sync::Arc::make_mut(&mut ls.gov.governance);
-    let mut delegs = vec![Vec::new(); DREPS as usize];
-    for a in 0..ACCOUNTS {
+    let mut delegs = vec![Vec::new(); size.dreps as usize];
+    for a in 0..size.accounts {
         let c = if a < KEYS {
             cred(a).to_typed_hash32()
         } else {
@@ -119,11 +149,11 @@ fn mainnet_sized_ledger() -> LedgerState {
         };
         ls.certs.reward_accounts.insert(c, Lovelace(REWARD));
         ls.certs.stake_key_deposits.insert(c, DEPOSIT);
-        if a < POOL_DELEGATIONS {
-            ls.certs.delegations.insert(c, hash28(a % POOLS, 0x90));
+        if a < size.pool_delegations {
+            ls.certs.delegations.insert(c, hash28(a % size.pools, 0x90));
         }
-        if a < DREP_DELEGATIONS {
-            let d = drep_of(a) as usize;
+        if a < size.drep_delegations {
+            let d = drep_of(size, a) as usize;
             let Credential::VerificationKey(h) = &dreps[d] else {
                 unreachable!()
             };
@@ -132,7 +162,7 @@ fn mainnet_sized_ledger() -> LedgerState {
             delegs[d].push(c);
         }
     }
-    ls.certs.total_stake_key_deposits = u64::from(ACCOUNTS) * DEPOSIT;
+    ls.certs.total_stake_key_deposits = u64::from(size.accounts) * DEPOSIT;
     for (credential, delegs) in dreps.iter().zip(delegs) {
         gov.dreps.insert(
             credential.to_typed_hash32(),
@@ -147,7 +177,7 @@ fn mainnet_sized_ledger() -> LedgerState {
             },
         );
     }
-    for i in 0..PROPOSALS {
+    for i in 0..size.proposals {
         gov.proposals.insert(
             live_proposal(i),
             ProposalState {
@@ -161,12 +191,12 @@ fn mainnet_sized_ledger() -> LedgerState {
             },
         );
         let votes =
-            (0..VOTES_PER_PROPOSAL).map(|v| (Voter::DRep(dreps[v as usize].clone()), yes()));
+            (0..size.votes_per_proposal).map(|v| (Voter::DRep(dreps[v as usize].clone()), yes()));
         gov.votes_by_action
             .insert(live_proposal(i), votes.collect());
     }
     let pools = std::sync::Arc::make_mut(&mut ls.certs.pool_params);
-    for i in 0..POOLS {
+    for i in 0..size.pools {
         let vrf_keyhash = hash28(i, 0x77).to_hash32_padded();
         ls.certs.vrf_key_hashes.insert(vrf_keyhash, 1);
         ls.certs.pool_deposits.insert(hash28(i, 0x90), DEPOSIT);
@@ -192,6 +222,61 @@ fn mainnet_sized_ledger() -> LedgerState {
     for i in 0..KEYS {
         let out = output(address(i), Value::lovelace(FUND));
         ls.utxo.utxo_set.insert(txin(i, 0x10), out);
+    }
+    ls
+}
+
+/// The same with stake, and with the epochs behind it that rewards need, a few slots before the
+/// end of an epoch in which the pools made blocks. The blocks here are empty, and one comes every
+/// `every` slots of the last epoch.
+pub(super) fn ledger_before_an_epoch_change(size: &Size, every: u64) -> LedgerState {
+    use dugite_ledger::BlockValidationMode::ApplyOnly;
+    let mut ls = ledger_of(size);
+    with_tip_in_epoch_4(&mut ls);
+    ls.epochs.reserves = Lovelace(6_500_000_000_000_000);
+    ls.epochs.treasury = Lovelace(1_700_000_000_000_000);
+    let accounts: Vec<Hash32> = ls.certs.reward_accounts.keys().copied().collect();
+    let stake = 30_000_000_000_000_000 / u64::from(size.accounts);
+    for account in accounts {
+        let spread = u64::from(account.as_bytes()[0]) * (stake / 256);
+        let stake = Lovelace(stake / 2 + spread);
+        ls.certs.stake_distribution.stake_map.insert(account, stake);
+    }
+    let (mut number, mut prev) = (10, *ls.tip.point.hash().unwrap());
+    let mut apply = |ls: &mut LedgerState, slot: u64| {
+        number += 1;
+        let mut block = super::mempool_state_tests::block(slot, number, prev, &[]);
+        block.era = ls.era_at_slot_after_tick(slot);
+        prev = block.header.header_hash;
+        ls.apply_block(&block, ApplyOnly).unwrap();
+    };
+    for epoch in 4..=7 {
+        let (first, next) = (
+            ls.first_slot_of_epoch(epoch),
+            ls.first_slot_of_epoch(epoch + 1),
+        );
+        if epoch > 4 {
+            apply(&mut ls, first);
+        }
+        let pools = (0..size.pools).map(|i| (hash28(i, 0x90), 21_600 / u64::from(size.pools) + 1));
+        ls.consensus.epoch_blocks_by_pool = std::sync::Arc::new(pools.collect());
+        ls.consensus.epoch_block_count = 21_600;
+        let every = if epoch == 7 {
+            every
+        } else {
+            (next - first) / 10
+        };
+        let mut slot = first + every;
+        while slot < next {
+            apply(&mut ls, slot);
+            slot += every;
+        }
+    }
+    // Some pools end with the epoch.
+    for i in 0..size.pools.min(5) {
+        ls.certs
+            .pending_retirements
+            .insert(hash28(i, 0x90), EpochNo(8));
     }
     ls
 }
