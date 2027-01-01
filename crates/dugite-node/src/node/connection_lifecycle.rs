@@ -1721,18 +1721,11 @@ pub struct ConnectionLifecycleManager {
 
     /// Ouroboros security parameter k.
     ///
-    /// Passed to each ChainSync task to enforce the k-block rollback limit:
-    /// a peer that requests a rollback deeper than k blocks is disconnected
+    /// Passed to each ChainSync task: a peer's chain is known to it from the block
+    /// before our last k on, and a rollback to before that ends the session
     /// (Haskell: `terminateAfterDrain RolledBackPastIntersection`).
     /// Default: 2160 (mainnet). Preview: 432.
     security_param: u64,
-
-    /// Active slots coefficient from Shelley genesis.
-    ///
-    /// Used to scale the rollback depth threshold from blocks to slots:
-    /// with coeff=0.05, ~20 slots per block on average, so k blocks ≈ k*20 slots.
-    /// Default: 0.05 (mainnet/preview).
-    active_slots_coeff: (u64, u64),
 
     /// Active BlockFetch peer flag.
     ///
@@ -2002,7 +1995,6 @@ impl ConnectionLifecycleManager {
     /// * `chain_db` — Shared ChainDB reference
     /// * `byron_epoch_length` — Byron epoch length in slots
     /// * `security_param` — Ouroboros k (rollback limit); 2160 mainnet, 432 preview
-    /// * `active_slots_coeff` — Shelley genesis active slots coefficient (0.05 on mainnet/preview)
     /// * `metrics` — Prometheus metrics handle for recording peer latencies
     /// * `mempool` — Shared mempool for TxSubmission2 tx relay
     /// * `peer_failure_tx` — The run loop's channel of reports about peers
@@ -2025,7 +2017,6 @@ impl ConnectionLifecycleManager {
         header_shadow: Arc<super::header_shadow::HeaderShadow>,
         byron_epoch_length: u64,
         security_param: u64,
-        active_slots_coeff: (u64, u64),
         metrics: Arc<NodeMetrics>,
         mempool: Arc<Mempool>,
         peer_failure_tx: mpsc::Sender<(SocketAddr, PeerFailureKind)>,
@@ -2056,7 +2047,6 @@ impl ConnectionLifecycleManager {
             header_shadow,
             byron_epoch_length,
             security_param,
-            active_slots_coeff,
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
             fetch_turns: Default::default(),
@@ -4091,7 +4081,6 @@ impl ConnectionLifecycleManager {
         let at_the_end = self.header_shadow.clone();
         let byron_epoch_length = self.byron_epoch_length;
         let security_param = self.security_param;
-        let active_slots_coeff = self.active_slots_coeff;
         let metrics = self.metrics.clone();
         let gsm_event_tx = self.gsm_event_tx.clone();
         let peer_registry = self.peer_registry.clone();
@@ -4137,7 +4126,6 @@ impl ConnectionLifecycleManager {
                         header_shadow,
                         byron_epoch_length,
                         security_param,
-                        active_slots_coeff,
                         metrics.clone(),
                         clean_end.stop.clone(),
                         gsm_event_tx,
@@ -6096,7 +6084,6 @@ impl ConnectionLifecycleManager {
             header_shadow,
             432_000,
             2160,
-            (1, 20),
             Arc::new(crate::metrics::NodeMetrics::new()),
             Arc::new(dugite_mempool::Mempool::new(
                 dugite_mempool::MempoolConfig::default(),
@@ -6174,7 +6161,6 @@ impl ConnectionLifecycleManager {
             header_shadow,
             432_000,
             2160,
-            (1, 20),
             Arc::new(crate::metrics::NodeMetrics::new()),
             Arc::new(dugite_mempool::Mempool::new(
                 dugite_mempool::MempoolConfig::default(),
@@ -8517,7 +8503,7 @@ pub(crate) mod tests {
         lc.block_fetch_grace_period = GRACE;
         let states = in_genesis_state(&mut lc, state, None);
         let csj = crate::csj::CsjRegistry::new(true, 1000);
-        set_active_slots_and_csj(&mut lc, (1, 20), csj.clone());
+        set_csj(&mut lc, csj.clone());
         set_max_range(&mut lc, max_range);
         let (fetched_tx, fetched) = mpsc::channel(8);
         set_fetched_blocks_tx(&mut lc, fetched_tx);
@@ -9276,13 +9262,8 @@ pub(crate) mod tests {
         count.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Set the active slots coefficient and turn CSJ on.
-    pub(crate) fn set_active_slots_and_csj(
-        lc: &mut ConnectionLifecycleManager,
-        active_slots_coeff: (u64, u64),
-        csj: Arc<crate::csj::CsjRegistry>,
-    ) {
-        lc.active_slots_coeff = active_slots_coeff;
+    /// Turn CSJ on.
+    pub(crate) fn set_csj(lc: &mut ConnectionLifecycleManager, csj: Arc<crate::csj::CsjRegistry>) {
         lc.csj = Some(csj);
     }
 
@@ -9609,7 +9590,6 @@ pub(crate) mod tests {
         drop(ledger);
         lc.byron_epoch_length = node.byron_epoch_length;
         lc.security_param = node.consensus.security_param;
-        lc.active_slots_coeff = (1, 2);
         let (fetched_tx, fetched_rx) = mpsc::channel(64);
         lc.fetched_blocks_tx = fetched_tx;
         (lc, failure_rx, fetched_rx)

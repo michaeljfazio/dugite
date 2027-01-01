@@ -317,7 +317,6 @@ async fn manager(h: &Harness) -> ConnectionLifecycleManager {
     lc.consensus_seed = Arc::new(h.node.consensus.clone());
     lc.header_shadow = h.node.header_shadow.clone();
     lc.byron_epoch_length = h.node.byron_epoch_length;
-    lc.active_slots_coeff = (1, 2);
     lc
 }
 

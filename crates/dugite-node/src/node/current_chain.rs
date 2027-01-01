@@ -55,8 +55,8 @@ pub(super) struct CurrentChainCheck {
     k: u64,
     /// Our tip when the two chains last met. The outer `None`: not asked yet.
     met_at: Option<Option<Hash32>>,
-    /// See [`Self::intersection_is_gone`].
-    gone: bool,
+    /// See [`Self::take_oldest`].
+    oldest: Option<dugite_primitives::block::Point>,
 }
 
 impl CurrentChainCheck {
@@ -77,21 +77,21 @@ impl CurrentChainCheck {
             gsm,
             k,
             met_at: None,
-            gone: false,
+            oldest: None,
         }
     }
 
     /// The candidate starts at a new intersection.
     pub(super) fn start_again(&mut self) {
         self.met_at = None;
-        self.gone = false;
+        self.oldest = None;
         self.stored.clear();
     }
 
-    /// Our immutable tip has passed the intersection before the peer sent anything.
-    /// The two chains no longer meet, whatever our tip, until there is a new one.
-    pub(super) fn intersection_is_gone(&mut self) {
-        self.gone = true;
+    /// The block before our last k when the two chains last met, if our tip had changed.
+    /// What the peer's chain has before it is gone.
+    pub(super) fn take_oldest(&mut self) -> Option<dugite_primitives::block::Point> {
+        self.oldest.take()
     }
 
     /// The candidate loses its headers after `point`.
@@ -166,9 +166,6 @@ impl CurrentChainCheck {
     /// Whether the peer's candidate meets our current chain in its last k blocks or
     /// in the block before them.
     pub(super) async fn intersects(&mut self) -> bool {
-        if self.gone {
-            return false;
-        }
         let db = self.chain_db.read().await;
         let tip = db.visible_tip();
         let tip = tip
@@ -193,6 +190,7 @@ impl CurrentChainCheck {
         };
         self.trim(&candidate, shared, depth);
         self.met_at = Some(tip_hash);
+        self.oldest = Some(db.oldest_rollback_point(self.k));
         true
     }
 

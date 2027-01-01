@@ -5,8 +5,8 @@
 
 use super::connection_lifecycle::tests::{
     candidate_of, candidates_of, has_candidate, header_shadow_of, in_genesis_state,
-    ledger_moved_to, pending_blocks, set_active_slots_and_csj, set_historicity_cutoff,
-    show_our_chain, stop_chainsync,
+    ledger_moved_to, pending_blocks, set_csj, set_historicity_cutoff, show_our_chain,
+    stop_chainsync,
 };
 use super::connection_lifecycle::PendingHeader;
 use super::current_chain::CurrentChainCheck;
@@ -36,7 +36,7 @@ impl Us {
 
     /// Store block `n`, in slot `n`. It is adopted if it extends our tip. The sessions
     /// know the header states of our chain, and have not heard of a new ledger tip.
-    async fn store(&mut self, n: u64, block: Hash32, parent: Hash32) {
+    pub(super) async fn store(&mut self, n: u64, block: Hash32, parent: Hash32) {
         let mut db = self.db.write().await;
         db.add_block(block, SlotNo(n), BlockNo(n), parent, b"block".to_vec())
             .unwrap();
@@ -64,7 +64,7 @@ impl Us {
     }
 
     /// Switch to a chain that leaves ours after block `fork`: its blocks up to `len`.
-    async fn switch(&mut self, fork: u64, len: u64) {
+    pub(super) async fn switch(&mut self, fork: u64, len: u64) {
         let on = |n| hash(if n > fork { 7 } else { 0 }, n);
         for n in fork + 1..=len {
             self.store(n, on(n), on(n - 1)).await;
@@ -325,7 +325,7 @@ async fn the_dynamo_offers_no_jump_to_a_header_that_is_gone() {
     let mut us = Us::at(100);
     in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
     let csj = CsjRegistry::new(true, 1_000);
-    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    set_csj(&mut us.lc, csj.clone());
     let mut peer = us.follow_from(90).await;
     let b91 = peer.headers(90, 91, hash(0, 90)).await;
     let last = peer.headers(91, 93, b91).await;
@@ -359,7 +359,7 @@ async fn a_jump_before_the_first_header_goes_to_the_intersection() {
     let mut us = Us::at(100);
     in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
     let csj = CsjRegistry::new(true, 1_000);
-    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    set_csj(&mut us.lc, csj.clone());
     let mut peer = us.follow();
     peer.offer().await;
     peer.found(ours(90), ours(90)).await;
@@ -375,7 +375,7 @@ async fn an_objector_is_followed_from_a_new_intersection() {
     let mut us = Us::at(100);
     in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
     let csj = CsjRegistry::new(true, 1_000);
-    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    set_csj(&mut us.lc, csj.clone());
     // The dynamo has block 150 right after our block 90.
     let dynamo = "192.0.2.18:3001".parse().unwrap();
     csj.register(dynamo, false, WithOrigin::At(90));
@@ -857,7 +857,7 @@ async fn a_header_that_waits_has_the_jumpers_follow() {
     let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), RANGE);
     in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
     let csj = CsjRegistry::new(true, 2 * K);
-    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    set_csj(&mut us.lc, csj.clone());
     let mut dynamo = us.follow_from(100).await;
     let its_addr = "192.0.2.18:3001".parse().unwrap();
     let mut jumper = us.follow_at(its_addr);
@@ -941,8 +941,10 @@ async fn the_header_list_of_a_peer_does_not_grow_with_the_chain() {
     }
 }
 
-/// The peer rolls back to a header of its own that is older than our last k blocks.
-/// We could not switch to what follows, so its next header has the client ask again.
+/// The peer rolls back to a header of its own that is older than our last k blocks. We
+/// could not switch to what follows. The peer's header 201 has had Haskell cut its chain
+/// off at block 160 (`intersectsWithCurrentChain`), so `attemptRollback` does not find
+/// block 155.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_before_our_last_k_blocks_is_noticed() {
     let mut us = Us::at(100);
@@ -956,12 +958,11 @@ async fn a_rollback_before_our_last_k_blocks_is_noticed() {
     peer.headers(200, 201, *chain.last().unwrap()).await;
     let back = *chain[55].as_bytes();
     assert!(us.candidate().position(155, &back).is_none(), "test setup");
-    peer.roll_back(Wire::Specific(155, back)).await;
-    peer.requested().await;
-    peer.header_in_slot(156, 210, Some(back)).await;
-    peer.has_none().await;
-    let end = Ok(ChainSyncClientResult::NoMoreIntersection);
-    assert_eq!(us.ended().await, end);
+    let to = Wire::Specific(155, back);
+    peer.roll_back(to.clone()).await;
+    let done = peer.answer_all(to).await;
+    let end = Ok(ChainSyncClientResult::RolledBackPastIntersection);
+    assert_eq!((us.ended().await, done), (end, true));
 }
 
 /// Our chain left the peer's some blocks ago. The list keeps the last k blocks of
