@@ -1220,11 +1220,6 @@ pub enum TxValidationError {
     ByronTxOutInContext {
         source: ContextTxOutSource,
     },
-    MultiAssetNotConserved {
-        policy: String,
-        input_side: i128,
-        output_side: i128,
-    },
     /// `ExUnitsTooBigUTxO` (Conway UTXO tag 14): the summed redeemer budget
     /// against `maxTxExUnits`.
     ExUnitsExceeded {

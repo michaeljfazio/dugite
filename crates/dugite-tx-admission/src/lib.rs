@@ -1266,15 +1266,6 @@ pub fn convert_validation_error(
         VE::ReferenceInputsNotDisjointFromInputs(inputs) => {
             TxValidationError::ReferenceInputsNotDisjointFromInputs { inputs }
         }
-        VE::MultiAssetNotConserved {
-            policy,
-            input_side,
-            output_side,
-        } => TxValidationError::MultiAssetNotConserved {
-            policy,
-            input_side,
-            output_side,
-        },
         VE::ExUnitsExceeded {
             total_mem,
             total_steps,

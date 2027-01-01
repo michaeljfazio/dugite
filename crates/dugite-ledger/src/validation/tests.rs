@@ -1162,6 +1162,64 @@ mod tests {
         );
     }
 
+    /// A transaction without any input is told what it lacks too, and one failure holds the coin
+    /// and the tokens: `validateInputSetEmptyUTxO` and `validateValueNotConservedUTxO` are a
+    /// `runTest` each (cardano-ledger 12.0.1 `Babbage/Rules/Utxo.hs` L372-385,
+    /// `Dijkstra/Rules/Utxo.hs` L366-400, where the second is asked with `isValid` only).
+    #[test]
+    fn value_is_balanced_over_no_input_as_well() {
+        use dugite_primitives::era::Era;
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let policy = Hash28::from_bytes([10u8; 28]);
+        let token = AssetName::new(b"Token".to_vec()).unwrap();
+        let of_token = |n: u128| BTreeMap::from([(policy, BTreeMap::from([(token.clone(), n)]))]);
+        let judged = |tx: &Transaction| {
+            let errors = validate_transaction(tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+            let balance: Vec<_> = errors
+                .iter()
+                .filter_map(|e| match e {
+                    ValidationError::ValueNotConserved {
+                        consumed, produced, ..
+                    } => Some((consumed.clone(), produced.clone())),
+                    _ => None,
+                })
+                .collect();
+            let no_inputs = errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::NoInputs));
+            (no_inputs, balance)
+        };
+        for era in [Era::Conway, Era::Dijkstra] {
+            let mut tx = make_simple_tx(present.clone(), 9_800_000, 200_000);
+            tx.era = era;
+            let minted = BTreeMap::from([(token.clone(), 5i64)]);
+            tx.body.mint.insert(policy, minted);
+            let (no_inputs, balance) = judged(&tx);
+            assert!(!no_inputs);
+            assert_eq!(balance.len(), 1, "{era:?}: one for coin and tokens");
+            assert_eq!(
+                (balance[0].0.coin, balance[0].1.coin),
+                (10_000_000, 10_000_000)
+            );
+            assert_eq!(balance[0].0.multi_asset, of_token(5), "{era:?}");
+            assert!(balance[0].1.multi_asset.is_empty());
+
+            tx.body.inputs.clear();
+            tx.body.mint = BTreeMap::from([(policy, BTreeMap::from([(token.clone(), -7i64)]))]);
+            let (no_inputs, balance) = judged(&tx);
+            assert!(no_inputs);
+            assert_eq!(balance.len(), 1, "{era:?}: also without inputs");
+            assert_eq!((balance[0].0.coin, balance[0].1.coin), (0, 10_000_000));
+            assert!(balance[0].0.multi_asset.is_empty());
+            assert_eq!(balance[0].1.multi_asset, of_token(7), "{era:?}");
+
+            tx.is_valid = false;
+            let asked = era == Era::Conway;
+            assert_eq!(judged(&tx).1.len(), usize::from(asked), "{era:?}");
+        }
+    }
+
     /// The same shape with the collateral input present is not flagged for it.
     #[test]
     fn test_non_plutus_present_collateral_is_not_flagged() {
