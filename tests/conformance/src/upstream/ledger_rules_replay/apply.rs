@@ -26,7 +26,7 @@
 //! evolution and the tip update. Those are the effects `project::NOT_COMPARED`
 //! excludes or the comparison does not read; nothing here re-implements a rule.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use dugite_ledger::plutus::SlotConfig;
@@ -89,7 +89,7 @@ fn with_the_text_of_the_spec(failure: Vec<u8>, slot: u64, horizon: u64) -> Vec<u
 
 /// Build dugite's ledger state from a decoded ImpSpec state.
 ///
-/// An error is the import's refusal of the state's reward update: it does not
+/// An error is the import's refusal of the state, or of its reward update: it does not
 /// follow from the rest of the state as dugite computes it.
 pub fn import_state(imp: ImpState) -> Result<(LedgerState, Option<u64>), String> {
     let ImpState {
@@ -107,7 +107,9 @@ pub fn import_state(imp: ImpState) -> Result<(LedgerState, Option<u64>), String>
         RuleKind::NewEpoch => reconstruct_tip_slot(nes.epoch.0, nes.reward_update.is_some()),
     };
     let hs = to_haskell_ledger_state(nes, era, tip_slot, Hash32::from_bytes(TIP_HASH));
-    let mut state = LedgerState::from_haskell_snapshot(&hs);
+    // As the node does, in the ImpSpec's network.
+    let mut state = LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet)
+        .map_err(|e| format!("import refused: {e}"))?;
 
     // Genesis-derived configuration, in the node's order.
     state.set_epoch_length(IMP_EPOCH_LENGTH, IMP_SECURITY_PARAM);
@@ -424,11 +426,18 @@ pub fn apply_newepoch(mut state: LedgerState, signal_epoch: u64) -> Applied {
 /// `Dijkstra/Translation.hs` L118), "since the bookkeeping of the Conway era does not maintain them
 /// reliably". Conway's boundary only takes keys out of that map (`Shelley/Rules/PoolReap.hs`
 /// L214-216; its HARDFORK counts at version 11 alone, `Conway/Rules/HardFork.hs` L75-76), so a key
-/// that was not in it `before` is of the translation.
+/// that was not in it `before` is of the translation. The dump has no state after the translation,
+/// so the new count is held against [`vrf_keys_in_use`] of the pools, which are compared.
 fn without_the_translation(applied: Applied, before: &HashSet<Hash32>) -> Applied {
     let Applied::Accepted(mut state) = applied else {
         return applied;
     };
+    let counted: HashMap<_, _> = (state.certs.vrf_key_hashes.iter())
+        .map(|(key, count)| (*key, *count))
+        .collect();
+    if counted != vrf_keys_in_use(&state) {
+        return Applied::Harness("the VRF keys are not counted from the pools".into());
+    }
     state
         .certs
         .vrf_key_hashes
@@ -459,6 +468,25 @@ fn without_the_translation(applied: Applied, before: &HashSet<Hash32>) -> Applie
         (mark.leios_committee_size, mark.leios_max_key_age) = (0, 0);
     }
     Applied::Accepted(state)
+}
+
+/// `populateVRFKeyHashes` (cardano-ledger-core 12.0.1 `State/CertState.hs` L546-556): how many pools
+/// have each VRF key. Parameters that wait for the next epoch count when they change the key.
+fn vrf_keys_in_use(state: &LedgerState) -> HashMap<Hash32, u64> {
+    let pools = &state.certs.pool_params;
+    let now = pools.values().map(|pool| pool.vrf_keyhash);
+    let waiting = (state.certs.future_pool_params.iter())
+        .filter(|(id, new)| {
+            pools
+                .get(*id)
+                .is_none_or(|old| old.vrf_keyhash != new.vrf_keyhash)
+        })
+        .map(|(_, new)| new.vrf_keyhash);
+    let mut keys = HashMap::new();
+    for key in now.chain(waiting) {
+        *keys.entry(key).or_default() += 1;
+    }
+    keys
 }
 
 fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
