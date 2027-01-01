@@ -26,9 +26,12 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dugite_consensus::EraHistory;
+use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::validation::Phase2Basis;
+use dugite_ledger::LedgerState;
 use dugite_mempool::Mempool;
 use dugite_primitives::block::{Block, Point, ProtocolVersion};
 use dugite_primitives::hash::TransactionHash;
@@ -146,7 +149,7 @@ impl Forger {
         is_tip: bool,
         is_over: &(dyn Fn() -> bool + Sync),
     ) -> Option<Vec<Transaction>> {
-        let base = on.view()?;
+        let mut base = on.view()?;
         let ledger = base.state();
         // Keyed on the tip of the state built on, as the post-block sweep keys it on the
         // block it applied.
@@ -158,6 +161,21 @@ impl Forger {
             self.pool_sync.for_a_block();
         // The scripts of the pool were run on the state after the competing block.
         let basis = basis.filter(|_| is_tip);
+        let ticked;
+        if ledger.epoch_of_slot(slot.0) > ledger.epoch.0 && !self.mempool.is_empty() {
+            let Some(state) = self.in_later_epoch(on, slot, is_over).await else {
+                info!(
+                    target: "forge",
+                    slot = slot.0,
+                    pooled = self.mempool.len(),
+                    "The first block of an epoch has no transactions: there is no ledger state \
+                     of the new epoch in time",
+                );
+                return Some(Vec::new());
+            };
+            ticked = state;
+            base = LedgerView::tip(&ticked);
+        }
         Some(tokio::task::block_in_place(|| {
             forge_snapshot(
                 &self.mempool,
@@ -175,8 +193,32 @@ impl Forger {
         }))
     }
 
+    /// The ledger of `on` after the change to the epoch of `slot`. `None` if `is_over` before it is
+    /// made, or if the change is a hard fork too: no transaction in the mempool is of the new era.
+    ///
+    /// cardano-node waits however long this takes, and has no time left for transactions then
+    /// (`prepareBlock`). The same empty block is made here without the delay.
+    async fn in_later_epoch(
+        &self,
+        on: &BuiltOn,
+        slot: SlotNo,
+        is_over: &(dyn Fn() -> bool + Sync),
+    ) -> Option<LedgerState> {
+        let BuiltOn::Tip(at) = on else {
+            return None;
+        };
+        let at = Arc::clone(at);
+        let ticked = until(is_over, move || at.state.ticked_to_later_epoch(slot)).await??;
+        ticked
+            .inspect_err(|e| {
+                error!(target: "forge", slot = slot.0, "The epoch change failed on a copy: {e}")
+            })
+            .ok()
+    }
+
     /// If the pool leads `slot`, which has not begun, choose the transactions of the block on
-    /// the tip as it is now, until `is_over` (`prepareBlock`).
+    /// the tip as it is now, until `is_over` (`prepareBlock`): none if the slot has begun after
+    /// all. Without `PreparedForging` the node looks no slot ahead.
     pub(super) async fn prepare(
         &mut self,
         session: &ForgingSession<'_>,
@@ -376,6 +418,24 @@ impl Forger {
                 );
                 None
             }
+        }
+    }
+}
+
+/// What `work` gives, unless `is_over` comes first: then it ends on its own.
+pub(super) async fn until<T: Send + 'static>(
+    is_over: &(dyn Fn() -> bool + Sync),
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let mut work = tokio::task::spawn_blocking(work);
+    loop {
+        match tokio::time::timeout(Duration::from_millis(2), &mut work).await {
+            Ok(Ok(done)) => return Some(done),
+            Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime ends.
+            Ok(Err(_)) => return None,
+            Err(_) if is_over() => return None,
+            Err(_) => {}
         }
     }
 }

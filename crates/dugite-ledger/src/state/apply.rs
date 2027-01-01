@@ -31,7 +31,7 @@ use crate::validation::{total_ref_script_size, ValidationError};
 use dugite_primitives::block::{Block, DijkstraBlockCerts, Point};
 use dugite_primitives::era::Era;
 use dugite_primitives::leios::LeiosPoint;
-use dugite_primitives::time::EpochNo;
+use dugite_primitives::time::{EpochNo, SlotNo};
 use dugite_primitives::value::Lovelace;
 use std::sync::Arc;
 use tracing::{debug, error, trace, warn};
@@ -677,6 +677,194 @@ impl LedgerState {
         self.apply_block_impl(block, mode, true)
     }
 
+    /// The part of the tick to `slot` that closes epochs, in the rules of `era`, the slot's. Only
+    /// the chain's own ledger writes the debug dumps.
+    fn cross_epochs(
+        &mut self,
+        slot: SlotNo,
+        era: Era,
+        #[cfg_attr(not(feature = "epoch-state-debug"), allow(unused_variables))] dumps: bool,
+    ) -> Result<(), LedgerError> {
+        // When multiple epochs are skipped (e.g., after offline time or Mithril
+        // import), process each intermediate epoch transition individually.
+        // Dispatched through EraRulesImpl for the block's era (post-HFC).
+        let block_epoch = EpochNo(self.epoch_of_slot(slot.0));
+        // #977: `solidifyNextEpochPParams` runs FIRST, before the boundary or
+        // the prediction — `validatingTickTransition` is
+        //
+        //     (curEpochNo, nes) <- solidifyNextEpochPParams nes0 slot
+        //     nes' <- trans NEWEPOCH (TRC ((), nes, curEpochNo))
+        //
+        // so on a boundary block the solidify happens and is then overwritten
+        // by the reset. That ordering is reproduced rather than optimised away:
+        // it is only unobservable while the reset stays unconditional.
+        if self.era != Era::Byron && self.epochs.protocol_params.protocol_version_major >= 9 {
+            let first_slot_next_epoch = self.first_slot_of_epoch(block_epoch.0.saturating_add(1));
+            crate::state::governance::solidify_next_epoch_pparams(
+                slot.0,
+                first_slot_next_epoch,
+                self.stability_window_3kf,
+                &mut self.gov,
+            );
+        }
+
+        if block_epoch > self.epoch {
+            debug!(
+                "Ledger: epoch transition {} -> {} at slot {}",
+                self.epoch.0, block_epoch.0, slot.0,
+            );
+            while self.epoch < block_epoch {
+                let next_epoch = EpochNo(self.epoch.0.saturating_add(1));
+                let epoch_rules = EraRulesImpl::for_era(era);
+                let epoch_params = self.epochs.protocol_params.clone();
+                let epoch_ctx = RuleContext {
+                    params: &epoch_params,
+                    current_slot: slot.0,
+                    current_epoch: self.epoch,
+                    era,
+                    slot_config: Some(&self.slot_config),
+                    node_network: self.node_network,
+                    genesis_delegates: &self.genesis_delegates,
+                    update_quorum: self.update_quorum,
+                    epoch_length: self.epoch_length,
+                    shelley_transition_epoch: self.shelley_transition_epoch,
+                    byron_epoch_length: self.byron_epoch_length,
+                    stability_window: self.randomness_stabilisation_window,
+                    stability_window_3kf: self.stability_window_3kf,
+                    randomness_stabilisation_window: self.randomness_stabilisation_window,
+                    conway_genesis: self.conway_genesis_init.as_ref(),
+                    dijkstra_genesis: self.dijkstra_genesis.as_deref(),
+                    max_lovelace_supply: self.max_lovelace_supply,
+                    tx_index: 0,
+                    leios_max_key_age: self.leios_max_key_age(),
+                };
+                // #615f: per-epoch-boundary full-state dump fires BEFORE
+                // process_epoch_transition so it captures the END of the
+                // just-ending epoch (matching Haskell's `currentEpoch=N`
+                // last-block-of-N emission).  The post-boundary dump used
+                // to label as `next_epoch` but reflected start-of-N+1
+                // state, which is an OFF-BY-ONE relative to Haskell's
+                // splitter (which takes last-per-epoch).
+                //
+                // We compute the upcoming RUPD here (without applying it)
+                // so the dumper can expose `rewards.total_distributed`
+                // as the rewards ABOUT TO BE applied at this boundary —
+                // mirroring Haskell's `rewardUpdate` JSON field which
+                // shows the queued (un-applied) RUPD.
+                //
+                // The boundary handler then runs and computes the same
+                // RUPD again — compute_reward_update is pure, so this
+                // double-compute is wasteful but byte-exact correct.
+                #[cfg(feature = "epoch-state-debug")]
+                if dumps {
+                    let _reward_accounts_std: std::collections::HashMap<_, _> = self
+                        .certs
+                        .reward_accounts
+                        .iter()
+                        .map(|(k, v)| (*k, *v))
+                        .collect();
+                    // Mirror the boundary handler's pre-AVVM-reserves adjustment at
+                    // the Shelley→Allegra boundary (see `pending_avvm_return`); a
+                    // non-consuming read so `process_epoch_transition` still applies it.
+                    let dbg_reward_reserves = Lovelace(
+                        self.epochs
+                            .reserves
+                            .0
+                            .saturating_sub(self.epochs.pending_avvm_return),
+                    );
+                    let upcoming_rupd = crate::state::rewards::compute_reward_update(
+                        &self.epochs.prev_protocol_params,
+                        &self.epochs.prev_d,
+                        self.epochs.prev_protocol_version_major,
+                        self.epochs.snapshots.go.as_ref(),
+                        &self.epochs.snapshots.bprev_blocks_by_pool,
+                        self.epochs.snapshots.ss_fee,
+                        dbg_reward_reserves,
+                        self.epochs.treasury,
+                        &_reward_accounts_std,
+                        self.epochs.rupd_addrs_rew.as_deref(),
+                        self.epoch_length,
+                        self.shelley_transition_epoch,
+                        self.max_lovelace_supply,
+                        &self.epochs.non_myopic,
+                        self.epochs.rupd_monetary,
+                        // Non-consuming clone, unlike the production call
+                        // site's `.take()` — this debug dump runs BEFORE the
+                        // real boundary handler and must not steal the
+                        // in-flight fold the real computation still needs.
+                        self.epochs.rupd_fold.fold.clone(),
+                    );
+                    crate::state::epoch_state_debug::maybe_dump(
+                        self,
+                        self.epoch.0,
+                        slot.0,
+                        Some(&upcoming_rupd),
+                    );
+                }
+
+                epoch_rules.process_epoch_transition(
+                    next_epoch,
+                    &epoch_ctx,
+                    &mut self.utxo,
+                    &mut self.certs,
+                    &mut self.gov,
+                    &mut self.epochs,
+                    &mut self.consensus,
+                )?;
+                self.epoch = next_epoch;
+                // #11: the startStep-frozen fvAddrsRew set just consumed by this
+                // boundary's RUPD is cleared so the new epoch re-captures it.
+                // (Subsequent skipped-epoch boundaries see None → fall back to
+                // boundary accounts, matching Haskell's forced startStep.)
+                self.epochs.rupd_addrs_rew = None;
+                // #1072: the pulser for the closed epoch has been consumed.
+                // The new epoch starts with none, and re-arms only when a block
+                // lands past its own 4k/f mark.
+                self.epochs.rupd_pulser_started = false;
+                self.epochs.rupd_monetary = None;
+                // #1071: the wire mirror moves with the pair above.
+                self.epochs.rupd_snapshot = None;
+                // The consumed pulser's position goes with it, so the next
+                // epoch's pulser starts at 0. This is the ONLY reset: a count
+                // left over from this epoch would make a fold restored in the
+                // next one replay this epoch's pulses on top of its own.
+                self.epochs.rupd_pulses = 0;
+            }
+        } else if self.era != Era::Byron && self.epochs.protocol_params.protocol_version_major >= 9
+        {
+            // #977: `predictFuturePParams` runs on every NON-boundary tick.
+            // Haskell's NEWEPOCH takes the boundary branch or this one, never
+            // both — which is why this is an `else`.
+            crate::state::governance::predict_future_pparams(&mut self.gov);
+        }
+        Ok(())
+    }
+
+    /// A copy of this state ticked to `slot`, which is in a later epoch: what the transactions of
+    /// the first block of that epoch are judged on (`applyChainTick`). `None` if a hard fork is
+    /// due on the way.
+    ///
+    /// `self` is a copy itself ([`Self::clone_for_mempool`]), which lacks what no transaction
+    /// reads. So does the answer, where the stake snapshot and the DRep distribution that the
+    /// epoch change takes are wrong. Without the fold, the rewards are computed from the
+    /// beginning. Nothing is logged: the block's own application says what happened.
+    pub fn ticked_to_later_epoch(&self, slot: SlotNo) -> Option<Result<Self, LedgerError>> {
+        if self.era_at_slot_after_tick(slot.0) != self.era {
+            return None;
+        }
+        let silent = tracing::subscriber::NoSubscriber::default();
+        Some(tracing::subscriber::with_default(silent, || {
+            let mut ticked = self.clone_for_mempool();
+            ticked.cross_epochs(slot, self.era, false)?;
+            crate::eras::common::adopt_matured_genesis_delegs(
+                slot.0,
+                &mut ticked.future_gen_delegs,
+                &mut ticked.genesis_delegates,
+            );
+            Ok(ticked)
+        }))
+    }
+
     /// Implementation shared by [`apply_block`] (inline drain) and
     /// [`apply_block_defer_phase2`] (deferred drain). When `defer_phase2` is
     /// `true`, Step 8d's `run_phase2_parallel` + fatality loop is skipped and the
@@ -925,10 +1113,6 @@ impl LedgerState {
         }
 
         // ── Step 3: Epoch transitions ─────────────────────────────────────
-        //
-        // When multiple epochs are skipped (e.g., after offline time or Mithril
-        // import), process each intermediate epoch transition individually.
-        // Dispatched through EraRulesImpl for the block's era (post-HFC).
         let block_epoch = EpochNo(self.epoch_of_slot(block.slot().0));
         // #1084: captured BEFORE the while loop below mutates `self.epoch`.
         // Byron's UPIEC arm (`upiec_epoch_transition`) must evaluate against
@@ -939,156 +1123,7 @@ impl LedgerState {
         // doc §2.2, open question §6a).
         let byron_tick_prev_epoch = self.epoch;
 
-        // #977: `solidifyNextEpochPParams` runs FIRST, before the boundary or
-        // the prediction — `validatingTickTransition` is
-        //
-        //     (curEpochNo, nes) <- solidifyNextEpochPParams nes0 slot
-        //     nes' <- trans NEWEPOCH (TRC ((), nes, curEpochNo))
-        //
-        // so on a boundary block the solidify happens and is then overwritten
-        // by the reset. That ordering is reproduced rather than optimised away:
-        // it is only unobservable while the reset stays unconditional.
-        if self.era != Era::Byron && self.epochs.protocol_params.protocol_version_major >= 9 {
-            let first_slot_next_epoch = self.first_slot_of_epoch(block_epoch.0.saturating_add(1));
-            crate::state::governance::solidify_next_epoch_pparams(
-                block.slot().0,
-                first_slot_next_epoch,
-                self.stability_window_3kf,
-                &mut self.gov,
-            );
-        }
-
-        if block_epoch > self.epoch {
-            debug!(
-                "Ledger: epoch transition {} -> {} at slot {}",
-                self.epoch.0,
-                block_epoch.0,
-                block.slot().0,
-            );
-            while self.epoch < block_epoch {
-                let next_epoch = EpochNo(self.epoch.0.saturating_add(1));
-                let epoch_rules = EraRulesImpl::for_era(block.era);
-                let epoch_params = self.epochs.protocol_params.clone();
-                let epoch_ctx = RuleContext {
-                    params: &epoch_params,
-                    current_slot: block.slot().0,
-                    current_epoch: self.epoch,
-                    era: block.era,
-                    slot_config: Some(&self.slot_config),
-                    node_network: self.node_network,
-                    genesis_delegates: &self.genesis_delegates,
-                    update_quorum: self.update_quorum,
-                    epoch_length: self.epoch_length,
-                    shelley_transition_epoch: self.shelley_transition_epoch,
-                    byron_epoch_length: self.byron_epoch_length,
-                    stability_window: self.randomness_stabilisation_window,
-                    stability_window_3kf: self.stability_window_3kf,
-                    randomness_stabilisation_window: self.randomness_stabilisation_window,
-                    conway_genesis: self.conway_genesis_init.as_ref(),
-                    dijkstra_genesis: self.dijkstra_genesis.as_deref(),
-                    max_lovelace_supply: self.max_lovelace_supply,
-                    tx_index: 0,
-                    leios_max_key_age: self.leios_max_key_age(),
-                };
-                // #615f: per-epoch-boundary full-state dump fires BEFORE
-                // process_epoch_transition so it captures the END of the
-                // just-ending epoch (matching Haskell's `currentEpoch=N`
-                // last-block-of-N emission).  The post-boundary dump used
-                // to label as `next_epoch` but reflected start-of-N+1
-                // state, which is an OFF-BY-ONE relative to Haskell's
-                // splitter (which takes last-per-epoch).
-                //
-                // We compute the upcoming RUPD here (without applying it)
-                // so the dumper can expose `rewards.total_distributed`
-                // as the rewards ABOUT TO BE applied at this boundary —
-                // mirroring Haskell's `rewardUpdate` JSON field which
-                // shows the queued (un-applied) RUPD.
-                //
-                // The boundary handler then runs and computes the same
-                // RUPD again — compute_reward_update is pure, so this
-                // double-compute is wasteful but byte-exact correct.
-                #[cfg(feature = "epoch-state-debug")]
-                {
-                    let _reward_accounts_std: std::collections::HashMap<_, _> = self
-                        .certs
-                        .reward_accounts
-                        .iter()
-                        .map(|(k, v)| (*k, *v))
-                        .collect();
-                    // Mirror the boundary handler's pre-AVVM-reserves adjustment at
-                    // the Shelley→Allegra boundary (see `pending_avvm_return`); a
-                    // non-consuming read so `process_epoch_transition` still applies it.
-                    let dbg_reward_reserves = Lovelace(
-                        self.epochs
-                            .reserves
-                            .0
-                            .saturating_sub(self.epochs.pending_avvm_return),
-                    );
-                    let upcoming_rupd = crate::state::rewards::compute_reward_update(
-                        &self.epochs.prev_protocol_params,
-                        &self.epochs.prev_d,
-                        self.epochs.prev_protocol_version_major,
-                        self.epochs.snapshots.go.as_ref(),
-                        &self.epochs.snapshots.bprev_blocks_by_pool,
-                        self.epochs.snapshots.ss_fee,
-                        dbg_reward_reserves,
-                        self.epochs.treasury,
-                        &_reward_accounts_std,
-                        self.epochs.rupd_addrs_rew.as_deref(),
-                        self.epoch_length,
-                        self.shelley_transition_epoch,
-                        self.max_lovelace_supply,
-                        &self.epochs.non_myopic,
-                        self.epochs.rupd_monetary,
-                        // Non-consuming clone, unlike the production call
-                        // site's `.take()` — this debug dump runs BEFORE the
-                        // real boundary handler and must not steal the
-                        // in-flight fold the real computation still needs.
-                        self.epochs.rupd_fold.fold.clone(),
-                    );
-                    crate::state::epoch_state_debug::maybe_dump(
-                        self,
-                        self.epoch.0,
-                        block.slot().0,
-                        Some(&upcoming_rupd),
-                    );
-                }
-
-                epoch_rules.process_epoch_transition(
-                    next_epoch,
-                    &epoch_ctx,
-                    &mut self.utxo,
-                    &mut self.certs,
-                    &mut self.gov,
-                    &mut self.epochs,
-                    &mut self.consensus,
-                )?;
-                self.epoch = next_epoch;
-                // #11: the startStep-frozen fvAddrsRew set just consumed by this
-                // boundary's RUPD is cleared so the new epoch re-captures it.
-                // (Subsequent skipped-epoch boundaries see None → fall back to
-                // boundary accounts, matching Haskell's forced startStep.)
-                self.epochs.rupd_addrs_rew = None;
-                // #1072: the pulser for the closed epoch has been consumed.
-                // The new epoch starts with none, and re-arms only when a block
-                // lands past its own 4k/f mark.
-                self.epochs.rupd_pulser_started = false;
-                self.epochs.rupd_monetary = None;
-                // #1071: the wire mirror moves with the pair above.
-                self.epochs.rupd_snapshot = None;
-                // The consumed pulser's position goes with it, so the next
-                // epoch's pulser starts at 0. This is the ONLY reset: a count
-                // left over from this epoch would make a fold restored in the
-                // next one replay this epoch's pulses on top of its own.
-                self.epochs.rupd_pulses = 0;
-            }
-        } else if self.era != Era::Byron && self.epochs.protocol_params.protocol_version_major >= 9
-        {
-            // #977: `predictFuturePParams` runs on every NON-boundary tick.
-            // Haskell's NEWEPOCH takes the boundary branch or this one, never
-            // both — which is why this is an `else`.
-            crate::state::governance::predict_future_pparams(&mut self.gov);
-        }
+        self.cross_epochs(block.slot(), block.era, true)?;
 
         // #11 startStep capture: the first time this (Shelley+) epoch's
         // block slot crosses `epoch_first_slot + randomness_stabilisation_window`

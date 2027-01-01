@@ -775,7 +775,8 @@ fn pay_at_the_boundary(ls: &mut LedgerState) {
 
 /// Block application makes the epoch change before it judges the block's txs. A withdrawal of the
 /// whole balance is valid at the tip and not after its account is paid, so the first block of the
-/// epoch is forged without it, and applies.
+/// epoch is forged without it, and applies. A payment is in it, and so is a withdrawal of what the
+/// account has after the change, which the mempool refuses before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_first_block_of_an_epoch_takes_no_tx_the_epoch_change_invalidates() {
     tokio::task::block_in_place(|| {
@@ -791,23 +792,34 @@ async fn the_first_block_of_an_epoch_takes_no_tx_the_epoch_change_invalidates() 
         let f = fixture(ls);
         let withdraw = tx_bytes(0, REWARD as i64, &[sk()], withdrawal);
         let withdraw = f.submit_n2c(&withdraw).expect("valid at the tip");
+        let all_then = tx_bytes(1, 2 * REWARD as i64, &[sk()], |b| {
+            withdrawal(b);
+            b.withdrawals.values_mut().for_each(|all| all.0 *= 2);
+        });
+        f.submit_n2c(&all_then).expect_err("not valid at the tip");
+        let decoded = dugite_serialization::decode_transaction(CONWAY, &all_then).unwrap();
+        let all_then = decoded.hash;
+        let pooled = f.mempool.add_tx(all_then, decoded, 300);
+        pooled.expect("pooled all the same");
+        let payment = tx_bytes(2, 0, &[sk()], |_| {});
+        let payment = f.submit_n2c(&payment).expect("valid");
         let ls = f.validator.ledger.blocking_read();
         let (forged, verdict) = forge_and_apply(&f.mempool, &ls, boundary);
         verdict.expect("the node's own ledger applies the block it forged");
-        assert_eq!(forged, vec![]);
+        assert_eq!(forged, vec![all_then, payment]);
 
         // One slot earlier it is still forged, and the pool keeps it either way.
         let (forged, verdict) = forge_and_apply(&f.mempool, &ls, boundary - 1);
         verdict.expect("the node's own ledger applies the block it forged");
-        assert_eq!(forged, vec![withdraw]);
-        assert_eq!(f.mempool.len(), 1);
+        assert_eq!(forged, vec![withdraw, payment]);
+        assert_eq!(f.mempool.len(), 3);
     })
 }
 
-/// The same through the node's own forge step: the empty block is adopted and the epoch changes.
-/// The next block takes the payment that waited in the pool; the withdrawal has left it.
+/// The same through the node's own forge step: the block with the payment is adopted and the epoch
+/// changes. The withdrawal has left the pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_node_adopts_its_empty_first_block_of_an_epoch_and_fills_the_next() {
+async fn the_node_fills_and_adopts_its_first_block_of_an_epoch() {
     let txs = [
         tx_bytes(0, REWARD as i64, &[sk()], withdrawal),
         tx_bytes(1, 0, &[sk()], |_| {}),
@@ -817,7 +829,7 @@ async fn the_node_adopts_its_empty_first_block_of_an_epoch_and_fills_the_next() 
     let payment = dugite_serialization::decode_transaction(CONWAY, &txs[1]).unwrap();
 
     let (slot, hash, forged) = forge_next(&mut h, EPOCH_LENGTH..2 * EPOCH_LENGTH, tip).await;
-    assert_eq!(forged, vec![]);
+    assert_eq!(forged, vec![payment.hash]);
     assert_eq!(h.ledger_epoch().await, 1);
     let account = cred(&sk()).to_typed_hash32();
     let ledger = h.node.ledger_state.clone();
@@ -827,5 +839,6 @@ async fn the_node_adopts_its_empty_first_block_of_an_epoch_and_fills_the_next() 
     );
 
     let (_, _, forged) = forge_next(&mut h, slot + 1..2 * EPOCH_LENGTH, (slot, hash)).await;
-    assert_eq!(forged, vec![payment.hash]);
+    assert_eq!(forged, vec![]);
+    assert!(h.node.mempool.is_empty());
 }

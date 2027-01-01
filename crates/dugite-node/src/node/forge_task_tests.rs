@@ -386,6 +386,18 @@ async fn preparing_ends_when_the_slot_begins() {
     assert_eq!(txs(&ours.expect("we lead the slot")), pool[..2]);
 }
 
+/// An epoch change that takes longer than there is time for holds up no block.
+#[tokio::test]
+async fn work_that_is_not_done_in_time_is_not_waited_for() {
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let started = std::time::Instant::now();
+    let soon = || started.elapsed() > Duration::from_millis(20);
+    let work = move || ended.recv().is_ok();
+    assert_eq!(super::forge_task::until(&soon, work).await, None);
+    drop(end);
+    assert_eq!(super::forge_task::until(&|| false, || 1).await, Some(1));
+}
+
 /// The copies follow the visible chain, while somebody forges on a chain that is near the clock.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_ledger_is_copied_at_every_tip_that_is_needed() {

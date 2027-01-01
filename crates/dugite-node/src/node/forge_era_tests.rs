@@ -612,10 +612,10 @@ async fn a_forged_block_reruns_phase2_when_the_pools_verdicts_are_of_another_ver
     assert_eq!(txs, vec![payment], "the failing script is not in the block");
 }
 
-/// The boundary enacts protocol version 10. The first block after it takes no pooled tx, its sync
-/// re-runs Phase-2 and evicts the tx whose script fails, and the next block takes the payment.
+/// The boundary enacts protocol version 10. The first block after it takes the payment and leaves
+/// out the tx whose script fails in that version, and the sync with it evicts that one.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_blocks_after_a_pv_change_leave_out_a_failing_script() {
+async fn the_first_block_after_a_pv_change_leaves_out_a_failing_script() {
     use dugite_primitives::transaction::GovAction;
     let mut h = Harness::new(9).await;
     let _parent = h.bootstrap(Era::Conway, 9).await;
@@ -637,8 +637,8 @@ async fn the_blocks_after_a_pv_change_leave_out_a_failing_script() {
         },
     )
     .await;
-    let (first, txs) = forged_txs(&mut h, 2 * EPOCH_LENGTH, 2 * EPOCH_LENGTH + 100).await;
-    assert_eq!(txs, vec![], "the first block of the epoch");
+    let (_, txs) = forged_txs(&mut h, 2 * EPOCH_LENGTH, 2 * EPOCH_LENGTH + 100).await;
+    assert_eq!(txs, vec![payment], "the first block of the epoch");
     {
         let ls = h.node.ledger_state.read().await;
         let pv = ls.epochs.protocol_params.protocol_version_major;
@@ -647,13 +647,7 @@ async fn the_blocks_after_a_pv_change_leave_out_a_failing_script() {
             "the boundary moved the ledger, not only the forecast"
         );
     }
-    assert_eq!(
-        h.node.mempool.tx_hashes_ordered(),
-        vec![payment],
-        "the first block's sync evicted the failing script and nothing else"
-    );
-    let (_, txs) = forged_txs(&mut h, first + 1, 3 * EPOCH_LENGTH - 1).await;
-    assert_eq!(txs, vec![payment], "the failing script is not in the block");
+    assert!(h.node.mempool.is_empty(), "the failing script was evicted");
 }
 
 /// A slot inside the ledger's own epoch needs no tick: the era is the ledger's,

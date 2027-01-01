@@ -351,8 +351,8 @@ pub(super) fn sync_pool(
 /// `Mempool/Impl/Common.hs` L338-357). That differs only while the tip is in the last slot of an
 /// epoch: then the epoch change is in the state there, and not here, because it takes seconds on
 /// mainnet and a copy of the ledger. A tx that only the change makes valid or invalid is judged so
-/// at the sync after the next block. The forger takes no pooled tx into the first block of an
-/// epoch ([`forge_snapshot`]), so none of them reaches a block meanwhile.
+/// at the sync after the next block. The forger judges the txs of the first block of an epoch on
+/// the changed state ([`forge_snapshot`]), so none of them reaches a block meanwhile.
 ///
 /// The era is that of the ledger, not the era history's: the history can be ahead of a ledger that
 /// was rolled back over a hard fork, and the parameters are the ledger's.
@@ -561,17 +561,14 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
 /// the competing block. There the pool's Phase-2 results are not used, and every candidate's
 /// scripts run again: they were obtained on the state after the competing block.
 ///
-/// The first block of an epoch takes NO pooled tx. Block application makes the epoch change
-/// first: it pays rewards, retires pools, enacts and expires proposals. Here only the parameters
-/// are ticked, so a tx that the epoch change invalidates (a withdrawal of the balance of an
-/// account that is paid there) would be selected, and our own ledger would refuse the block.
-/// Haskell judges on the ticked state (`computeSnapshot`, ouroboros-consensus 5.5.0.0
-/// `Mempool/Impl/Common.hs`) and can fill that block; an empty one keeps the slot.
+/// For the first block of an epoch `base` has to be ticked already
+/// ([`LedgerState::ticked_to_later_epoch`]): the epoch change pays rewards, retires pools, enacts
+/// and expires proposals, and the txs are judged on what it leaves (`computeSnapshot`,
+/// ouroboros-consensus 5.5.0.0 `Mempool/Impl/Common.hs`). On a `base` of an earlier epoch nothing
+/// is selected: a tx that the change invalidates would make our own ledger refuse the block.
 ///
-/// Limits (shared with admission, see the module doc of `reapply_tx_for_mempool`): the tick is
-/// modelled for the PARAMETER change only; a governance enactment other than a parameter
-/// update, a committee change, and the re-decode of pooled txs in a new era at a hard fork are
-/// not applied at the tick. The era sweep after the fork block handles the last.
+/// Limit: pooled txs are not read again in the new era of a hard fork, so the first block of an
+/// era has none. The sync after it reads them again.
 ///
 /// The pool may be behind the ledger: it is synced by a task of its own ([`super::pool_sync`]).
 /// Nothing here relies on its being in step. Every tx taken is judged on `base`, and what a tx
@@ -597,13 +594,6 @@ pub(crate) fn forge_snapshot(
     }
     let ls = base.state();
     if ls.epoch_of_slot(forge_slot.0) > ls.epoch.0 {
-        tracing::info!(
-            target: "forge",
-            slot = forge_slot.0,
-            epoch = ls.epoch_of_slot(forge_slot.0),
-            pooled = mempool.len(),
-            "First block of an epoch: forging without mempool transactions"
-        );
         return Vec::new();
     }
     snapshot_at(
@@ -1157,9 +1147,13 @@ pub(super) mod tests {
         slot: u64,
     ) -> (Vec<Hash32>, Result<(), dugite_ledger::state::LedgerError>) {
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let ticked = (ls.epoch_of_slot(slot) > ls.epoch.0)
+            .then(|| ls.ticked_to_later_epoch(SlotNo(slot)))
+            .flatten()
+            .map(|ticked| ticked.expect("the epoch change"));
         let forged = forge_snapshot(
             pool,
-            &LedgerView::tip(ls),
+            &LedgerView::tip(ticked.as_ref().unwrap_or(ls)),
             &slot_config(),
             SlotNo(slot),
             Some(&basis),
