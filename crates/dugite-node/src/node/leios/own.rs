@@ -169,7 +169,7 @@ impl LeiosNet {
         }
     }
 
-    pub(super) fn store_own(&self, point: LeiosPoint, made: &OwnEndorserBlock) {
+    pub(in crate::node) fn store_own(&self, point: LeiosPoint, made: &OwnEndorserBlock) {
         let started = Instant::now();
         let transactions = made.transactions.iter().map(Vec::as_slice).enumerate();
         let transactions: Vec<(usize, &[u8])> = transactions.collect();

@@ -145,6 +145,29 @@ async fn what_does_not_fit_the_block_is_endorsed() {
     assert_eq!(tip, Point::Specific(block.slot(), *block.hash()));
 }
 
+/// The disk refuses our endorser block. Our block does not wait for it and is made, but we offer
+/// nothing that we cannot give, and would not certify it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_endorser_block_that_cannot_be_stored_is_not_offered() {
+    let mut f = Forging::new(|_| ()).await;
+    // The store makes its directory with the first file.
+    let leios = f.h.node.database_path.join("leios");
+    std::fs::create_dir_all(&leios).unwrap();
+    std::fs::write(leios.join("volatile"), b"no directory").unwrap();
+    let block = f.forge(true).await;
+    let point = announced(&block).expect("it announces one");
+
+    let net = tokio::spawn(Arc::clone(&f.net).run());
+    let made = OwnEndorserBlock::of(&f.pooled[1..]).unwrap();
+    let again = Arc::clone(&f.net);
+    let stored = tokio::task::spawn_blocking(move || again.store_own(point, &made));
+    stored.await.unwrap();
+    assert_eq!(told(&f.net).await.len(), 1, "the announcement only");
+    assert!(!f.net.store.is_complete_and_volatile(point));
+    assert!(!net.is_finished(), "the node goes on");
+    net.abort();
+}
+
 /// Nothing is left for an endorser block, or there is no room or no use for one.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_endorser_block_is_announced_without_need() {
