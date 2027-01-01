@@ -316,3 +316,21 @@ impl Layout {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SECTIONS;
+    use crate::schema::KNOWN_PARAMS;
+
+    /// The editor shows the consensus parameters under the name of their section in the file.
+    #[test]
+    fn the_consensus_parameters_have_one_section() {
+        let (name, keys) = SECTIONS.iter().find(|(s, _)| *s == "Consensus").unwrap();
+        for key in *keys {
+            let def = KNOWN_PARAMS.iter().find(|def| def.key == *key);
+            assert_eq!(def.expect(key).section, *name, "{key}");
+        }
+        let shown = KNOWN_PARAMS.iter().filter(|def| def.section == *name);
+        assert_eq!(shown.count(), keys.len());
+    }
+}

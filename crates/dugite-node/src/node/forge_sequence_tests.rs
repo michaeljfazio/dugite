@@ -816,6 +816,20 @@ async fn the_first_block_of_an_epoch_takes_no_tx_the_epoch_change_invalidates() 
     })
 }
 
+/// A block that is not prepared has the whole time for its transactions, however long the epoch
+/// change takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_epoch_change_takes_no_time_from_the_transactions() {
+    let payment = tx_bytes(0, 0, &[sk()], |_| {});
+    let (mut h, tip) = forging_node(std::slice::from_ref(&payment)).await;
+    let payment = dugite_serialization::decode_transaction(CONWAY, &payment).unwrap();
+    let forger = h.node.forger();
+    forger.select_for = std::time::Duration::from_secs(3);
+    forger.tick_takes = std::time::Duration::from_secs(4);
+    let (_, _, forged) = forge_next(&mut h, EPOCH_LENGTH..2 * EPOCH_LENGTH, tip).await;
+    assert_eq!(forged, vec![payment.hash]);
+}
+
 /// The same through the node's own forge step: the block with the payment is adopted and the epoch
 /// changes. The withdrawal has left the pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
