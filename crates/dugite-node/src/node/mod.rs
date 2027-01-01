@@ -1900,7 +1900,7 @@ pub struct Node {
     last_volatile_wal_sync: Instant,
 
     /// Makes this node's blocks. `run` gives it to its task.
-    forger: Option<forge_task::Forger>,
+    forger: Option<Box<forge_task::Forger>>,
 
     /// Block ingestion back-pressure flag set by the disk monitor.
     ///
@@ -7228,7 +7228,7 @@ impl Node {
             blocks: own_blocks_tx,
             shutdown: shutdown_rx.clone(),
         };
-        tasks.spawn_may_end("forging", forging.run());
+        tasks.spawn_may_end("forging", Box::pin(forging.run()));
 
         // A SIGHUP that replaced the forging credentials.
         let mut forging_rx = self.forging.subscribe();
@@ -14329,7 +14329,7 @@ impl Node {
         }
     }
 
-    fn new_forger(&self) -> forge_task::Forger {
+    fn new_forger(&self) -> Box<forge_task::Forger> {
         let context = forge_check::ForgeContext::new(
             self.visible_chain.ledgers(),
             self.ledger_seq.clone(),
@@ -14337,7 +14337,7 @@ impl Node {
             self.metrics.clone(),
             &self.consensus,
         );
-        let mut forger = forge_task::Forger::new(
+        let mut forger = Box::new(forge_task::Forger::new(
             self.forging.clone(),
             context,
             self.mempool.clone(),
@@ -14345,7 +14345,7 @@ impl Node {
             self.era_history.clone(),
             self.ledger_halt.subscribe(),
             self.config.node_protocol_version(),
-        );
+        ));
         forger.prepares = self.config.prepares_blocks();
         #[cfg(test)]
         {
@@ -14368,7 +14368,7 @@ impl Node {
     /// The copy that the forger reads becomes that of the ledger as it is, whose tip is no
     /// block that was shown if the test has put it there.
     pub(crate) async fn copy_ledger_for_forger(&self) {
-        let copy = self.ledger_state.read().await.clone_for_mempool();
+        let copy = Box::new(self.ledger_state.read().await.clone_for_mempool());
         let db = self.chain_db.read().await;
         self.visible_chain.publish(&db, copy);
     }

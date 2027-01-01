@@ -441,3 +441,25 @@ async fn the_ledger_is_copied_at_every_tip_that_is_needed() {
     h.node.show_applied_chain(Step::Tick).await;
     assert_eq!(tips(), (None, None), "nobody forges");
 }
+
+/// What a future holds across its awaits is on the stack of everything that makes or moves it. With
+/// one ledger by value in `show_applied_chain`, a start of the node needed 120 KB more, and a test
+/// of it overflowed its stack. Whatever makes one of these larger belongs in a box.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_futures_of_the_node_hold_no_ledger_by_value() {
+    use std::mem::{size_of, size_of_val};
+    let mut h = Harness::new(PV).await;
+    let (_stop, shutdown) = watch::channel(false);
+    let show = size_of_val(&h.node.show_applied_chain(Step::Tick));
+    let replay = size_of_val(&h.node.replay_ledger_from_storage(shutdown));
+    let run = size_of_val(&h.node.run_until_stopped());
+    let node = size_of::<super::Node>();
+    let sizes = format!("show {show}, replay {replay}, run {run}, node {node}");
+    assert!(
+        show < size_of::<dugite_ledger::LedgerState>() / 4,
+        "{sizes}"
+    );
+    assert!(replay < 24 * 1024, "{sizes}");
+    assert!(run < 56 * 1024, "{sizes}");
+    assert!(node < 6 * 1024, "{sizes}");
+}

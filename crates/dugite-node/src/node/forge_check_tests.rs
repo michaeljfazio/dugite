@@ -149,7 +149,7 @@ async fn a_block_applied_during_the_check_is_built_on() {
     assert_eq!(db.show_chain_to(&at), dugite_storage::Shown::Moved);
     h.node
         .visible_chain
-        .publish(&db, ledger.read().await.clone_for_mempool());
+        .publish(&db, Box::new(ledger.read().await.clone_for_mempool()));
     drop(db);
     let ours = forge.await.expect("a block of ours");
     assert_eq!(ours.prev_hash(), between.hash());
