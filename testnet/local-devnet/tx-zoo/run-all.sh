@@ -244,7 +244,7 @@ for cat in "${SELECTED[@]}"; do
         [ -e "$s" ] || continue
         sname="$(basename "$s")"
         zoo_info "  --> $sname"
-        if ! "$s" 2>>"$ZOO_LOGS/$(basename "$s" .sh).log"; then
+        if ! zoo_run_case "$s"; then
             zoo_fail "  $sname EXITED non-zero (see $ZOO_LOGS/$(basename "$s" .sh).log)"
             EXIT_RC=1
         fi

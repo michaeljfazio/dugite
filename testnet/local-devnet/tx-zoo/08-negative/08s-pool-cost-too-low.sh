@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 08s — Rule 1h: pool registration with cost below min_pool_cost (StakePoolCostTooLow).
+# In Dijkstra the same registration is valid.
 set -euo pipefail
 . "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/lib/tx-zoo-common.sh"
 
@@ -73,5 +74,12 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --signing-key-file "$WA_STAKE_SKEY" \
     --out-file       "$SIGNED"
 
-# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
-zoo_expect_failure "$NAME" "pool-cost-too-low submit" "$SIGNED" ""
+# Dijkstra has no minimum pool cost: cardano-ledger 12.0.1 Dijkstra/Rules/Pool.hs L154,
+# "StakePoolCostTooLowPOOL has been removed in Dijkstra".
+if [ "$LD_CLI_ERA" = dijkstra ]; then
+    zoo_expect_accepted "$NAME" "$SIGNED" "$ADDR"
+    exit $?
+fi
+
+# cardano-node 12.0.1's own refusal, recorded on 2027-01-01.
+zoo_expect_failure "$NAME" "pool-cost-too-low submit" "$SIGNED" "StakePoolCostTooLowPOOL"

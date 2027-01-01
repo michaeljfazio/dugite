@@ -55,10 +55,10 @@ build_and_submit_expect_reject() {
     signed="$ZOO_BUILT/$NAME.$polarity.signed"
     reg_out=$((script_amt - FEE))
 
-    local extra=()
-    [ "$polarity" = "invalid" ] && extra+=(--script-invalid)
+    local extra=() cli=cardano-cli
+    [ "$polarity" = "invalid" ] && { extra+=(--script-invalid); cli="$ZOO_CLI_FLAGGED"; }
 
-    cardano-cli conway transaction build-raw \
+    "$cli" conway transaction build-raw \
         --tx-in         "$script_txin" \
         --tx-in-script-file "$SCRIPT" \
         --tx-in-inline-datum-present \
@@ -73,11 +73,16 @@ build_and_submit_expect_reject() {
         "${extra[@]}" \
         --protocol-params-file "$PPARAMS" \
         --out-file      "$raw" >/dev/null
-    cardano-cli conway transaction sign \
+    "$cli" conway transaction sign \
         --testnet-magic "$LD_MAGIC" \
         --tx-body-file  "$raw" \
         --signing-key-file "$ZOO_PAY_SKEY" \
         --out-file      "$signed" >/dev/null
+
+    if [ "$polarity" = invalid ] && [ "$LD_CLI_ERA" = dijkstra ]; then
+        zoo_expect_flag_refused "$NAME" "$signed" || return 1
+        exit 0
+    fi
 
     # Past-horizon TTL must be rejected at admission (CollectError /
     # TimeTranslationPastHorizon) — for BOTH polarities.

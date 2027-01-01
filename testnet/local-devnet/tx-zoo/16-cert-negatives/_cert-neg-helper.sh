@@ -31,24 +31,24 @@ expect_cert_rejection() {
         zoo_record "$name" FAIL "" "accepted-expected-$want"
         return 1
     fi
+    # cardano-node has a constructor for every reason asked here. A reason that arrives as the text of
+    # a MempoolFailure may contain the name all the same, so this comes before the look for the name.
+    if grep -q 'MempoolFailure' <<<"$out"; then
+        zoo_fail "$name: degraded to a MempoolFailure instead of $want (#979)"
+        zoo_record "$name" FAIL "" "degraded-to-mempool-failure-want-$want"
+        return 1
+    fi
     local matched
-    matched=$(echo "$out" | grep -oE "$want" | head -1)
+    matched=$(echo "$out" | grep -oE "$want" | head -1 || true)
     if [ -n "$matched" ]; then
         zoo_ok "$name: rejected with $matched${note:+ ($note)}"
         zoo_record "$name" PASS "" "rejected-$matched"
         return 0
     fi
-    # A generic mempool failure is the specific regression these guard, so
-    # call it out by name rather than lumping it in with "wrong reason".
-    if grep -q 'ConwayMempoolFailure' <<<"$out"; then
-        zoo_fail "$name: degraded to ConwayMempoolFailure instead of $want (#979)"
-        zoo_record "$name" FAIL "" "degraded-to-mempool-failure-want-$want"
-        return 1
-    fi
     local got
     got=$(echo "$out" | grep -oE '\(Conway[A-Za-z]*Failure[^)]*|[A-Za-z]+DELEG|[A-Za-z]*POOL' \
-          | head -1 | tr -d ',' | cut -c1-110)
-    [ -z "$got" ] && got=$(echo "$out" | grep -m1 Error | tr -d ',' | cut -c1-110)
+          | head -1 | tr -d ',' | cut -c1-110 || true)
+    [ -z "$got" ] && got=$(echo "$out" | grep -m1 Error | tr -d ',' | cut -c1-110 || true)
     zoo_fail "$name: rejected, but as '${got}' not $want"
     zoo_record "$name" FAIL "" "rejected-wrong-reason-want-$want"
     return 1

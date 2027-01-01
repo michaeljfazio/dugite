@@ -97,5 +97,5 @@ zoo_build_step "$NAME" cardano-cli conway transaction sign \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --out-file       "$SIGNED"
 
-# Not measured: no refusal of this transaction by cardano-node has been recorded yet.
-zoo_expect_failure "$NAME" "invalid-prev-gov-action-id submit" "$SIGNED" "" "root=${ROOT:0:16}"
+# cardano-ledger 12.0.1, Conway/Rules/Gov.hs L566; Dijkstra's Gov.hs has the same constructor.
+zoo_expect_failure "$NAME" "invalid-prev-gov-action-id submit" "$SIGNED" "InvalidPrevGovActionId" "root=${ROOT:0:16}"

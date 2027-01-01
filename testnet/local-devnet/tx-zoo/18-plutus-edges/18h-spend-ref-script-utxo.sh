@@ -40,7 +40,7 @@
 #    `cardano-cli debug transaction view` on the built body: "reference
 #    inputs" duplicates "inputs" verbatim) — so a self-referencing spend is
 #    structurally indistinguishable from 18f's plain non-disjoint-inputs
-#    case. At this devnet's PV10 (inside dugite's documented 8<PV<11 window,
+#    case. At PV10 (inside dugite's documented 8<PV<11 window,
 #    phase1.rs Rule 9 / Haskell's `disjointRefInputs`), that is
 #    `BabbageNonDisjointRefInputs` — which hits the SAME dugite wire-encoder
 #    bug 18f found (the `ReferenceInputOverlapsInput`/tag-22 payload is

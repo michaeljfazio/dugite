@@ -158,7 +158,8 @@ if [ "$RELAY" != "$BP" ]; then
     exit 1
 fi
 # Equal is not enough: two lost connections are equal too.
-if [ "$(grep -c 'All inputs are spent' <<<"$BP")" -ne 2 ] \
+SPENT=$(zoo_rule_of_era "All inputs are spent" AllInputsAreSpent)
+if [ "$(grep -c "$SPENT" <<<"$BP")" -ne 2 ] \
     || ! grep -q '^one-same-one-fresh: .*BadInputsUTxO.*ValueNotConservedUTxO' <<<"$BP"; then
     zoo_fail "both nodes answer the same, but not for spent inputs:"$'\n'"$BP"
     zoo_record "$NAME" FAIL "$FIRST_TXID" "wrong-reason [${BP//$'\n'/ | }]"

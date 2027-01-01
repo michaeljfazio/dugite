@@ -8,16 +8,15 @@
 # `reference_inputs` is a plain UTXO-level structural rule, independent of
 # whether any script is present.
 #
-# PV-WINDOW CAVEAT (this test is only valid while the devnet stays at PV10):
-# dugite phase-1 (crates/dugite-ledger/src/validation/phase1.rs Rule 9)
-# enforces disjointness ONLY in the window 8 < PV < 11, mirroring Haskell's
-# `disjointRefInputs` exactly (Babbage Rules/Utxo.hs, post cardano-ledger
-# PR #5011). At PV >= 11 the rule relaxes for V1/V2/native scripts and the
-# equivalent check moves into PlutusV3 TxInfo translation as
-# `ConwayContextError::ReferenceInputsNotDisjointFromInputs` (a phase-2
-# BadTranslation, not this phase-1 rejection) — see dugite #470. This
-# script's plain-payment shape (no Plutus involved at all) would then simply
-# be ACCEPTED and this test would need to flip to a positive assertion.
+# The verdict depends on the protocol version, and both arms are asserted
+# (cardano-ledger 12.0.1, eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxo.hs
+# L211-216, `disjointRefInputs`):
+#   8 < PV < 11   refused with BabbageNonDisjointRefInputs
+#   PV >= 11      accepted. Only a PlutusV3 script in the transaction still
+#                 objects (`ReferenceInputsNotDisjointFromInputs`,
+#                 eras/conway/impl/src/Cardano/Ledger/Conway/TxInfo.hs), and
+#                 this plain payment has none.
+# dugite: crates/dugite-ledger/src/validation/phase1.rs, Rule 9.
 set -euo pipefail
 ZOO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ZOO_DIR/lib/tx-zoo-common.sh"
@@ -41,6 +40,12 @@ if cardano-cli conway transaction build \
     SIGNED="$ZOO_BUILT/$NAME.signed"
     cardano-cli conway transaction sign --testnet-magic "$LD_MAGIC" \
         --tx-body-file "$RAW" --signing-key-file "$ZOO_PAY_SKEY" --out-file "$SIGNED" >/dev/null
+    PV=$(jq -r '.protocolVersion.major // empty' "$(zoo_pparams_file)")
+    [ -n "$PV" ] || { zoo_record "$NAME" FAIL "" "harness: no protocol version from $ZOO_SOCKET"; exit 1; }
+    if [ "$PV" -ge 11 ]; then
+        zoo_expect_accepted "$NAME" "$SIGNED" "$ADDR"
+        exit $?
+    fi
     # RED-PROOF: flip WANT above to any other constructor and this must FAIL.
     expect_utxo_rejection "$NAME" "$SIGNED" "$WANT"
     exit $?

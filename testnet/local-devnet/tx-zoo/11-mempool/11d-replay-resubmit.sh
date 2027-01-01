@@ -9,7 +9,8 @@
 # message for one node must equal its message for the other. cardano-node says
 # `ConwayMempoolFailure "All inputs are spent. Transaction has probably already
 # been included"` and nothing else (#2150: dugite said BadInputsUTxO, and this
-# case passed because it only looked for a reason of that kind).
+# case passed because it only looked for a reason of that kind). In Dijkstra it is
+# a constructor of its own, `AllInputsAreSpent`.
 set -euo pipefail
 ZOO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$ZOO_DIR/lib/tx-zoo-common.sh"
@@ -64,6 +65,7 @@ fi
 #    Haskell cardano-bp socket. Both must reject, for the same reason. ─────
 # RED-PROOF: run it against a dugite that answers BadInputsUTxO: both sides
 # reject, and the case must FAIL with "reasons-differ".
+SPENT=$(zoo_rule_of_era "All inputs are spent" AllInputsAreSpent)
 DETAIL=""
 BAD=0
 MISSING=""
@@ -95,7 +97,7 @@ for label_sock in "relay:$ZOO_SOCKET" "cardano-bp:$LD_CARDANO_BP_SOCK"; do
     esac
     # Which of the two wordings is right is cardano-node's to say (compared
     # below); either way it must be about spent inputs, not a lost connection.
-    if grep -qE 'BadInputsUTxO|All inputs are spent' <<<"$OUT"; then
+    if grep -qE "BadInputsUTxO|$SPENT" <<<"$OUT"; then
         zoo_ok "$label: rejected replay ($SHORT)"
         DETAIL="$DETAIL $label=rejected[$SHORT]"
     else

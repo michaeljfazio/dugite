@@ -61,15 +61,15 @@ expect_output_rejection() {
         zoo_record "$name" PASS "" "rejected-$want"
         return 0
     fi
-    if grep -q 'ConwayMempoolFailure' <<<"$out"; then
+    if grep -q 'MempoolFailure' <<<"$out"; then
         zoo_fail "$name: degraded to ConwayMempoolFailure instead of $want (#979)"
         zoo_record "$name" FAIL "" "degraded-to-mempool-failure-want-$want"
         return 1
     fi
     local got
     got=$(echo "$out" | grep -oE '\(Conway[A-Za-z]*Failure[^)]*|[A-Za-z]*OutputTooSmall[A-Za-z]*|[A-Za-z]*UTXO' \
-          | head -1 | tr -d ',' | cut -c1-110)
-    [ -z "$got" ] && got=$(echo "$out" | grep -m1 Error | tr -d ',' | cut -c1-110)
+          | head -1 | tr -d ',' | cut -c1-110 || true)
+    [ -z "$got" ] && got=$(echo "$out" | grep -m1 Error | tr -d ',' | cut -c1-110 || true)
     zoo_fail "$name: rejected, but as '${got}' not $want"
     zoo_record "$name" FAIL "" "rejected-wrong-reason-want-$want"
     return 1

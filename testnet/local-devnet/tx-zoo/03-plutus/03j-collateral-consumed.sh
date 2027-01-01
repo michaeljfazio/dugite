@@ -89,7 +89,7 @@ RAW="$ZOO_BUILT/$NAME.raw"
 SIGNED="$ZOO_BUILT/$NAME.signed"
 PPARAMS=$(zoo_pparams_file)
 REG_OUT=$((SCRIPT_AMT - FEE))
-cardano-cli conway transaction build-raw \
+"$ZOO_CLI_FLAGGED" conway transaction build-raw \
     --tx-in         "$SCRIPT_TXIN" \
     --tx-in-script-file "$SCRIPT" \
     --tx-in-inline-datum-present \
@@ -104,11 +104,15 @@ cardano-cli conway transaction build-raw \
     --script-invalid \
     --protocol-params-file "$PPARAMS" \
     --out-file      "$RAW" >/dev/null
-cardano-cli conway transaction sign \
+"$ZOO_CLI_FLAGGED" conway transaction sign \
     --testnet-magic "$LD_MAGIC" \
     --tx-body-file  "$RAW" \
     --signing-key-file "$ZOO_PAY_SKEY" \
     --out-file      "$SIGNED" >/dev/null
+if [ "$LD_CLI_ERA" = dijkstra ]; then
+    zoo_expect_flag_refused "$NAME" "$SIGNED"
+    exit $?
+fi
 TXID=$(zoo_submit "$SIGNED") || { zoo_record "$NAME" FAIL "" "submit"; exit 1; }
 zoo_wait_inclusion "$TXID" 90 && zoo_record "$NAME" PASS "$TXID" "is_valid=false always-false-v3 consumed=$((COLLAT_AMT - RETURN_AMT))" \
                               || zoo_record "$NAME" FAIL "$TXID" "not-included"
