@@ -4,301 +4,600 @@
 # an entry without an issue. A DECODE_REJECT[_RULE_ACCEPTED] is the Haskell wire decoder's
 # refusal of those exact signal bytes, which dugite shares; only the vectors named in
 # expected.rs DECODE_REJECT_VECTORS may carry one, with the cardano-ledger source cited there.
+# IMPORT_REFUSED: the ImpSpec wrote a state by hand that no chain gives; nothing is compared.
+# REASON_DIFFERS: both refuse, the lists of failures differ (constructor tags; `text` is a
+# failure that dugite can only tell in words).
 # Regenerate only to RECORD a reviewed change (see expected.rs).
-# corpus: conformance-corpus-v20261217-144327
+# corpus: conformance-corpus-v20261231-203432
 # issue #1197: ledger: mark snapshot keeps delegations of zero-stake credentials
-
-# 14 vector(s), issue -: AGREED_REJECT validator=Phase2CollectError pre=none
-LEDGER/test_8482	AGREED_REJECT validator=Phase2CollectError pre=none #55698bfab07b	-
-LEDGER/test_8488	AGREED_REJECT validator=Phase2CollectError pre=none #55698bfab07b	-
-LEDGER/test_8494	AGREED_REJECT validator=Phase2CollectError pre=none #424654646b7a	-
-LEDGER/test_8500	AGREED_REJECT validator=Phase2CollectError pre=none #424654646b7a	-
-LEDGER/test_8503	AGREED_REJECT validator=Phase2CollectError pre=none #9422c3d9fc93	-
-LEDGER/test_8506	AGREED_REJECT validator=Phase2CollectError pre=none #9422c3d9fc93	-
-LEDGER/test_8509	AGREED_REJECT validator=Phase2CollectError pre=none #7c5f02a919c7	-
-LEDGER/test_8512	AGREED_REJECT validator=Phase2CollectError pre=none #7c5f02a919c7	-
-LEDGER/test_8515	AGREED_REJECT validator=Phase2CollectError pre=none #4e25353ac1d1	-
-LEDGER/test_8518	AGREED_REJECT validator=Phase2CollectError pre=none #4e25353ac1d1	-
-LEDGER/test_8524	AGREED_REJECT validator=Phase2CollectError pre=none #54a399487de3	-
-LEDGER/test_8530	AGREED_REJECT validator=Phase2CollectError pre=none #54a399487de3	-
-LEDGER/test_8536	AGREED_REJECT validator=Phase2CollectError pre=none #05f1cc6c5750	-
-LEDGER/test_8542	AGREED_REJECT validator=Phase2CollectError pre=none #05f1cc6c5750	-
-
-# 12 vector(s), issue -: AGREED_REJECT validator=TtlExpired pre=none
-LEDGER/test_7931	AGREED_REJECT validator=TtlExpired pre=none #b4d1334daf8c	-
-LEDGER/test_7932	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
-LEDGER/test_7935	AGREED_REJECT validator=TtlExpired pre=none #b4d1334daf8c	-
-LEDGER/test_7936	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
-LEDGER/test_7939	AGREED_REJECT validator=TtlExpired pre=none #b4d1334daf8c	-
-LEDGER/test_7940	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
-LEDGER/test_7947	AGREED_REJECT validator=TtlExpired pre=none #d79191ce8649	-
-LEDGER/test_7948	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
-LEDGER/test_7951	AGREED_REJECT validator=TtlExpired pre=none #d79191ce8649	-
-LEDGER/test_7952	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
-LEDGER/test_7955	AGREED_REJECT validator=TtlExpired pre=none #d79191ce8649	-
-LEDGER/test_7956	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
-
-# 11 vector(s), issue -: AGREED_REJECT validator=MalformedProposal pre=none
-LEDGER/test_6171	AGREED_REJECT validator=MalformedProposal pre=none #614ffb0c3a62	-
-LEDGER/test_6174	AGREED_REJECT validator=MalformedProposal pre=none #db74198f78d4	-
-LEDGER/test_6177	AGREED_REJECT validator=MalformedProposal pre=none #1e507d47e991	-
-LEDGER/test_6180	AGREED_REJECT validator=MalformedProposal pre=none #84a70f913790	-
-LEDGER/test_6183	AGREED_REJECT validator=MalformedProposal pre=none #b18d950ec7a0	-
-LEDGER/test_6186	AGREED_REJECT validator=MalformedProposal pre=none #9748c6554592	-
-LEDGER/test_6189	AGREED_REJECT validator=MalformedProposal pre=none #6b162b883676	-
-LEDGER/test_6192	AGREED_REJECT validator=MalformedProposal pre=none #03d5e2546cc2	-
-LEDGER/test_6195	AGREED_REJECT validator=MalformedProposal pre=none #c37fced19f67	-
-LEDGER/test_6198	AGREED_REJECT validator=MalformedProposal pre=none #e2b29ee0f297	-
-LEDGER/test_6201	AGREED_REJECT validator=MalformedProposal pre=none #ade76d1b0914	-
-
-# 10 vector(s), issue -: AGREED_REJECT validator=Phase2ContextError pre=none
-LEDGER/test_8140	AGREED_REJECT validator=Phase2ContextError pre=none #f1bd1b3f856b	-
-LEDGER/test_8396	AGREED_REJECT validator=Phase2ContextError pre=none #2a675cb7437a	-
-LEDGER/test_8423	AGREED_REJECT validator=Phase2ContextError pre=none #132f9c85d3b5	-
-LEDGER/test_8428	AGREED_REJECT validator=Phase2ContextError pre=none #132f9c85d3b5	-
-LEDGER/test_8435	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
-LEDGER/test_8442	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
-LEDGER/test_8446	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
-LEDGER/test_8450	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
-LEDGER/test_8453	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
-LEDGER/test_8456	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
-
-# 5 vector(s), issue -: AGREED_REJECT validator=ExtraDatumWitness pre=none
-LEDGER/test_8050	AGREED_REJECT validator=ExtraDatumWitness pre=none #325b86ed58ac	-
-LEDGER/test_8077	AGREED_REJECT validator=ExtraDatumWitness pre=none #325b86ed58ac	-
-LEDGER/test_8098	AGREED_REJECT validator=ExtraDatumWitness pre=none #325b86ed58ac	-
-LEDGER/test_8151	AGREED_REJECT validator=ExtraDatumWitness pre=none #32271da36176	-
-LEDGER/test_8165	AGREED_REJECT validator=ExtraDatumWitness pre=none #32271da36176	-
-
-# 5 vector(s), issue -: AGREED_REJECT validator=MissingDatumWitness pre=none
-LEDGER/test_8047	AGREED_REJECT validator=MissingDatumWitness pre=none #e6d9e8d6c857	-
-LEDGER/test_8074	AGREED_REJECT validator=MissingDatumWitness pre=none #e6d9e8d6c857	-
-LEDGER/test_8095	AGREED_REJECT validator=MissingDatumWitness pre=none #e6d9e8d6c857	-
-LEDGER/test_8154	AGREED_REJECT validator=MissingDatumWitness pre=none #c3ec39dcbd75	-
-LEDGER/test_8168	AGREED_REJECT validator=MissingDatumWitness pre=none #c3ec39dcbd75	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none
-LEDGER/test_8065	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #eb0a561fc9ae	-
-LEDGER/test_8068	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #384224ba724c	-
-LEDGER/test_8143	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #eb0a561fc9ae	-
-LEDGER/test_8157	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #eb0a561fc9ae	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=InvalidPrevGovActionId pre=none
-LEDGER/test_5820	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
-LEDGER/test_5826	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
-LEDGER/test_5832	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #8aa379ffd015	-
-LEDGER/test_5841	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e6a3e3de339c	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=MissingInputWitness pre=none
-LEDGER/test_7991	AGREED_REJECT validator=MissingInputWitness pre=none #c18d1e242bc4	-
-LEDGER/test_8062	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f57bd	-
-LEDGER/test_8089	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f57bd	-
-LEDGER/test_8109	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f57bd	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=MissingScriptWitness pre=none
-LEDGER/test_7993	AGREED_REJECT validator=MissingScriptWitness pre=none #c955f391f0ac	-
-LEDGER/test_8056	AGREED_REJECT validator=MissingScriptWitness pre=none #5d242fba8613	-
-LEDGER/test_8083	AGREED_REJECT validator=MissingScriptWitness pre=none #a3f2c379b730	-
-LEDGER/test_8103	AGREED_REJECT validator=MissingScriptWitness pre=none #9ddff9236eac	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=NotYetValid pre=none
-LEDGER/test_7942	AGREED_REJECT validator=NotYetValid pre=none #05bc08f57bae	-
-LEDGER/test_7945	AGREED_REJECT validator=NotYetValid pre=none #05bc08f57bae	-
-LEDGER/test_7958	AGREED_REJECT validator=NotYetValid pre=none #a37b0215a5ae	-
-LEDGER/test_7961	AGREED_REJECT validator=NotYetValid pre=none #a37b0215a5ae	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=NotYetValid+TtlExpired pre=none
-LEDGER/test_7943	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #f9814c1004e1	-
-LEDGER/test_7944	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #5834074c1387	-
-LEDGER/test_7959	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #45cff8806cbd	-
-LEDGER/test_7960	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #32fd8819bd17	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=Phase2NoCostModel pre=none
-LEDGER/test_8211	AGREED_REJECT validator=Phase2NoCostModel pre=none #f93bea7b2843	-
-LEDGER/test_8248	AGREED_REJECT validator=Phase2NoCostModel pre=none #35bb257d7405	-
-LEDGER/test_8285	AGREED_REJECT validator=Phase2NoCostModel pre=none #e42756cf1e76	-
-LEDGER/test_8386	AGREED_REJECT validator=Phase2NoCostModel pre=none #e42756cf1e76	-
-
-# 4 vector(s), issue -: AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none
-LEDGER/test_8053	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #8d8b543b4336	-
-LEDGER/test_8080	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #77461b0f3898	-
-LEDGER/test_8545	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #8d2275afbba3	-
-LEDGER/test_8548	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #e2eb088a4537	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=DisallowedVoters pre=none
-LEDGER/test_6059	AGREED_REJECT validator=DisallowedVoters pre=none #c2e0f1220e30	-
-LEDGER/test_6063	AGREED_REJECT validator=DisallowedVoters pre=none #0a7c9c411b94	-
-LEDGER/test_6071	AGREED_REJECT validator=DisallowedVoters pre=none #538c9d1dcf9f	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none
-LEDGER/test_8059	AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none #916a21e68f31	-
-LEDGER/test_8086	AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none #916a21e68f31	-
-LEDGER/test_8106	AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none #916a21e68f31	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=ExtraneousScriptWitness pre=none
-LEDGER/test_7997	AGREED_REJECT validator=ExtraneousScriptWitness pre=none #77dd15ee748c	-
-LEDGER/test_8148	AGREED_REJECT validator=ExtraneousScriptWitness pre=none #7144bf6b2a3e	-
-LEDGER/test_8162	AGREED_REJECT validator=ExtraneousScriptWitness pre=none #2a041574cc45	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=InsufficientCollateral pre=none
-LEDGER/test_7969	AGREED_REJECT validator=InsufficientCollateral pre=none #719678d1f585	-
-LEDGER/test_7972	AGREED_REJECT validator=InsufficientCollateral pre=none #719678d1f585	-
-LEDGER/test_7975	AGREED_REJECT validator=InsufficientCollateral pre=none #1cfb68ccf144	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none
-LEDGER/test_8196	AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none #fd0236ff6375	-
-LEDGER/test_8233	AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none #fd0236ff6375	-
-LEDGER/test_8270	AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none #fd0236ff6375	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=MissingSpendRedeemer pre=none
-LEDGER/test_8044	AGREED_REJECT validator=MissingSpendRedeemer pre=none #ccf5615b3e6d	-
-LEDGER/test_8071	AGREED_REJECT validator=MissingSpendRedeemer pre=none #dca3f84f7e4d	-
-LEDGER/test_8092	AGREED_REJECT validator=MissingSpendRedeemer pre=none #ccf5615b3e6d	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=NativeScriptFailed pre=none
-LEDGER/test_8041	AGREED_REJECT validator=NativeScriptFailed pre=none #98495b3b1256	-
-LEDGER/test_8308	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
-LEDGER/test_8311	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeMember pre=none
-LEDGER/test_6257	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #8426a44ac348	-
-LEDGER/test_6293	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #35097e7320c1	-
-LEDGER/test_6294	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #8426a44ac348	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none
-LEDGER/test_6133	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #76bbae8e3b29	-
-LEDGER/test_6137	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #398b5874212f	-
-LEDGER/test_6141	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #dfb1915881fc	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=BadInputsUTxO pre=none
-LEDGER/test_7963	AGREED_REJECT validator=BadInputsUTxO pre=none #80ad42302ae7	-
-LEDGER/test_7966	AGREED_REJECT validator=BadInputsUTxO pre=none #81262c54be37	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none
-LEDGER/test_6288	AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none #7d5c2212de35	-
-LEDGER/test_6291	AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none #3c3e995a44a7	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none
-LEDGER/test_5104	AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none #1dcc626f4e67	-
-LEDGER/test_5106	AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none #b8d3a9e4c95c	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none
-LEDGER/test_6098	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #dd7775085d92	-
-LEDGER/test_6101	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #dd7775085d92	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=ProposalCantFollow pre=none
-LEDGER/test_6150	AGREED_REJECT validator=ProposalCantFollow pre=none #dd0692b9ebeb	-
-LEDGER/test_6162	AGREED_REJECT validator=ProposalCantFollow pre=none #86e7eb70ee06	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none
-LEDGER/test_5130	AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none #d07d5b6811f4	-
-LEDGER/test_5228	AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none #d07d5b6811f4	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeVoters pre=none
-LEDGER/test_6305	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #9403ff2e12a2	-
-LEDGER/test_6717	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #821d4b93c44c	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none
-LEDGER/test_6042	AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none #66adc878c6b3	-
-LEDGER/test_6308	AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none #389525d511f2	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=VotersDoNotExist pre=none
-LEDGER/test_6043	AGREED_REJECT validator=VotersDoNotExist pre=none #f391a92ca759	-
-LEDGER/test_6044	AGREED_REJECT validator=VotersDoNotExist pre=none #832d0d455826	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none
-LEDGER/test_6652	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #2c5e32786876	-
-LEDGER/test_6665	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #2c5e32786876	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=AuxiliaryDataHashMismatch pre=none
-LEDGER/test_7996	AGREED_REJECT validator=AuxiliaryDataHashMismatch pre=none #c7417c4df1c8	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=AuxiliaryDataHashWithoutData pre=none
-LEDGER/test_7995	AGREED_REJECT validator=AuxiliaryDataHashWithoutData pre=none #77754ede655c	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=AuxiliaryDataWithoutHash pre=none
-LEDGER/test_7994	AGREED_REJECT validator=AuxiliaryDataWithoutHash pre=none #99f4d7382b2d	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none
-LEDGER/test_6111	AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none #c0339aeb871a	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=DRepAlreadyRegistered pre=none
-LEDGER/test_6283	AGREED_REJECT validator=DRepAlreadyRegistered pre=none #bb4b8fec3c39	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=DRepIncorrectDeposit pre=none
-LEDGER/test_6279	AGREED_REJECT validator=DRepIncorrectDeposit pre=none #9fcd48303440	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=DRepIncorrectRefund pre=none
-LEDGER/test_6281	AGREED_REJECT validator=DRepIncorrectRefund pre=none #c2356323858e	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=DRepNotRegistered pre=none
-LEDGER/test_6284	AGREED_REJECT validator=DRepNotRegistered pre=none #7ce0abe1cd27	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=DRepNotRegistered+ValueNotConserved pre=none
-LEDGER/test_7980	AGREED_REJECT validator=DRepNotRegistered+ValueNotConserved pre=none #e7fa0cdebd38	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=DelegateeDRepNotRegistered pre=none
-LEDGER/test_5226	AGREED_REJECT validator=DelegateeDRepNotRegistered pre=none #1ed713ba9bb5	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=DelegateePoolNotRegistered pre=none
-LEDGER/test_5191	AGREED_REJECT validator=DelegateePoolNotRegistered pre=none #8f63c63687d8	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ExpirationEpochTooSmall pre=none
-LEDGER/test_6107	AGREED_REJECT validator=ExpirationEpochTooSmall pre=none #428f107cecb1	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=GovActionsDoNotExist pre=none
-LEDGER/test_6055	AGREED_REJECT validator=GovActionsDoNotExist pre=none #ec3c0bcec0e6	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=MissingCertificateWitness pre=none
-LEDGER/test_8174	AGREED_REJECT validator=MissingCertificateWitness pre=none #258cbf8617e5	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ProposalDepositIncorrect pre=none
-LEDGER/test_6109	AGREED_REJECT validator=ProposalDepositIncorrect pre=none #e83e5908115a	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ProposalProcedureNetworkIdMismatch+ProposalReturnAccountDoesNotExist pre=none
-LEDGER/test_6202	AGREED_REJECT validator=ProposalProcedureNetworkIdMismatch+ProposalReturnAccountDoesNotExist pre=none #de5dff91a064	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ProposalReturnAccountDoesNotExist pre=none
-LEDGER/test_6104	AGREED_REJECT validator=ProposalReturnAccountDoesNotExist pre=none #cd0eb888ce1b	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=RefScriptsSizeTooBig pre=none
-LEDGER/test_6645	AGREED_REJECT validator=RefScriptsSizeTooBig pre=none #ba28e7f0eaae	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none
-LEDGER/test_8415	AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none #ef016b1ab212	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none
-LEDGER/test_5152	AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none #aaaf68f66859	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyAlreadyRegistered pre=none
-LEDGER/test_5109	AGREED_REJECT validator=StakeKeyAlreadyRegistered pre=none #2d67b1e7b8fb	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyHasNonZeroBalance pre=none
-LEDGER/test_5119	AGREED_REJECT validator=StakeKeyHasNonZeroBalance pre=none #844a04171338	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyNotRegisteredForDeregistration pre=none
-LEDGER/test_5112	AGREED_REJECT validator=StakeKeyNotRegisteredForDeregistration pre=none #afd5bbf9f307	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeRegistrationDepositMismatch pre=none
-LEDGER/test_5148	AGREED_REJECT validator=StakeRegistrationDepositMismatch pre=none #a2b4bd043d4c	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist pre=none
-LEDGER/test_6127	AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist pre=none #e6d79335a6a4	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist+TreasuryWithdrawalsNetworkIdMismatch pre=none
-LEDGER/test_6130	AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist+TreasuryWithdrawalsNetworkIdMismatch pre=none #7c2e9f561086	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ValueNotConserved pre=none
-LEDGER/test_7929	AGREED_REJECT validator=ValueNotConserved pre=none #e9877c75775d	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=WrongNetworkInTxBody pre=none
-LEDGER/test_7962	AGREED_REJECT validator=WrongNetworkInTxBody pre=none #f6a7f359e1f0	-
-
-# 1 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=6f652f1b31bb10fc8643782c1004253bfc3dad548635f7f8c658d84c642b59bd
-LEDGER/test_6164	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=6f652f1b31bb10fc8643782c1004253bfc3dad548635f7f8c658d84c642b59bd #8d348ab64bf6	-
-
-# 1 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=cdd2e247947fea109efdbe156395534b2599df7a94f47ab0774af4767d8e494e
-LEDGER/test_6168	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=cdd2e247947fea109efdbe156395534b2599df7a94f47ab0774af4767d8e494e #aad71c6b4ec0	-
-
-# 1 vector(s), issue -: DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=64432baa5918a71ace08f9a899a863fe1b3582531272484247715c6e391751ef
-LEDGER/test_7998	DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=64432baa5918a71ace08f9a899a863fe1b3582531272484247715c6e391751ef #e959ab9fb972	-
+# issue #2296: n2c: some failures of a refused transaction are told as text, not as cardano-node's own failure
+# issue #2297: n2c: script collection errors are left out of a rejection when another rule failed first
+
+# 86 vector(s), issue -: IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution
+LEDGER/test_8864	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8865	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8866	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8867	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8868	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8869	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8872	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8873	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8875	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8876	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8883	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8884	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8885	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8886	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8890	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8891	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8892	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8904	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8905	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8906	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8908	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8909	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8956	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8957	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_8958	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_9028	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_9029	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_9030	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_9031	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_9032	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16437	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16438	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16439	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16440	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16441	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16442	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16443	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16444	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16445	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16446	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16447	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16448	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16449	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16450	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16451	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16491	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16492	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16493	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16494	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16495	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16496	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16497	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16498	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16499	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16539	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16540	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16541	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16542	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16543	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16544	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16545	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16546	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16547	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16586	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16587	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16588	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16589	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16590	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16591	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16592	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16594	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16595	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16634	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16635	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16636	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16637	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16638	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16639	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16640	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16641	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+LEDGER/test_16642	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+NEWEPOCH/test_16453	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+NEWEPOCH/test_16502	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+NEWEPOCH/test_16549	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+NEWEPOCH/test_16597	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+NEWEPOCH/test_16644	IMPORT_REFUSED import refused: applying the imported DRep pulser's plan produces a governance state that differs from the enact state it carries in: constitution	-
+
+# 48 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.2.0 pre=none
+LEDGER/test_6513	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #f86dcb640e5f	#2296
+LEDGER/test_6617	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #64128ec4ffb5	#2296
+LEDGER/test_7213	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #294b80ea9b89	#2296
+LEDGER/test_7217	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #8b25535a7d5d	#2296
+LEDGER/test_7220	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #f86dcb640e5f	#2296
+LEDGER/test_7230	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #3e70bca78006	#2296
+LEDGER/test_7234	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #93ea4e7eaa3c	#2296
+LEDGER/test_7237	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #2ec9a239c455	#2296
+LEDGER/test_7241	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #f86dcb640e5f	#2296
+LEDGER/test_7594	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #292b8022ed1a	#2296
+LEDGER/test_9183	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #d2336d7eee9f	#2296
+LEDGER/test_9185	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #17313830e764	#2296
+LEDGER/test_9189	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #75455a1b8ecc	#2296
+LEDGER/test_9195	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #d2336d7eee9f	#2296
+LEDGER/test_9200	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #6c31e94efb98	#2296
+LEDGER/test_9202	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #21b169645bef	#2296
+LEDGER/test_9210	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #ea9b2260d226	#2296
+LEDGER/test_9217	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #02c70e5b6111	#2296
+LEDGER/test_9225	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #076f45e17527	#2296
+LEDGER/test_9244	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #c5425fbd3429	#2296
+LEDGER/test_9249	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #02c70e5b6111	#2296
+LEDGER/test_9254	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #076f45e17527	#2296
+LEDGER/test_9317	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #c8f9b4d51993	#2296
+LEDGER/test_9321	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #b0684de89640	#2296
+LEDGER/test_17217	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #824e8a19ae0e	#2296
+LEDGER/test_17220	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #27bde83c63a6	#2296
+LEDGER/test_17223	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #bd06cc0961a3	#2296
+LEDGER/test_17232	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #824e8a19ae0e	#2296
+LEDGER/test_17237	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #27bde83c63a6	#2296
+LEDGER/test_17246	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #9265898cc946	#2296
+LEDGER/test_17261	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #a91f1edcfb8f	#2296
+LEDGER/test_17275	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #98313a3a61f5	#2296
+LEDGER/test_17277	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #39810d1f7bb8	#2296
+LEDGER/test_17282	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #fc6d1178a6de	#2296
+LEDGER/test_17288	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #c1e5116f383d	#2296
+LEDGER/test_17293	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #e84600f87b84	#2296
+LEDGER/test_17299	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #05256ff3698f	#2296
+LEDGER/test_17304	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #b2a1e88de9cc	#2296
+LEDGER/test_17316	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #4b272d6f90ad	#2296
+LEDGER/test_17319	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #f015b8ff5901	#2296
+LEDGER/test_17331	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #249127614642	#2296
+LEDGER/test_17334	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #4e27f7f13dfb	#2296
+LEDGER/test_17349	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #2119db242320	#2296
+LEDGER/test_17365	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #4ee38ab6f7a4	#2296
+LEDGER/test_17375	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #db01ec84f3a2	#2296
+LEDGER/test_17385	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #e4c6d56b95c8	#2296
+LEDGER/test_17394	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #fc8527665130	#2296
+LEDGER/test_17407	REASON_DIFFERS dugite=text haskell=6.2.0 pre=none #0e0872ded1ca	#2296
+
+# 32 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.0.0 pre=none
+LEDGER/test_6105	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #b61007ec0103	#2296
+LEDGER/test_6108	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #b61007ec0103	#2296
+LEDGER/test_6333	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #8c2a2d8ec2ad	#2296
+LEDGER/test_6339	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #26f7dec97c3a	#2296
+LEDGER/test_6342	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #6af877e368fc	#2296
+LEDGER/test_6345	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #cc97d29cf0b8	#2296
+LEDGER/test_6348	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #45b20f947b06	#2296
+LEDGER/test_6356	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #92459d712484	#2296
+LEDGER/test_6362	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #65f78ef307d2	#2296
+LEDGER/test_6410	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #8c2a2d8ec2ad	#2296
+LEDGER/test_6416	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #26f7dec97c3a	#2296
+LEDGER/test_6419	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #6af877e368fc	#2296
+LEDGER/test_6422	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #cc97d29cf0b8	#2296
+LEDGER/test_6425	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #45b20f947b06	#2296
+LEDGER/test_6431	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #92459d712484	#2296
+LEDGER/test_6438	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #65f78ef307d2	#2296
+LEDGER/test_20446	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #88d3a9fd6884	#2296
+LEDGER/test_20451	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #88d3a9fd6884	#2296
+LEDGER/test_20698	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #74910a81e689	#2296
+LEDGER/test_20706	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #76f5f55926f8	#2296
+LEDGER/test_20709	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #feb89c4f3218	#2296
+LEDGER/test_20712	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #d165caa917ca	#2296
+LEDGER/test_20715	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #6f8bea8446ee	#2296
+LEDGER/test_20721	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #a5b3aeac5861	#2296
+LEDGER/test_20727	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #e1b8bb4ab2ca	#2296
+LEDGER/test_20764	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #74910a81e689	#2296
+LEDGER/test_20771	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #76f5f55926f8	#2296
+LEDGER/test_20775	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #feb89c4f3218	#2296
+LEDGER/test_20782	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #d165caa917ca	#2296
+LEDGER/test_20789	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #6f8bea8446ee	#2296
+LEDGER/test_20796	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #a5b3aeac5861	#2296
+LEDGER/test_20802	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #e1b8bb4ab2ca	#2296
+
+# 24 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.0.1 pre=none
+LEDGER/test_6822	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #605c167efa2d	#2296
+LEDGER/test_6824	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #df703f43328c	#2296
+LEDGER/test_6839	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #df703f43328c	#2296
+LEDGER/test_6859	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #8549421aa87d	#2296
+LEDGER/test_6863	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #3616cf49de10	#2296
+LEDGER/test_6884	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #cb9186eaa855	#2296
+LEDGER/test_6887	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #43a592cb1ccc	#2296
+LEDGER/test_6954	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #0ba24ee64fe6	#2296
+LEDGER/test_6956	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #df703f43328c	#2296
+LEDGER/test_9081	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #850c2ecb5e61	#2296
+LEDGER/test_9117	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #9540c0967dfd	#2296
+LEDGER/test_9119	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #54e013d1869a	#2296
+LEDGER/test_9121	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #cdf10da9c608	#2296
+LEDGER/test_9124	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #dd3202aba885	#2296
+LEDGER/test_9125	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #dd3202aba885	#2296
+LEDGER/test_9130	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #d3d2f57049da	#2296
+LEDGER/test_9134	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #39003b48345d	#2296
+LEDGER/test_9136	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #d3d2f57049da	#2296
+LEDGER/test_9138	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #39003b48345d	#2296
+LEDGER/test_9140	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #f51289332f35	#2296
+LEDGER/test_9157	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #850c2ecb5e61	#2296
+LEDGER/test_9164	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #bf812e0edaf1	#2296
+LEDGER/test_9180	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #3212f1699204	#2296
+LEDGER/test_9181	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #c7e3baac35bb	#2296
+
+# 12 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.0 pre=none
+LEDGER/test_19470	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #5d337454dc60	#2296
+LEDGER/test_19473	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #045d39d961fe	#2296
+LEDGER/test_19482	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #d8c65cfd6039	#2296
+LEDGER/test_19486	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #38c45d25d55b	#2296
+LEDGER/test_19492	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #8ca9f76b50a1	#2296
+LEDGER/test_19519	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #7c135e745233	#2296
+LEDGER/test_19520	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #11b42a4b45c7	#2296
+LEDGER/test_19523	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #bba8d9887672	#2296
+LEDGER/test_19527	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #9ec7a75e3ba5	#2296
+LEDGER/test_19529	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #5a1afc864497	#2296
+LEDGER/test_19530	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #02fa58785377	#2296
+LEDGER/test_19552	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #02fa58785377	#2296
+
+# 10 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.5 pre=none
+LEDGER/test_6631	REASON_DIFFERS dugite=text haskell=2.5 pre=none #5dfaa6267ac1	#2296
+LEDGER/test_6651	REASON_DIFFERS dugite=text haskell=2.5 pre=none #5dfaa6267ac1	#2296
+LEDGER/test_6659	REASON_DIFFERS dugite=text haskell=2.5 pre=none #5dfaa6267ac1	#2296
+LEDGER/test_6667	REASON_DIFFERS dugite=text haskell=2.5 pre=none #b470d802b213	#2296
+LEDGER/test_6668	REASON_DIFFERS dugite=text haskell=2.5 pre=none #0749fa6c6e4f	#2296
+LEDGER/test_6677	REASON_DIFFERS dugite=text haskell=2.5 pre=none #63328582aa92	#2296
+LEDGER/test_6680	REASON_DIFFERS dugite=text haskell=2.5 pre=none #0749fa6c6e4f	#2296
+LEDGER/test_6715	REASON_DIFFERS dugite=text haskell=2.5 pre=none #823d53fe9a46	#2296
+LEDGER/test_6728	REASON_DIFFERS dugite=text haskell=2.5 pre=none #823d53fe9a46	#2296
+LEDGER/test_6733	REASON_DIFFERS dugite=text haskell=2.5 pre=none #823d53fe9a46	#2296
+
+# 9 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.2 pre=none
+LEDGER/test_20037	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
+LEDGER/test_20042	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
+LEDGER/test_20043	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
+LEDGER/test_20046	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
+LEDGER/test_20056	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
+LEDGER/test_20057	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
+LEDGER/test_20061	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #0dca940ea416	#2296
+LEDGER/test_20067	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
+LEDGER/test_20068	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #027da62a1ff7	#2296
+
+# 8 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.10 pre=none
+LEDGER/test_6763	REASON_DIFFERS dugite=text haskell=2.10 pre=none #db99932f74ff	#2296
+LEDGER/test_6793	REASON_DIFFERS dugite=text haskell=2.10 pre=none #606fb127bd8c	#2296
+LEDGER/test_6795	REASON_DIFFERS dugite=text haskell=2.10 pre=none #4c02e4e2561f	#2296
+LEDGER/test_6806	REASON_DIFFERS dugite=text haskell=2.10 pre=none #db99932f74ff	#2296
+LEDGER/test_6810	REASON_DIFFERS dugite=text haskell=2.10 pre=none #b918597fa4eb	#2296
+LEDGER/test_6814	REASON_DIFFERS dugite=text haskell=2.10 pre=none #4c29cac02e59	#2296
+LEDGER/test_6820	REASON_DIFFERS dugite=text haskell=2.10 pre=none #6b07159b360c	#2296
+LEDGER/test_20958	REASON_DIFFERS dugite=text haskell=2.10 pre=none #be7c45e47967	#2296
+
+# 8 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none
+LEDGER/test_17058	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+LEDGER/test_17076	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+LEDGER/test_17095	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+LEDGER/test_17114	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+LEDGER/test_17132	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+LEDGER/test_17152	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+LEDGER/test_17188	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+LEDGER/test_17207	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
+
+# 7 vector(s), issue #2297: REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none
+LEDGER/test_5742	REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none #cdfb3e5d1b53	#2297
+LEDGER/test_5771	REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none #25c4889cda47	#2297
+LEDGER/test_5795	REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none #bcf6295648aa	#2297
+LEDGER/test_19653	REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none #cdfb3e5d1b53	#2297
+LEDGER/test_19682	REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none #25c4889cda47	#2297
+LEDGER/test_19703	REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none #bcf6295648aa	#2297
+LEDGER/test_19725	REASON_DIFFERS dugite=1.10 haskell=1.10+1.0.0 pre=none #edea71ff1ad0	#2297
+
+# 7 vector(s), issue #2297: REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none
+LEDGER/test_5757	REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none #f41e357cbcbd	#2297
+LEDGER/test_5789	REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none #2cdc9951fc92	#2297
+LEDGER/test_5807	REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none #2a1853f626fc	#2297
+LEDGER/test_19670	REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none #f41e357cbcbd	#2297
+LEDGER/test_19697	REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none #2cdc9951fc92	#2297
+LEDGER/test_19719	REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none #2a1853f626fc	#2297
+LEDGER/test_19738	REASON_DIFFERS dugite=1.15+1.10 haskell=1.15+1.10+1.0.0 pre=none #3cfa557eb4bd	#2297
+
+# 7 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.3 pre=none
+LEDGER/test_19949	REASON_DIFFERS dugite=text haskell=6.1.3 pre=none #e4a70d237d4d	#2296
+LEDGER/test_20071	REASON_DIFFERS dugite=text haskell=6.1.3 pre=none #62d6c91375a1	#2296
+LEDGER/test_20072	REASON_DIFFERS dugite=text haskell=6.1.3 pre=none #62d6c91375a1	#2296
+LEDGER/test_20075	REASON_DIFFERS dugite=text haskell=6.1.3 pre=none #62d6c91375a1	#2296
+LEDGER/test_20078	REASON_DIFFERS dugite=text haskell=6.1.3 pre=none #926a7631fd4f	#2296
+LEDGER/test_20082	REASON_DIFFERS dugite=text haskell=6.1.3 pre=none #62d6c91375a1	#2296
+LEDGER/test_20085	REASON_DIFFERS dugite=text haskell=6.1.3 pre=none #926a7631fd4f	#2296
+
+# 6 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.16+1.0.0 pre=none
+LEDGER/test_20135	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.16+1.0.0 pre=none #4691be2d3510	#2296
+LEDGER/test_20138	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.16+1.0.0 pre=none #fb21251aed62	#2296
+LEDGER/test_20160	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.16+1.0.0 pre=none #25b9d08dc733	#2296
+LEDGER/test_20165	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.16+1.0.0 pre=none #13727af37c17	#2296
+LEDGER/test_20188	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.16+1.0.0 pre=none #84e681f8a7d8	#2296
+LEDGER/test_20189	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.16+1.0.0 pre=none #6b585bdf2e6d	#2296
+
+# 6 vector(s), issue #2297: REASON_DIFFERS dugite=1.15 haskell=1.15+1.0.0 pre=none
+LEDGER/test_5852	REASON_DIFFERS dugite=1.15 haskell=1.15+1.0.0 pre=none #2f14de75972a	#2297
+LEDGER/test_5874	REASON_DIFFERS dugite=1.15 haskell=1.15+1.0.0 pre=none #2f14de75972a	#2297
+LEDGER/test_19797	REASON_DIFFERS dugite=1.15 haskell=1.15+1.0.0 pre=none #d611ac0ac4ae	#2297
+LEDGER/test_19817	REASON_DIFFERS dugite=1.15 haskell=1.15+1.0.0 pre=none #d611ac0ac4ae	#2297
+LEDGER/test_19838	REASON_DIFFERS dugite=1.15 haskell=1.15+1.0.0 pre=none #d611ac0ac4ae	#2297
+LEDGER/test_20016	REASON_DIFFERS dugite=1.15 haskell=1.15+1.0.0 pre=none #4a6c663a5f32	#2297
+
+# 5 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none
+LEDGER/test_15960	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none #3c16096952d8	#2296
+LEDGER/test_19490	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none #e9c648b606c7	#2296
+LEDGER/test_19491	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none #c6dde057982a	#2296
+LEDGER/test_19499	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none #a0783fd62ded	#2296
+LEDGER/test_19562	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none #a0783fd62ded	#2296
+
+# 5 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.4 pre=none
+LEDGER/test_6594	REASON_DIFFERS dugite=text haskell=2.4 pre=none #578260ae0335	#2296
+LEDGER/test_6639	REASON_DIFFERS dugite=text haskell=2.4 pre=none #955303e51a62	#2296
+LEDGER/test_6648	REASON_DIFFERS dugite=text haskell=2.4 pre=none #57f659e57faf	#2296
+LEDGER/test_6679	REASON_DIFFERS dugite=text haskell=2.4 pre=none #d2a62e2d195b	#2296
+LEDGER/test_6689	REASON_DIFFERS dugite=text haskell=2.4 pre=none #f991dfb1a5e8	#2296
+
+# 4 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.15 pre=none
+LEDGER/test_20142	REASON_DIFFERS dugite=text haskell=6.1.15 pre=none #244ba7ed7bc0	#2296
+LEDGER/test_20170	REASON_DIFFERS dugite=text haskell=6.1.15 pre=none #86d0eee4e376	#2296
+LEDGER/test_20193	REASON_DIFFERS dugite=text haskell=6.1.15 pre=none #438cddab7a30	#2296
+LEDGER/test_20219	REASON_DIFFERS dugite=text haskell=6.1.15 pre=none #b5f54cb3754d	#2296
+
+# 4 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.7 pre=none
+LEDGER/test_20146	REASON_DIFFERS dugite=text haskell=6.1.7 pre=none #ef041619a7b1	#2296
+LEDGER/test_20171	REASON_DIFFERS dugite=text haskell=6.1.7 pre=none #ef041619a7b1	#2296
+LEDGER/test_20197	REASON_DIFFERS dugite=text haskell=6.1.7 pre=none #ef041619a7b1	#2296
+LEDGER/test_20222	REASON_DIFFERS dugite=text haskell=6.1.7 pre=none #ef041619a7b1	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.10+1.0.0 pre=none
+LEDGER/test_20125	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.10+1.0.0 pre=none #7602d71ccbc7	#2296
+LEDGER/test_20153	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.10+1.0.0 pre=none #732082839c79	#2296
+LEDGER/test_20177	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.10+1.0.0 pre=none #964d3fccb5d8	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.13+1.0.0 pre=none
+LEDGER/test_20132	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.13+1.0.0 pre=none #33907c043f4c	#2296
+LEDGER/test_20159	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.13+1.0.0 pre=none #494e8f5245d3	#2296
+LEDGER/test_20182	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.13+1.0.0 pre=none #8a5b67730ab2	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.14+1.0.0 pre=none
+LEDGER/test_20141	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.14+1.0.0 pre=none #aafa72efa2bd	#2296
+LEDGER/test_20167	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.14+1.0.0 pre=none #43b0945475a5	#2296
+LEDGER/test_20194	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.14+1.0.0 pre=none #0a22fe664d7a	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.8+1.0.0 pre=none
+LEDGER/test_20129	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.8+1.0.0 pre=none #9c736697d6a3	#2296
+LEDGER/test_20154	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.8+1.0.0 pre=none #ab8900de06e5	#2296
+LEDGER/test_20183	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.8+1.0.0 pre=none #97685200063e	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.9+1.0.0 pre=none
+LEDGER/test_20124	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.9+1.0.0 pre=none #904a2637f226	#2296
+LEDGER/test_20148	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.9+1.0.0 pre=none #6f6f2ac868a3	#2296
+LEDGER/test_20176	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.9+1.0.0 pre=none #c994abe27ebe	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.3 pre=none
+LEDGER/test_6681	REASON_DIFFERS dugite=text haskell=2.3 pre=none #0babd28a3269	#2296
+LEDGER/test_6732	REASON_DIFFERS dugite=text haskell=2.3 pre=none #6b672c528d6a	#2296
+LEDGER/test_6747	REASON_DIFFERS dugite=text haskell=2.3 pre=none #a511f682716e	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.16 pre=none
+LEDGER/test_20098	REASON_DIFFERS dugite=text haskell=6.1.16 pre=none #1a8f27332da9	#2296
+LEDGER/test_20212	REASON_DIFFERS dugite=text haskell=6.1.16 pre=none #b2b722b0d2d2	#2296
+LEDGER/test_20215	REASON_DIFFERS dugite=text haskell=6.1.16 pre=none #b1cc2b2dcf02	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.17 pre=none
+LEDGER/test_20101	REASON_DIFFERS dugite=text haskell=6.1.17 pre=none #ad072f69e5c7	#2296
+LEDGER/test_20102	REASON_DIFFERS dugite=text haskell=6.1.17 pre=none #99fd6e8c937b	#2296
+LEDGER/test_20105	REASON_DIFFERS dugite=text haskell=6.1.17 pre=none #b04939f4d99b	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.5 pre=none
+LEDGER/test_8941	REASON_DIFFERS dugite=text haskell=6.3.5 pre=none #210c7fe6d95d	#2296
+LEDGER/test_8947	REASON_DIFFERS dugite=text haskell=6.3.5 pre=none #dca537a482ad	#2296
+LEDGER/test_8955	REASON_DIFFERS dugite=text haskell=6.3.5 pre=none #946d652e3a76	#2296
+
+# 3 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.2.0+6.2.0 pre=none
+LEDGER/test_7245	REASON_DIFFERS dugite=text+text haskell=6.2.0+6.2.0 pre=none #e9dfc19de3ed	#2296
+LEDGER/test_9193	REASON_DIFFERS dugite=text+text haskell=6.2.0+6.2.0 pre=none #added0af54eb	#2296
+LEDGER/test_17418	REASON_DIFFERS dugite=text+text haskell=6.2.0+6.2.0 pre=none #266a748a269f	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.12+1.0.0 pre=none
+LEDGER/test_20113	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.12+1.0.0 pre=none #fb18d67f9039	#2296
+LEDGER/test_20118	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.12+1.0.0 pre=none #63234d90420b	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.0.23 pre=none
+LEDGER/test_19348	REASON_DIFFERS dugite=text haskell=1.0.23 pre=none #b4e094a9d6c6	#2296
+LEDGER/test_19381	REASON_DIFFERS dugite=text haskell=1.0.23 pre=none #7b254b55fd15	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.19 pre=none
+LEDGER/test_19892	REASON_DIFFERS dugite=text haskell=1.19 pre=none #ca049ad5b7e7	#2296
+LEDGER/test_19898	REASON_DIFFERS dugite=text haskell=1.19 pre=none #ca049ad5b7e7	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.20 pre=none
+LEDGER/test_19897	REASON_DIFFERS dugite=text haskell=1.20 pre=none #e4df13fe8fe5	#2296
+LEDGER/test_19900	REASON_DIFFERS dugite=text haskell=1.20 pre=none #916ba9e20d86	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.2 pre=none
+LEDGER/test_6695	REASON_DIFFERS dugite=text haskell=2.2 pre=none #89e21b665b90	#2296
+LEDGER/test_6707	REASON_DIFFERS dugite=text haskell=2.2 pre=none #89e21b665b90	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.13 pre=none
+LEDGER/test_20095	REASON_DIFFERS dugite=text haskell=6.1.13 pre=none #c0b652b337b4	#2296
+LEDGER/test_20097	REASON_DIFFERS dugite=text haskell=6.1.13 pre=none #5bf29c80f1e7	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.2.3 pre=none
+LEDGER/test_6718	REASON_DIFFERS dugite=text haskell=6.2.3 pre=none #5f8a08f04d0a	#2296
+LEDGER/test_6727	REASON_DIFFERS dugite=text haskell=6.2.3 pre=none #5f8a08f04d0a	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.2.6 pre=none
+LEDGER/test_6777	REASON_DIFFERS dugite=text haskell=6.2.6 pre=none #6d8a0ebaf52c	#2296
+LEDGER/test_6799	REASON_DIFFERS dugite=text haskell=6.2.6 pre=none #794fffd15571	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.0 pre=none
+LEDGER/test_8931	REASON_DIFFERS dugite=text haskell=6.3.0 pre=none #15e043966039	#2296
+LEDGER/test_9012	REASON_DIFFERS dugite=text haskell=6.3.0 pre=none #98d2187d5ca1	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.10 pre=none
+LEDGER/test_8858	REASON_DIFFERS dugite=text haskell=6.3.10 pre=none #609561665115	#2296
+LEDGER/test_8863	REASON_DIFFERS dugite=text haskell=6.3.10 pre=none #030cc7f99caf	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.5.1 pre=none
+LEDGER/test_15993	REASON_DIFFERS dugite=text haskell=6.5.1 pre=none #e2641312fdc0	#2296
+LEDGER/test_16007	REASON_DIFFERS dugite=text haskell=6.5.1 pre=none #e2641312fdc0	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=2.0.1+2.0.1 pre=none
+LEDGER/test_7185	REASON_DIFFERS dugite=text+text haskell=2.0.1+2.0.1 pre=none #62150a8099b0	#2296
+LEDGER/test_9123	REASON_DIFFERS dugite=text+text haskell=2.0.1+2.0.1 pre=none #5c5198d2d344	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.1.0 pre=none
+LEDGER/test_19483	REASON_DIFFERS dugite=text+text haskell=6.1.0 pre=none #a276b81bc157	#2296
+LEDGER/test_19524	REASON_DIFFERS dugite=text+text haskell=6.1.0 pre=none #4c66d88386d9	#2296
+
+# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.3.16+6.3.16 pre=none
+LEDGER/test_8963	REASON_DIFFERS dugite=text+text haskell=6.3.16+6.3.16 pre=none #0f93366b1c20	#2296
+LEDGER/test_8971	REASON_DIFFERS dugite=text+text haskell=6.3.16+6.3.16 pre=none #0f93366b1c20	#2296
+
+# 1 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=23aaafc6426e9fbc0b4b7bf0a3acfdfe200d962eda867f32c97a5c61b31404f1
+LEDGER/test_1359	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=23aaafc6426e9fbc0b4b7bf0a3acfdfe200d962eda867f32c97a5c61b31404f1 #2e076af6b158	-
+
+# 1 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=31945f0b013c3e5fd99293d1fc2429a8504e92cf2f5fc79932e93e83aee459e8
+LEDGER/test_1355	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=31945f0b013c3e5fd99293d1fc2429a8504e92cf2f5fc79932e93e83aee459e8 #b9e0eec21661	-
+
+# 1 vector(s), issue -: DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=145501ab6c460fd4a6a734f2be03b693aa61a7bc91038cac5f2cf89e27330ff4
+LEDGER/test_5679	DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=145501ab6c460fd4a6a734f2be03b693aa61a7bc91038cac5f2cf89e27330ff4 #59de57339b1b	-
+
+# 1 vector(s), issue -: DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=d8966beffeadd51897d2239a4058e97c6dde93aeab1a361187e6de6a5a07f241
+LEDGER/test_19576	DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=d8966beffeadd51897d2239a4058e97c6dde93aeab1a361187e6de6a5a07f241 #ff093847f68c	-
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.0+text haskell=6.1.0+1.0.0 pre=none
+LEDGER/test_19479	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.0+1.0.0 pre=none #5740de1429da	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.1+text+text+text+text+text+text haskell=6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+1.0.1 pre=none
+LEDGER/test_19537	REASON_DIFFERS dugite=1.0.1+text+text+text+text+text+text haskell=6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+1.0.1 pre=none #bfc1a1b5b422	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.6+text haskell=1.0.6+1.0.23 pre=none
+LEDGER/test_19379	REASON_DIFFERS dugite=1.0.6+text haskell=1.0.6+1.0.23 pre=none #302d3413f4ea	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=3.16+text haskell=6.3.16+3.16 pre=none
+LEDGER/test_8973	REASON_DIFFERS dugite=3.16+text haskell=6.3.16+3.16 pre=none #efea0acf0388	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=4.2+text haskell=6.5.1+4.2 pre=none
+LEDGER/test_15979	REASON_DIFFERS dugite=4.2+text haskell=6.5.1+4.2 pre=none #28bb9b090aa4	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.0.22 pre=none
+LEDGER/test_19111	REASON_DIFFERS dugite=text haskell=1.0.22 pre=none #20bdffdc53f0	#2296
+
+# 1 vector(s), issue #2296,#2297: REASON_DIFFERS dugite=text haskell=1.10+1.0.0 pre=none
+LEDGER/test_19903	REASON_DIFFERS dugite=text haskell=1.10+1.0.0 pre=none #a0fe66ee3b5d	#2296,#2297
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.11 pre=none
+LEDGER/test_6771	REASON_DIFFERS dugite=text haskell=2.11 pre=none #d3ca21f53802	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.12 pre=none
+LEDGER/test_6773	REASON_DIFFERS dugite=text haskell=2.12 pre=none #1236da067c10	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.13 pre=none
+LEDGER/test_6776	REASON_DIFFERS dugite=text haskell=2.13 pre=none #54c2c6964db9	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.7 pre=none
+LEDGER/test_6698	REASON_DIFFERS dugite=text haskell=2.7 pre=none #e105056de06b	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.8 pre=none
+LEDGER/test_6760	REASON_DIFFERS dugite=text haskell=2.8 pre=none #c7a85be2955b	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.9 pre=none
+LEDGER/test_6762	REASON_DIFFERS dugite=text haskell=2.9 pre=none #6c700eee1e95	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.1 pre=none
+LEDGER/test_20036	REASON_DIFFERS dugite=text haskell=6.1.1 pre=none #506def4cfff2	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.10 pre=none
+LEDGER/test_20203	REASON_DIFFERS dugite=text haskell=6.1.10 pre=none #ccad9882c3f7	#2296
+
+# 1 vector(s), issue #2296,#2297: REASON_DIFFERS dugite=text haskell=6.1.13+1.0.0 pre=none
+LEDGER/test_20209	REASON_DIFFERS dugite=text haskell=6.1.13+1.0.0 pre=none #094a5ae67d36	#2296,#2297
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.14 pre=none
+LEDGER/test_20218	REASON_DIFFERS dugite=text haskell=6.1.14 pre=none #f57f7a4add17	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.4 pre=none
+LEDGER/test_20090	REASON_DIFFERS dugite=text haskell=6.1.4 pre=none #a8ec9aa346cf	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.5 pre=none
+LEDGER/test_20086	REASON_DIFFERS dugite=text haskell=6.1.5 pre=none #97c7d4f9e508	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.6 pre=none
+LEDGER/test_20089	REASON_DIFFERS dugite=text haskell=6.1.6 pre=none #b7949615dda6	#2296
+
+# 1 vector(s), issue #2296,#2297: REASON_DIFFERS dugite=text haskell=6.1.8+1.0.0 pre=none
+LEDGER/test_20206	REASON_DIFFERS dugite=text haskell=6.1.8+1.0.0 pre=none #20ebea0c486f	#2296,#2297
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.9 pre=none
+LEDGER/test_20200	REASON_DIFFERS dugite=text haskell=6.1.9 pre=none #8115dff19d2b	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.2.2 pre=none
+LEDGER/test_6694	REASON_DIFFERS dugite=text haskell=6.2.2 pre=none #bdea9f0008f8	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.2.7 pre=none
+LEDGER/test_6772	REASON_DIFFERS dugite=text haskell=6.2.7 pre=none #c129a332733a	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.2.8 pre=none
+LEDGER/test_6768	REASON_DIFFERS dugite=text haskell=6.2.8 pre=none #bb65c4494fed	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.11 pre=none
+LEDGER/test_8889	REASON_DIFFERS dugite=text haskell=6.3.11 pre=none #34b00b622304	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.14 pre=none
+LEDGER/test_8924	REASON_DIFFERS dugite=text haskell=6.3.14 pre=none #88e041bf2132	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.16 pre=none
+LEDGER/test_8871	REASON_DIFFERS dugite=text haskell=6.3.16 pre=none #e66734c7e88b	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.18 pre=none
+LEDGER/test_8916	REASON_DIFFERS dugite=text haskell=6.3.18 pre=none #0e05c5936644	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.2 pre=none
+LEDGER/test_8882	REASON_DIFFERS dugite=text haskell=6.3.2 pre=none #9db0d727427c	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.4 pre=none
+LEDGER/test_8879	REASON_DIFFERS dugite=text haskell=6.3.4 pre=none #de3ed29d66d7	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.6 pre=none
+LEDGER/test_8895	REASON_DIFFERS dugite=text haskell=6.3.6 pre=none #a2ddeb8c12c7	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.7 pre=none
+LEDGER/test_8898	REASON_DIFFERS dugite=text haskell=6.3.7 pre=none #6d5057cf8da2	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.8 pre=none
+LEDGER/test_8903	REASON_DIFFERS dugite=text haskell=6.3.8 pre=none #86c16d7a4a0f	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.9 pre=none
+LEDGER/test_9156	REASON_DIFFERS dugite=text haskell=6.3.9 pre=none #1f79acbcb42f	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+1.0.6 haskell=2.0.1+1.0.6 pre=none
+LEDGER/test_19089	REASON_DIFFERS dugite=text+1.0.6 haskell=2.0.1+1.0.6 pre=none #5a8f540e4cfd	#2296
+
+# 1 vector(s), issue #2296,#2297: REASON_DIFFERS dugite=text+text haskell=1.10+1.20+1.0.0 pre=none
+LEDGER/test_19901	REASON_DIFFERS dugite=text+text haskell=1.10+1.20+1.0.0 pre=none #25399e091393	#2296,#2297
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=2.10+2.13 pre=none
+LEDGER/test_6813	REASON_DIFFERS dugite=text+text haskell=2.10+2.13 pre=none #0bcd322feeb4	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.1.0+6.1.0 pre=none
+LEDGER/test_19539	REASON_DIFFERS dugite=text+text haskell=6.1.0+6.1.0 pre=none #44cbe5e0adae	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.3.18+6.3.14 pre=none
+LEDGER/test_8920	REASON_DIFFERS dugite=text+text haskell=6.3.18+6.3.14 pre=none #130f5b80e291	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.3.6+6.3.7 pre=none
+LEDGER/test_8966	REASON_DIFFERS dugite=text+text haskell=6.3.6+6.3.7 pre=none #1e18bca17d92	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.5.1+6.5.2 pre=none
+LEDGER/test_15996	REASON_DIFFERS dugite=text+text haskell=6.5.1+6.5.2 pre=none #eaae02988b75	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=2.8+2.9+2.10 pre=none
+LEDGER/test_6786	REASON_DIFFERS dugite=text+text+text haskell=2.8+2.9+2.10 pre=none #8e485478dfaf	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=6.1.2 pre=none
+LEDGER/test_17170	REASON_DIFFERS dugite=text+text+text haskell=6.1.2 pre=none #78e93bf541cd	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=6.2.3+6.2.2+6.2.3+6.2.2+2.3 pre=none
+LEDGER/test_6687	REASON_DIFFERS dugite=text+text+text haskell=6.2.3+6.2.2+6.2.3+6.2.2+2.3 pre=none #a4f39cf940f2	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=6.2.5+6.2.5+2.7 pre=none
+LEDGER/test_6704	REASON_DIFFERS dugite=text+text+text haskell=6.2.5+6.2.5+2.7 pre=none #cf75db1c841e	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text+text haskell=2.1+2.6+2.3+2.7 pre=none
+LEDGER/test_6708	REASON_DIFFERS dugite=text+text+text+text haskell=2.1+2.6+2.3+2.7 pre=none #77b4480d83b7	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text+text+text+text+text haskell=6.3.16+6.3.17+6.3.4+6.3.2+6.3.3+6.3.11+6.3.15 pre=none
+LEDGER/test_8968	REASON_DIFFERS dugite=text+text+text+text+text+text+text haskell=6.3.16+6.3.17+6.3.4+6.3.2+6.3.3+6.3.11+6.3.15 pre=none #735eda1889aa	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text+text+text+text+text+text haskell=6.2.1+6.2.4+6.2.3+6.2.2+6.2.5+2.1+2.6+2.3+2.7 pre=none
+LEDGER/test_6712	REASON_DIFFERS dugite=text+text+text+text+text+text+text+text haskell=6.2.1+6.2.4+6.2.3+6.2.2+6.2.5+2.1+2.6+2.3+2.7 pre=none #1bb51ba15402	#2296

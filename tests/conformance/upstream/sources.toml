@@ -52,10 +52,10 @@ tag  = "1.71.0.0"
 
 [ledger-rules]
 # This area builds cardano-ledger + runs ImpSpec with CONFORMANCE_CBOR_DUMP_PATH.
-# The SHA below is the cardano-ledger version we build/run against.
-# Wired up in Phase 4; stub tarball produced until then.
+# The cardano-ledger of cardano-node 12.0.1, ahead of the other areas: its rules are the ones of
+# the Dijkstra era as released, and its vectors carry the predicate failures.
 repo = "IntersectMBO/cardano-ledger"
-sha  = "8af7a3a915a28ddfb091948dadc90b5609376a07"
+sha  = "89d02d31f78cb8116866d10683f08e78c8d40e59"
 
 [cardano-base]
 # cardano-crypto-class 2.6.0.1 (CHaP rev)

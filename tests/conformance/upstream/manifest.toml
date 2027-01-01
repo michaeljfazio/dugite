@@ -15,7 +15,7 @@
 
 [release]
 repo = "michaeljfazio/dugite"
-tag  = "conformance-corpus-v20261217-144327"
+tag  = "conformance-corpus-v20261231-203432"
 
 [area.ouroboros-consensus]
 asset  = "ouroboros-consensus.tar.gz"
@@ -40,7 +40,7 @@ sha256 = "30db7acf2d5e819dd02580e7c35bf8f6f73a237991fd2eba9e0e79db36779021"
 [area.ledger-rules]
 asset  = "ledger-rules.tar.zst"
 target = "ledger-rules"
-sha256 = "43ced5ff50b2a9761794d58e18be41d8a6ae73f02b1f81ebe04ad27fdae917f8"
+sha256 = "80b2a3b08afe3bae8340b09174460eef01d7a9505fd29f9e64e07ef7034186fd"
 
 [area.cardano-base]
 asset  = "cardano-base.tar.gz"

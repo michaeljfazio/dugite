@@ -7,9 +7,9 @@
 //! be bound to the manifest's corpus tag, and contain no harness-error entry.
 
 use dugite_conformance::upstream::ledger_rules_replay::expected::{
-    decode_reject_check, entry_for, gate, issue_for, manifest_tag, pinned_counts,
-    DecodeRejectVector, Entry, Expected, Gate, DECODE_REJECT_VECTORS, DECODE_REJECT_VECTORS_12_0_1,
-    ISSUE_TITLES,
+    decode_reject_check, entry_for, gate, import_refused_observed, issue_for, manifest_tag,
+    pinned_counts, DecodeRejectVector, Entry, Expected, Gate, DECODE_REJECT_VECTORS,
+    IMPORT_REFUSED_CONSTITUTION, ISSUE_TITLES,
 };
 use dugite_conformance::upstream::ledger_rules_replay::replay::{
     decode_reject_observed, HaskellRule, Verdict,
@@ -242,6 +242,75 @@ fn a_mark_delegation_issue_never_absorbs_another_class() {
 }
 
 #[test]
+fn lists_of_failures_that_differ_get_the_issue_that_explains_all_of_it() {
+    let i = |ours: &str, theirs: &str| {
+        let lists = format!("REASON_DIFFERS dugite={ours} haskell={theirs} pre=none #a");
+        issue_for("LEDGER/test_1", &lists).ok().flatten()
+    };
+    let (text, collection, both) = (Some("#2296"), Some("#2297"), Some("#2296,#2297"));
+    for (ours, theirs, issue) in [
+        ("text", "6.1.0", text),
+        ("text", "1.0.0", text),
+        ("text+text", "6.1.2", text),
+        ("1.0.1+text", "6.1.0+1.0.1", text),
+        ("1.0.0+text", "6.1.8+1.0.0", text),
+        ("1.10", "1.10+1.0.0", collection),
+        ("1.15+1.10", "1.15+1.10+1.0.0", collection),
+        ("text", "1.10+1.0.0", both),
+        // One of ours that Haskell does not have, in words or with a tag.
+        ("1.0.1+text", "1.0.1", None),
+        ("1.0.1+1.0.6", "1.0.1", None),
+        ("1.0.1+1.0.1", "1.0.1", None),
+        // One of Haskell's that we do not tell at all.
+        ("1.0.1", "1.0.1+1.0.6", None),
+        ("1.10", "1.10+1.0.6+1.0.0", None),
+        // The same failures with other values.
+        ("1.0.6", "1.0.6", None),
+        ("1.0.0", "1.0.0", None),
+    ] {
+        assert_eq!(i(ours, theirs).as_deref(), issue, "{ours} / {theirs}");
+    }
+    for observed in [
+        "REASON_ORDER dugite=1.10+1.15 haskell=1.15+1.10 pre=none #a",
+        "REASON_DIFFERS dugite=text haskell=1.0.0 pre=pots:fees #a",
+        "REASON_DIFFERS",
+    ] {
+        assert!(issue_for("LEDGER/test_1", observed).is_err(), "{observed}");
+    }
+}
+
+#[test]
+fn one_refusal_of_an_import_is_recorded_and_any_other_is_a_harness_error() {
+    let id = "LEDGER/test_1";
+    let reviewed = import_refused_observed(IMPORT_REFUSED_CONSTITUTION);
+    let v = Verdict::ImportRefused(reviewed.clone());
+    let recorded = exp(&[(id, &reviewed, "-")]);
+    assert_eq!(gate(&recorded, id, &v), Gate::Ok);
+    // One more of them than recorded, and one that is replayed again.
+    assert!(matches!(gate(&exp(&[]), id, &v), Gate::Unknown { .. }));
+    assert!(matches!(
+        gate(&recorded, id, &Verdict::Match),
+        Gate::NowMatches { .. }
+    ));
+    let entry = entry_for(id, &v).unwrap().unwrap();
+    assert_eq!((entry.observed, entry.issue.as_str()), (reviewed, "-"));
+    assert_eq!(
+        Expected::parse(&recorded.render()).unwrap().entries,
+        recorded.entries
+    );
+
+    for other in ["import refused: a pool has no account", "import refused: "] {
+        let other = import_refused_observed(other);
+        let v = Verdict::ImportRefused(other.clone());
+        assert!(entry_for(id, &v).is_err());
+        assert!(matches!(
+            gate(&exp(&[(id, &other, "-")]), id, &v),
+            Gate::HarnessError(_)
+        ));
+    }
+}
+
+#[test]
 fn committed_file_is_bound_to_the_pinned_corpus() {
     let e = Expected::load().expect("the expected-results file must be committed and well formed");
     assert_eq!(
@@ -298,7 +367,7 @@ fn a_corpus_count_is_pinned_for_the_manifest_tag() {
 
 // ── DECODE_REJECT: the Haskell wire decoder's refusal, an explicit per-vector exception ──
 
-const LISTED: &str = "LEDGER/test_6164";
+const LISTED: &str = "LEDGER/test_1355";
 
 fn listed() -> DecodeRejectVector {
     *DECODE_REJECT_VECTORS
@@ -408,12 +477,7 @@ fn another_signal_or_rule_verdict_under_a_listed_id_is_a_harness_error() {
 
 #[test]
 fn every_listed_vector_pins_a_full_signal_digest_and_both_classes_are_distinct() {
-    let of_12_0_1 = DECODE_REJECT_VECTORS_12_0_1;
-    for v in of_12_0_1 {
-        assert!(decode_reject_check(v.id, v.corpus_tag, &v.observed()).is_ok());
-        assert!(decode_reject_check(v.id, &exp(&[]).corpus_tag, &v.observed()).is_err());
-    }
-    for v in DECODE_REJECT_VECTORS.iter().chain(of_12_0_1) {
+    for v in DECODE_REJECT_VECTORS {
         assert_eq!(v.sig_sha256.len(), 64, "{}", v.id);
         assert!(
             v.sig_sha256

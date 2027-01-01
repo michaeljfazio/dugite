@@ -413,7 +413,7 @@ test-conformance-cardano-node:
 test-conformance-ledger-rules-decode:
     DUGITE_REQUIRE_UPSTREAM=1 cargo nextest run -p dugite-conformance --features upstream-conformance --test upstream_tests -E 'test(/^upstream_ledger_rules_decode_/) + test(ledger_rules_signal_decode)'
 
-# ledger-rules: every LEDGER and NEWEPOCH vector APPLIED through dugite and COMPARED with Haskell's st_out (~8,000), plus the checker's own tests.
+# ledger-rules: every LEDGER and NEWEPOCH vector APPLIED through dugite and COMPARED with Haskell's st_out or its failures (~21,000), plus the checker's own tests.
 test-conformance-ledger-rules-apply-compare:
     DUGITE_REQUIRE_UPSTREAM=1 cargo nextest run -p dugite-conformance --features upstream-conformance --test upstream_tests -E 'test(/^upstream_ledger_rules_apply_compare_/) + test(ledger_rules_apply_and_compare) + test(/^ledger_rules_bites::/) + test(/^ledger_rules_contract::/)'
 

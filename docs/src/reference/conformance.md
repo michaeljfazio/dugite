@@ -40,7 +40,7 @@ Fixtures land in `tests/conformance/upstream/fixtures/`, which is gitignored —
 | ouroboros-consensus | IntersectMBO/ouroboros-consensus | Block / header golden files per era | passing |
 | cardano-ledger | IntersectMBO/cardano-ledger | Genesis JSON, CDDL schema, golden transactions | passing |
 | cardano-node | IntersectMBO/cardano-node | Genesis spec files | passing |
-| ledger-rules (ImpSpec) | IntersectMBO/cardano-ledger | Conway-era CBOR STS-rule vectors from ImpSpec, across 11 rule families; LEDGER and NEWEPOCH are applied and compared, the rest decoded | decode checks passing — `SKIP_LIST` empty |
+| ledger-rules (ImpSpec) | IntersectMBO/cardano-ledger | Conway and Dijkstra CBOR STS-rule vectors from ImpSpec; every `LEDGER` and `NEWEPOCH` vector is applied and compared | all states equal; known differences in the failures listed with their issue |
 | cardano-base | IntersectMBO/cardano-base | VRF v03 crypto test vectors | passing |
 | mithril | input-output-hk/mithril | Certificate fixture JSON | passing |
 
@@ -128,29 +128,39 @@ just test-conformance-cardano-node
 
 **Source:** [IntersectMBO/cardano-ledger](https://github.com/IntersectMBO/cardano-ledger) ImpSpec, SHA-pinned in `sources.toml`. The corpus regeneration pipeline builds cardano-ledger from source (GHC 9.6.7 + cabal 3.16, ≈35 min cold / 5 min cached) and runs the upstream ImpSpec conformance suite with `CONFORMANCE_CBOR_DUMP_PATH` set to capture every test vector as CBOR.
 
-**What's validated:** that each captured vector decodes. No ledger rule is applied and no state is compared. Eleven STS-rule families are covered — `NEWEPOCH` and `ConwayNEWEPOCH`, `LEDGER`, `POOL`, `CERT`, `CERTS`, `DELEG`, `GOVCERT`, `GOV`, `ENACT`, and `RATIFY` — across the captured test-case directories. The capture keeps **Conway-era vectors only**: the patched dump records each vector's era (`eraName`), and vectors of other eras (the ImpSpec also runs its Dijkstra specs, whose states do not decode as Conway) are left out and counted, by rule and era, in the corpus's `EXCLUDED_ERAS.txt`. The pinned corpus leaves out 9,471 Dijkstra vectors (8,880 `LEDGER`, 591 `NEWEPOCH`); [#2126](https://github.com/michaeljfazio/dugite/issues/2126) tracks what would let them in. Vector ids keep the dump's numbering. The ledger-rules area ships as `ledger-rules.tar.zst` (zstd, long window) because the gzip tarball exceeds GitHub's 2 GiB release-asset limit. Per rule:
+**What's validated:** every `LEDGER` and `NEWEPOCH` vector is applied through dugite's ledger and compared with Haskell's result. The vectors are those of the cardano-ledger of cardano-node 12.0.1, in both eras that it still runs:
 
-- `LEDGER` and `UTXO`: the signal decodes as a transaction.
-- `POOL`, `CERT`, `CERTS`, `DELEG`, `GOVCERT`, `GOV`, `ENACT`, `RATIFY`: the signal has the expected CBOR shape.
-- `NEWEPOCH`: the signal epoch is greater than the initial epoch and, when the vector ships a post-state, that post-state's epoch equals the signal (Haskell's output against its own input; no Dugite epoch transition runs).
+| Era | `LEDGER` | `NEWEPOCH` |
+|---|---|---|
+| Conway | 8,365 | 684 |
+| Dijkstra | 11,235 | 871 |
 
-The state-comparison helper `compare::compare_states` has no caller. A check that applies the rule through dugite's ledger and compares the result is not implemented yet, so a pass here says nothing about ledger-rule conformance.
+Each vector is decoded with the production Haskell-snapshot decoder, imported through `LedgerState::try_from_haskell_snapshot` and applied through `LedgerState::apply_block`.
 
-Note that an empty `SKIP_LIST` means no vector is skipped *by policy*. A vector can still report `Skipped` at runtime if the runner cannot construct its precondition; that is visible in the run output, not hidden by the list.
+- **Accepted by Haskell:** dugite's validator has to accept as well, and the state after it is compared with Haskell's `st_out` over an enumerated field list (`ledger_rules_replay/project.rs`, which also lists the fields that are not compared and why).
+- **Refused by Haskell:** dugite's validator has to refuse. The verdict is the validator's and not `apply_block`'s, which applies Phase-1-invalid transactions of a confirmed block (#1131). The failures, as the node would send them, have to be the same bytes in the same order.
 
-**LEDGER and NEWEPOCH** (about 8,000 vectors) are the exception: each is decoded with the production Haskell-snapshot decoder, imported through `LedgerState::from_haskell_snapshot`, applied through `LedgerState::apply_block`, and compared with Haskell's `st_out` over an enumerated field list (`ledger_rules_replay/project.rs`, which also lists the fields that are not compared and why). LEDGER accept/reject is dugite's validator's verdict (not `apply_block`'s, which applies Phase-1-invalid transactions of a confirmed block, #1131); a vector Haskell rejected must be rejected by the validator, and its reason is pinned. A transaction dugite's wire decoder refuses is a harness error unless it is listed in `DECODE_REJECT_VECTORS` (`expected.rs`): exact signal bytes (SHA-256), corpus tag, decode error and Haskell's rule verdict, reviewed against the Haskell wire decoder. ImpSpec builds transactions in memory and never decodes them, so a listed vector can be one Haskell's rule *accepted* (a metadata bytes or text leaf over 64 bytes, which `decodeMetadatum` refuses); such vectors are reported as `DECODE_REJECT_RULE_ACCEPTED` and counted separately, with no rule result compared. NEWEPOCH has no coverage of ratification, enactment or expiry until the snapshot import maps `cgsDRepPulsingState` (#1132). A corpus captured from the cardano-ledger of cardano-node 12.0.1 also has the era of each vector (Conway or Dijkstra, both replayed) and the predicate failures of each refused transaction; dugite's failures, as its node would send them, must then be the same bytes, in the same order. Until such a corpus is adopted, `tests/ledger_rules_checks/recorded_dijkstra.rs` replays ledger states and transactions that a cardano-node 12.0.1 recorded. `DUGITE_REPLAY_SURVEY=1` makes `just ledger-rules-replay-report` count what a corpus that is not pinned yet gives, without judging it. Known divergences are pinned in `tests/conformance/expected/ledger_rules_replay.tsv`; the gate fails on an unknown id, an entry that now matches, a changed observed result and a stale id, and every divergence entry links an open issue.
+Differences are pinned in `tests/conformance/expected/ledger_rules_replay.tsv`. The gate fails on an unknown id, an entry that now matches, a changed observed result and a stale id. The entries are of these kinds:
+
+- `REASON_DIFFERS`: both refuse, but the lists of failures differ. Every entry links an open issue.
+- `DECODE_REJECT`, `DECODE_REJECT_RULE_ACCEPTED`: the wire decoder refuses the transaction before any rule runs. ImpSpec builds transactions in memory and never decodes them, so this can also be one that Haskell's rule accepted (a metadata bytes or text leaf over 64 bytes, which `decodeMetadatum` refuses). The vectors are listed in `DECODE_REJECT_VECTORS` (`expected.rs`) with exact signal bytes (SHA-256), corpus tag, decode error and Haskell's verdict, reviewed against the Haskell wire decoder. Any other transaction that does not decode is a harness error.
+- `IMPORT_REFUSED`: Dijkstra's ImpSpec writes a constitution into the enact state by hand, which then differs from the one the DRep pulser carries. No chain gives such a state, the importer refuses it, and nothing is compared (86 vectors).
+
+Vector ids are positions, and the ImpSpec is randomised without a seed. Another capture of the same revision therefore has other vectors under the same ids, and the expected-results file holds for one corpus only. The ledger-rules area ships as `ledger-rules.tar.zst` (zstd, long window) because the gzip tarball exceeds GitHub's 2 GiB release-asset limit; unpacked it takes about 13 GiB.
+
+`tests/ledger_rules_checks/recorded_dijkstra.rs` also replays ledger states and transactions that a running cardano-node 12.0.1 recorded. `DUGITE_REPLAY_SURVEY=1` makes `just ledger-rules-replay-report` count what a corpus that is not pinned yet gives, without judging it.
 
 ```bash
 just test-conformance-ledger-rules-apply-compare
 ```
 
-**Status (decode-only rules):** decode checks passing. `SKIP_LIST` in `tests/conformance/src/upstream/ledger_rules_replay/mod.rs` is empty.
+**Rules that are only decoded:** none in this corpus. Up to 11.2, cardano-ledger's conformance suite also tested single rules (`POOL`, `CERT`, `GOV`, ...), and for those the harness decodes the signal without applying a rule (`just test-conformance-ledger-rules-decode`). The suite of 12.0.1 gives `LEDGER` and `NEWEPOCH` vectors only.
 
 **Replay locally:**
 
 ```bash
 just download-upstream-fixtures
-just test-conformance-ledger-rules-decode
+just test-conformance-ledger-rules-apply-compare
 ```
 
 ### cardano-base
@@ -216,7 +226,7 @@ To iterate on a capture script without publishing a release, `just regenerate-co
 
 ### Currently pinned
 
-`[release].tag = "conformance-corpus-v20261217-144327"`, built from:
+`[release].tag = "conformance-corpus-v20261231-203432"`, built from:
 
 | Area | Pin |
 |---|---|
@@ -224,11 +234,11 @@ To iterate on a capture script without publishing a release, `just regenerate-co
 | cardano-ledger | `8af7a3a915a28ddfb091948dadc90b5609376a07` (cardano-ledger-conway 1.24.0.2) |
 | cardano-node | `206291115de9cc2c6661827e60748468062f421b` (11.2.4) |
 | plutus | tag `1.71.0.0` |
-| ledger-rules | `8af7a3a915a28ddfb091948dadc90b5609376a07` (same tree as cardano-ledger) |
+| ledger-rules | `89d02d31f78cb8116866d10683f08e78c8d40e59` (the cardano-ledger of cardano-node 12.0.1) |
 | cardano-base | `c42ce806b7be04108982de6b9cedbbd70caab6c2` (cardano-crypto-class 2.6.0.1) |
 | mithril | `bf2724d8e4f000b01814c84dbceb0ab25dca714c` (2650.0) |
 
-Every pin is the release cardano-node 11.2.4 builds against (its cabal bounds and CHaP index-state), not upstream `HEAD`; `sources.toml` records why.
+Every pin but that of ledger-rules is the release cardano-node 11.2.4 builds against (its cabal bounds and CHaP index-state), not upstream `HEAD`; `sources.toml` records why.
 
 ## See also
 
