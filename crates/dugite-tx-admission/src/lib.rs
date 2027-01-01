@@ -2532,11 +2532,13 @@ mod tests {
         let bytes = dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(
             &rejection, 6,
         );
-        // [[6, [[1, [0, [1, {0x66..#0}]]], [1, [2, {0x11..}]]]]]
+        // [[6, [[1, [2, {0x11..}]], [1, [0, [1, {0x66..#0}]]]]]]: UTXOW checks the signatures and
+        // then calls UTXO (cardano-ledger 12.0.1 `Babbage/Rules/Utxow.hs` L380-402), and a failure
+        // goes to the end of the list (small-steps `Extended.hs` L722-738).
         let expected = format!(
-            "81820682820182008201d9010281825820{}0082018202d9010281581c{}",
-            "66".repeat(32),
+            "8182068282018202d9010281581c{}820182008201d9010281825820{}00",
             "11".repeat(28),
+            "66".repeat(32),
         );
         assert_eq!(hex::encode(bytes), expected, "{rejection:?}");
     }

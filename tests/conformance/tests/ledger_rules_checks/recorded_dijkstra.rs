@@ -474,14 +474,18 @@ fn a_spent_input_is_told_as_by_cardano_ledger() {
     assert_eq!(verdict(&vector), Verdict::SameReject);
 }
 
-/// The order of the failures is judged in Dijkstra only: Conway's has another reason.
+/// The order of the failures is judged like the failures themselves.
 #[test]
-fn the_order_of_failures_counts_in_dijkstra() {
+fn the_order_of_failures_counts() {
     let (a, b) = (vec![0x81, 0x01], vec![0x81, 0x02]);
     let (ab, ba) = ([a.clone(), b.clone()], [b, a.clone()]);
-    assert_eq!(compare_reasons(Era::Conway, &ab, &ba), None);
-    assert!(compare_reasons(Era::Dijkstra, &ab, &ba).is_some());
-    assert!(compare_reasons(Era::Conway, &ab, &[a.clone(), a]).is_some());
+    assert_eq!(compare_reasons(&ab, &ab), None);
+    assert!(compare_reasons(&ab, &ba)
+        .unwrap()
+        .starts_with("REASON_ORDER"));
+    assert!(compare_reasons(&ab, &[a.clone(), a])
+        .unwrap()
+        .starts_with("REASON_DIFFERS"));
 }
 
 /// A vector's files: the era, and what is refused rather than guessed.

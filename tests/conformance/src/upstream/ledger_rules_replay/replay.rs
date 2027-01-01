@@ -57,7 +57,6 @@ use crate::upstream::ledger_rules_replay::imp_state::{decode_imp_state, RuleKind
 use crate::upstream::ledger_rules_replay::project::{from_dugite, from_haskell, Projection, Scope};
 use crate::upstream::ledger_rules_replay::vector::ImpVector;
 use dugite_ledger::LedgerState;
-use dugite_primitives::era::Era;
 
 /// What the replay concluded for one vector.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,12 +174,11 @@ fn failure_path(failure: &[u8]) -> String {
 
 /// What differs between the predicate failures of both sides, or `None`.
 ///
-/// The bytes of every failure have to be equal, with all the values in them. In Dijkstra the
-/// order too: small-steps adds a new failure at the end there, whatever the depth of the rule
-/// (cardano-ledger 12.0.1 `Control/State/Transition/Extended.hs` L722-738), so LEDGER alone gives
-/// the list that a node sends. The order in Conway's replies is that of a node of 11.2, in which
-/// it depends on the depth and LEDGER is run one deeper, by MEMPOOL. It is not compared.
-pub fn compare_reasons(era: Era, dugite: &[Vec<u8>], haskell: &[Vec<u8>]) -> Option<String> {
+/// The bytes of every failure have to be equal, with all the values in them, and the order:
+/// small-steps adds a new failure at the end, whatever the depth of the rule (cardano-ledger 12.0.1
+/// `Control/State/Transition/Extended.hs` L722-738), so LEDGER alone gives the list that a node
+/// sends, whose MEMPOOL calls it. That holds for every era.
+pub fn compare_reasons(dugite: &[Vec<u8>], haskell: &[Vec<u8>]) -> Option<String> {
     let mut ours: Vec<&Vec<u8>> = dugite.iter().collect();
     let mut theirs: Vec<&Vec<u8>> = haskell.iter().collect();
     let same_order = ours == theirs;
@@ -188,7 +186,6 @@ pub fn compare_reasons(era: Era, dugite: &[Vec<u8>], haskell: &[Vec<u8>]) -> Opt
     theirs.sort();
     let what = match (ours == theirs, same_order) {
         (true, true) => return None,
-        (true, false) if era != Era::Dijkstra => return None,
         (true, false) => "REASON_ORDER",
         (false, _) => "REASON_DIFFERS",
     };
@@ -380,7 +377,7 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
                 None => None,
             };
             if let (true, Some(theirs)) = (v_rejects, &haskell_failures) {
-                let verdict = match compare_reasons(vec.era, &failures, theirs) {
+                let verdict = match compare_reasons(&failures, theirs) {
                     // An import that is not faithful is pinned also where the outcome agrees.
                     None if pre.matches() => Verdict::SameReject,
                     differs => {
