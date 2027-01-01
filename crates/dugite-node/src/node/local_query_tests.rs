@@ -15,6 +15,9 @@ use tokio::sync::RwLock;
 /// `BlockQuery (QueryIfCurrent (Conway, GetUTxOWhole))`, the default snapshot's era.
 const WHOLE_UTXO: [u8; 8] = [0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x81, 0x07];
 
+/// The same query in a `GetCBOR`.
+const WHOLE_UTXO_IN_CBOR: [u8; 10] = [0x82, 0, 0x82, 0, 0x82, 6, 0x82, 9, 0x81, 7];
+
 /// `GetChainPoint`.
 const CHAIN_POINT: [u8; 2] = [0x81, 0x03];
 
@@ -297,10 +300,11 @@ fn only_queries_of_constant_cost_go_without_a_permit() {
 
 // ── A large reply is written as the client reads it ─────────────────────────────
 
-/// `n` outputs of about 8 KB each. Counts those given out, and says at the end of the walk
+/// `n` outputs of about 8 KB each. Counts those given out, and says at the end of each walk
 /// whether it was stopped.
 struct LargeSet {
     n: usize,
+    /// After this many were given out, in all walks.
     panic_at: Option<usize>,
     given: Arc<std::sync::atomic::AtomicUsize>,
     stopped: Mutex<mpsc::Sender<bool>>,
@@ -338,8 +342,10 @@ impl UtxoQueryProvider for LargeSet {
     ) -> Option<()> {
         let mut wanted = true;
         for i in 0..self.n {
-            assert_ne!(Some(i), self.panic_at, "a bug in the walk");
-            self.given.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let given = self.given.load(std::sync::atomic::Ordering::SeqCst);
+            assert_ne!(Some(given), self.panic_at, "a bug in the walk");
+            self.given
+                .store(given + 1, std::sync::atomic::Ordering::SeqCst);
             wanted = emit(large_output(i));
             if !wanted {
                 break;
@@ -442,7 +448,7 @@ struct LargeReply {
 }
 
 impl LargeReply {
-    async fn ask(n: usize, panic_at: Option<usize>) -> Self {
+    async fn ask(query: &[u8], n: usize, panic_at: Option<usize>) -> Self {
         let given = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (stopped_tx, stopped) = mpsc::channel();
         let mut handler = QueryHandler::new(11);
@@ -453,7 +459,7 @@ impl LargeReply {
             stopped: Mutex::new(stopped_tx),
         }));
         let (mut client, server) = local_connection(handler);
-        acquire_and_send(&mut client, &[&[0x82, 0x03][..], &WHOLE_UTXO].concat()).await;
+        acquire_and_send(&mut client, &[&[0x82, 0x03][..], query].concat()).await;
         LargeReply {
             client,
             server,
@@ -490,6 +496,10 @@ impl LargeReply {
     }
 }
 
+/// [`WHOLE_UTXO`] and [`WHOLE_UTXO_IN_CBOR`], and how often the set is read before the first byte
+/// of the reply.
+const LARGE_QUERIES: [(&[u8], usize); 2] = [(&WHOLE_UTXO, 0), (&WHOLE_UTXO_IN_CBOR, 1)];
+
 /// While the client does not read, the node holds a bounded part of the reply: 256 KiB that
 /// wait for the multiplexer, 66 SDUs of 32 KiB that wait for the socket (one being written,
 /// 64 queued, one before them), what the socket takes, and three pieces of about 72 KB on
@@ -497,58 +507,73 @@ impl LargeReply {
 /// has 48 MB. When the client reads, it gets the bytes of the reply made whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_that_does_not_read_holds_a_bounded_part_of_the_whole_set() {
+    use crate::node::n2c_query::encoding::encode_query_result_payload;
+    use crate::node::n2c_query::types::{QueryResult, ShelleyBasedEra};
     const N: usize = 6_000;
-    let mut reply = LargeReply::ask(N, None).await;
-    let held = reply.given_until_it_waits().await * DATUM;
-    assert!(
-        held < 3 * 1024 * 1024,
-        "{held} bytes of the reply were made"
-    );
+    for (query, walks) in LARGE_QUERIES {
+        let mut reply = LargeReply::ask(query, N, None).await;
+        let held = (reply.given_until_it_waits().await - walks * N) * DATUM;
+        assert!(
+            held < 3 * 1024 * 1024,
+            "{held} bytes of the reply were made"
+        );
 
-    let era = crate::node::n2c_query::types::ShelleyBasedEra::from_hfc_index(6).unwrap();
-    let outputs = (0..N).map(large_output).collect();
-    let mut expected = vec![0x81, 0x01, 0x82, 0x04];
-    expected.extend(
-        crate::node::n2c_query::encoding::encode_query_result_payload(
-            &crate::node::n2c_query::types::QueryResult::UtxoByAddress(outputs, era),
-        ),
-    );
-    let sent = reply.read(expected.len()).await;
-    assert!(
-        sent == expected,
-        "{} of {} bytes",
-        sent.len(),
-        expected.len()
-    );
-    assert!(!reply.stopped.recv_timeout(LONG).unwrap());
+        let era = ShelleyBasedEra::from_hfc_index(6).unwrap();
+        let mut whole = QueryResult::UtxoByAddress((0..N).map(large_output).collect(), era);
+        for _ in 0..walks {
+            whole = QueryResult::WrappedCbor(Box::new(whole));
+        }
+        let mut expected = vec![0x81, 0x01, 0x82, 0x04];
+        expected.extend(encode_query_result_payload(&whole));
+        let sent = reply.read(expected.len()).await;
+        assert!(
+            sent == expected,
+            "{} of {} bytes",
+            sent.len(),
+            expected.len()
+        );
+        for _ in 0..=walks {
+            assert!(!reply.stopped.recv_timeout(LONG).unwrap());
+        }
+    }
 }
 
 /// A client that leaves without reading ends the walk that waits for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_walk_that_waits_for_its_client_ends_when_that_leaves() {
-    let reply = LargeReply::ask(6_000, None).await;
-    let given = reply.given_until_it_waits().await;
-    drop(reply.client);
-    let end = tokio::time::timeout(LONG, reply.server).await;
-    assert!(end.expect("the server ends").unwrap().is_err());
-    assert!(reply.stopped.recv_timeout(LONG).unwrap(), "{given} given");
+    for (query, walks) in LARGE_QUERIES {
+        let reply = LargeReply::ask(query, 6_000, None).await;
+        let given = reply.given_until_it_waits().await;
+        drop(reply.client);
+        let end = tokio::time::timeout(LONG, reply.server).await;
+        assert!(end.expect("the server ends").unwrap().is_err());
+        for _ in 0..walks {
+            assert!(!reply.stopped.recv_timeout(LONG).unwrap());
+        }
+        assert!(reply.stopped.recv_timeout(LONG).unwrap(), "{given} given");
+    }
 }
 
 /// A walk that fails after its first pieces were sent is an error of the connection, never
 /// a finished reply with a part of the set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_walk_that_fails_midway_does_not_finish_the_reply() {
-    let reply = LargeReply::ask(100, Some(50)).await;
-    let end = tokio::time::timeout(LONG, reply.server).await;
-    let error = end.expect("the server ends").unwrap().unwrap_err();
-    assert!(
-        matches!(
-            error,
-            dugite_network::error::ProtocolError::QueryFailed { .. }
-        ),
-        "{error}"
-    );
-    assert_eq!(reply.given.load(std::sync::atomic::Ordering::SeqCst), 50);
+    const N: usize = 100;
+    for (query, walks) in LARGE_QUERIES {
+        let fails_at = walks * N + 50;
+        let reply = LargeReply::ask(query, N, Some(fails_at)).await;
+        let end = tokio::time::timeout(LONG, reply.server).await;
+        let error = end.expect("the server ends").unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                dugite_network::error::ProtocolError::QueryFailed { .. }
+            ),
+            "{error}"
+        );
+        let given = reply.given.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(given, fails_at);
+    }
 }
 
 // ── The sets read with `fromEraCBOR @era` ───────────────────────────────────────

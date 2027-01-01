@@ -239,8 +239,7 @@ pub(crate) fn encode_query_result_value(
             encode_utxo_by_address(enc, *era, utxos);
         }
         QueryResult::UtxoEncoded(wrapped) => {
-            // Only where the value is wanted without the wrapper (a `GetCBOR` around
-            // it): the first byte is the HFC wrapper, the rest is the map.
+            // Without the HFC wrapper, which is the first byte.
             enc.writer_mut().extend_from_slice(&wrapped[1..]);
         }
         QueryResult::StakeAddressInfo(addrs) => {
@@ -789,63 +788,153 @@ fn encode_utxo_by_address(
 /// and the count is known only at the end: the map is opened as indefinite, and
 /// [`Self::finish`] turns the one header byte into the definite one for a small map.
 ///
+/// For a `GetCBOR` the map is the content of a byte string, whose length goes before it. So a
+/// first writer only measures ([`Self::measuring`]), and the second one announces the length
+/// and writes ([`Self::in_cbor`]). The second never writes more than that.
+///
 /// With `pieces`, what is written is given away there each time it reaches
 /// [`REPLY_PIECE`], and [`Self::finish`] returns the rest. Giving away waits for the client.
 pub(crate) struct UtxoMapWriter<'a> {
-    /// `0x81`, the map header, the entries.
+    /// What is written and not given away.
     buf: Vec<u8>,
     era: ShelleyBasedEra,
     entries: usize,
-    pieces: Option<&'a tokio::sync::mpsc::Sender<Vec<u8>>>,
+    /// How much of `buf` is before the map, and after something was given away, nothing.
+    before_map: usize,
+    /// How many bytes of the map were given away.
+    given: u64,
+    /// How long the map is, if that was announced.
+    announced: Option<u64>,
+    to: To<'a>,
+}
+
+/// Where a [`UtxoMapWriter`] gives what it has written.
+enum To<'a> {
+    /// It keeps everything.
+    Buffer,
+    Pieces(&'a tokio::sync::mpsc::Sender<Vec<u8>>),
+    /// It only counts.
+    Nobody,
+}
+
+/// Why a [`UtxoMapWriter`] takes no more entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotTaken {
+    /// Nobody takes the pieces any more.
+    ClientLeft,
+    /// The map is not as long as it was announced.
+    OtherLength,
 }
 
 impl<'a> UtxoMapWriter<'a> {
-    /// Where the map header is in `buf`.
-    const HEADER_AT: usize = 1;
-
     pub(crate) fn new(
         era: ShelleyBasedEra,
         pieces: Option<&'a tokio::sync::mpsc::Sender<Vec<u8>>>,
     ) -> Self {
+        Self::after(vec![0x81], era, pieces.map_or(To::Buffer, To::Pieces))
+    }
+
+    /// For [`Self::map_len`].
+    pub(crate) fn measuring(era: ShelleyBasedEra) -> Self {
+        Self::after(Vec::new(), era, To::Nobody)
+    }
+
+    /// The reply to `levels` of `GetCBOR`, one in another, around the query whose map is `len`
+    /// bytes long: each answers `tag(24) bytes` with the answer of the next.
+    pub(crate) fn in_cbor(
+        levels: usize,
+        len: u64,
+        era: ShelleyBasedEra,
+        pieces: Option<&'a tokio::sync::mpsc::Sender<Vec<u8>>>,
+    ) -> Self {
+        let mut heads = Vec::new();
+        for _ in 0..levels {
+            let mut head = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut head);
+            enc.tag(minicbor::data::Tag::new(24)).ok();
+            enc.bytes_len(len + heads.len() as u64).ok();
+            heads.splice(0..0, head);
+        }
+        heads.insert(0, 0x81);
+        let mut writer = Self::after(heads, era, pieces.map_or(To::Buffer, To::Pieces));
+        writer.announced = Some(len);
+        writer
+    }
+
+    fn after(mut before: Vec<u8>, era: ShelleyBasedEra, to: To<'a>) -> Self {
+        let before_map = before.len();
+        before.push(0xbf);
         UtxoMapWriter {
-            pieces,
-            buf: vec![0x81, 0xbf],
+            buf: before,
             era,
             entries: 0,
+            before_map,
+            given: 0,
+            announced: None,
+            to,
         }
     }
 
-    /// The next entry, above every one before it in `TxIn` order. `false` if nobody takes
-    /// the pieces any more.
-    pub(crate) fn entry(&mut self, utxo: &UtxoSnapshot) -> bool {
+    /// How long the map is that was written so far.
+    fn written(&self) -> u64 {
+        self.given + (self.buf.len() - self.before_map) as u64
+    }
+
+    /// The next entry, above every one before it in `TxIn` order.
+    pub(crate) fn entry(&mut self, utxo: &UtxoSnapshot) -> Result<(), NotTaken> {
         let mut enc = minicbor::Encoder::new(&mut self.buf);
         enc.array(2).ok();
         enc.bytes(&utxo.tx_hash).ok();
         enc.u32(utxo.output_index).ok();
         encode_utxo_output(&mut enc, self.era, utxo);
         self.entries += 1;
-        match self.pieces {
-            // The header byte is settled once the map is above the definite sizes.
-            Some(pieces)
-                if self.buf.len() >= REPLY_PIECE && self.entries > ENCODE_MAP_DEFINITE_MAX =>
-            {
+        // The header byte is settled once the map is above the definite sizes.
+        if self.buf.len() < REPLY_PIECE || self.entries <= ENCODE_MAP_DEFINITE_MAX {
+            return Ok(());
+        }
+        if self.announced.is_some_and(|len| self.written() > len) {
+            return Err(NotTaken::OtherLength);
+        }
+        match self.to {
+            To::Buffer => return Ok(()),
+            To::Nobody => {
+                self.given = self.written();
+                self.buf.clear();
+            }
+            To::Pieces(pieces) => {
+                self.given = self.written();
                 let next = Vec::with_capacity(REPLY_PIECE + REPLY_PIECE / 4);
                 let piece = std::mem::replace(&mut self.buf, next);
-                pieces.blocking_send(piece).is_ok()
+                let sent = pieces.blocking_send(piece);
+                sent.map_err(|_| NotTaken::ClientLeft)?;
             }
-            _ => true,
         }
+        self.before_map = 0;
+        Ok(())
     }
 
-    /// The reply, `0x81` and the map, without the pieces given away.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    fn end_map(&mut self) {
         if self.entries > ENCODE_MAP_DEFINITE_MAX {
             self.buf.push(0xff);
         } else {
             // A definite map of up to 23 entries has a one-byte header, `0xa0 + n`.
-            self.buf[Self::HEADER_AT] = 0xa0 + self.entries as u8;
+            self.buf[self.before_map] = 0xa0 + self.entries as u8;
         }
-        self.buf
+    }
+
+    /// The length of the map with the entries so far.
+    pub(crate) fn map_len(mut self) -> u64 {
+        self.end_map();
+        self.written()
+    }
+
+    /// The end of the reply, or all of it if nothing was given away.
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>, NotTaken> {
+        self.end_map();
+        match self.announced {
+            Some(len) if len != self.written() => Err(NotTaken::OtherLength),
+            _ => Ok(self.buf),
+        }
     }
 }
 
