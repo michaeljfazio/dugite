@@ -3,7 +3,8 @@ use dugite_crypto::kes::KesHotKey;
 use dugite_crypto::keys::{TextEnvelope, TextEnvelopeError};
 use dugite_crypto::leios::VotingKey;
 use dugite_primitives::block::{
-    Block, BlockHeader, DijkstraBlockCerts, OperationalCert, ProtocolVersion, VrfOutput,
+    Block, BlockHeader, DijkstraBlockCerts, EbReferencesAnnouncement, OperationalCert,
+    ProtocolVersion, VrfOutput,
 };
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
@@ -416,6 +417,33 @@ pub fn forge_block(
     epoch_nonce: &Hash32,
     transactions: Vec<Transaction>,
 ) -> Result<(Block, Vec<u8>)> {
+    forge_announcing_block(
+        creds,
+        config,
+        slot,
+        block_number,
+        prev_hash,
+        epoch_nonce,
+        transactions,
+        None,
+    )
+}
+
+/// [`forge_block`], and its header announces this endorser block. Only a Dijkstra header can.
+#[allow(clippy::too_many_arguments)]
+pub fn forge_announcing_block(
+    creds: &BlockProducerCredentials,
+    config: &BlockProducerConfig,
+    slot: SlotNo,
+    block_number: BlockNo,
+    prev_hash: Hash32,
+    epoch_nonce: &Hash32,
+    transactions: Vec<Transaction>,
+    announcement: Option<EbReferencesAnnouncement>,
+) -> Result<(Block, Vec<u8>)> {
+    if announcement.is_some() && config.era < Era::Dijkstra {
+        anyhow::bail!("a header of {:?} announces no endorser block", config.era);
+    }
     if config.protocol_version.major < config.oldest_header_major {
         anyhow::bail!(
             "this release supports protocol version {} and the chain is at {}: every node would \
@@ -512,10 +540,10 @@ pub fn forge_block(
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         leios: None,
     };
-    // Dijkstra's header also says that the body has no Leios certificate and that no endorser
-    // block is announced.
+    // Dijkstra's header also says that the body has no Leios certificate, and which endorser block
+    // is announced, if any.
     let header = match &dijkstra {
-        Some(_) => dugite_serialization::into_dijkstra_header(header, false, None),
+        Some(_) => dugite_serialization::into_dijkstra_header(header, false, announcement),
         None => header,
     };
 

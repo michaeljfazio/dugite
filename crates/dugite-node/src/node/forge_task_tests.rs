@@ -456,3 +456,23 @@ async fn the_futures_of_the_node_hold_no_ledger_by_value() {
     assert!(run < 56 * 1024, "{sizes}");
     assert!(node < 6 * 1024, "{sizes}");
 }
+
+/// The same for the forger's task, whose frames are on a worker's stack.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_future_of_the_forger_is_small() {
+    let (h, _) = producer().await;
+    let (_clock, slots) = watch::channel(SlotSignal::None);
+    let (blocks, _run_loop) = mpsc::channel(4);
+    let (_stop, shutdown) = watch::channel(false);
+    let task = ForgeTask {
+        forger: h.node.new_forger(),
+        clock: slots,
+        blocks,
+        shutdown,
+    };
+    let size = std::mem::size_of_val(&task.run());
+    assert!(
+        size < std::mem::size_of::<dugite_ledger::LedgerState>(),
+        "{size}"
+    );
+}

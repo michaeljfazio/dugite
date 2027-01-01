@@ -26,6 +26,8 @@ use crate::node::leios::{LeiosNet, LeiosPeer};
 use crate::node::refetch_tests::wire_header;
 use crate::node::wire_header::WireHeader;
 
+#[path = "own_tests.rs"]
+mod own;
 #[path = "voting_tests.rs"]
 mod voting;
 
@@ -40,23 +42,33 @@ const LIMITS: EndorserBlockLimits = EndorserBlockLimits {
 
 /// A node whose chain began `ago`, and its side of the two protocols.
 async fn net(ago: i64) -> (Harness, Arc<LeiosNet>) {
+    net_with(40, ago).await
+}
+
+/// The same with this `k`.
+async fn net_with(k: u64, ago: i64) -> (Harness, Arc<LeiosNet>) {
     let begun = Utc::now() - chrono::Duration::seconds(ago);
     let begin = |genesis: String| genesis.replace("2020-01-01T00:00:00Z", &begun.to_rfc3339());
     let storage = dugite_storage::StorageConfig::default();
-    let mut h = Harness::new_with_config(PV, 40, storage, begin, config).await;
+    let mut h = Harness::new_with_config(PV, k, storage, begin, config).await;
     seat_the_committee(&mut h).await;
     let first = h.next(1, 1, Hash32::ZERO, PLAIN).await;
     h.deliver(&first).await;
     let node = &h.node;
     node.header_shadow.publish(&*node.ledger_state.read().await);
-    let net = LeiosNet::new(
+    let net = of_node(&h);
+    (h, net)
+}
+
+fn of_node(h: &Harness) -> Arc<LeiosNet> {
+    let node = &h.node;
+    LeiosNet::new(
         node.endorser_blocks.clone().unwrap(),
         node.header_shadow.clone(),
         Arc::new(node.consensus.clone()),
         node.chain_db.clone(),
         node.mempool.clone(),
-    );
-    (h, net)
+    )
 }
 
 /// The header of a block from slot `from` on, as it is on the wire, and what it announces.

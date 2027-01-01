@@ -935,47 +935,10 @@ impl HeaderShadow {
         cancel: &CancellationToken,
         closed: impl Future<Output = ()>,
     ) -> Announcement {
-        let AnnouncementCheck { check, stale } = {
-            let own = self.shared.own.load_full();
-            let (Some(own), Some(header)) = (own, &arrived.header) else {
-                return Announcement::NotJudged;
-            };
-            // The state after our last final block.
-            let mut last_final = own.history.clone();
-            let oldest = last_final.oldest();
-            let at = oldest.map_or(Point::Origin, |t| Point::Specific(t.slot, t.hash));
-            if !last_final.rewind(&at) {
-                return Announcement::NotJudged;
-            }
-            if oldest.is_some_and(|oldest| header.slot < oldest.slot) {
-                return Announcement::NotJudged;
-            }
-            let parent = last_final.current();
-            let chain = Chain {
-                intersection: self.shared.with_votes(parent.mark()),
-                parent,
-            };
-            let arrived = Arrived {
-                header,
-                era: arrived.era,
-                size: arrived.size,
-            };
-            match prepare_announcement(
-                &own.clock,
-                &own.views,
-                own.security_param,
-                consensus,
-                &chain,
-                &arrived,
-            ) {
-                Ok(Ok(check)) => check,
-                Ok(Err(e)) => return Announcement::Wrong(e.to_string()),
-                Err(Wait::ForecastRange) => {
-                    let why = "its slot is past the range of our forecast (OutsideHorizon)";
-                    return Announcement::Wrong(why.into());
-                }
-                Err(_) => return Announcement::NotJudged,
-            }
+        let AnnouncementCheck { check, stale } = match self.prepare_announcement(consensus, arrived)
+        {
+            Ok(check) => check,
+            Err(judged) => return judged,
         };
         let (shared, consensus) = (Arc::clone(&self.shared), Arc::clone(consensus));
         let run = move || check.run(&consensus, &shared.proofs);
@@ -984,6 +947,70 @@ impl HeaderShadow {
             Ok(Ok(())) => Announcement::Right,
             Ok(Err(e)) => Announcement::Wrong(e.to_string()),
             Err(_) => Announcement::NotJudged,
+        }
+    }
+
+    /// [`Self::judge_announcement`] of a header of our own, at once. The forger must not wait for
+    /// the checks of what peers sent.
+    pub(super) fn judge_own_announcement(
+        &self,
+        consensus: &OuroborosPraos,
+        made: &WireHeader,
+    ) -> Announcement {
+        match self.prepare_announcement(consensus, made) {
+            Err(judged) => judged,
+            Ok(AnnouncementCheck { check, stale }) => {
+                match check.run(consensus, &self.shared.proofs) {
+                    Ok(()) if stale => Announcement::NotJudged,
+                    Ok(()) => Announcement::Right,
+                    Err(e) => Announcement::Wrong(e.to_string()),
+                }
+            }
+        }
+    }
+
+    /// All of [`Self::judge_announcement`] but the proofs and signatures. An error is the verdict.
+    fn prepare_announcement(
+        &self,
+        consensus: &OuroborosPraos,
+        arrived: &WireHeader,
+    ) -> Result<AnnouncementCheck, Announcement> {
+        let own = self.shared.own.load_full();
+        let (Some(own), Some(header)) = (own, &arrived.header) else {
+            return Err(Announcement::NotJudged);
+        };
+        // The state after our last final block.
+        let mut last_final = own.history.clone();
+        let oldest = last_final.oldest();
+        let at = oldest.map_or(Point::Origin, |t| Point::Specific(t.slot, t.hash));
+        if !last_final.rewind(&at) || oldest.is_some_and(|oldest| header.slot < oldest.slot) {
+            return Err(Announcement::NotJudged);
+        }
+        let parent = last_final.current();
+        let chain = Chain {
+            intersection: self.shared.with_votes(parent.mark()),
+            parent,
+        };
+        let arrived = Arrived {
+            header,
+            era: arrived.era,
+            size: arrived.size,
+        };
+        match prepare_announcement(
+            &own.clock,
+            &own.views,
+            own.security_param,
+            consensus,
+            &chain,
+            &arrived,
+        ) {
+            Ok(Ok(check)) => Ok(check),
+            Ok(Err(e)) => Err(Announcement::Wrong(e.to_string())),
+            Err(Wait::ForecastRange) => {
+                let why = "its slot is past the range of our forecast (OutsideHorizon)";
+                Err(Announcement::Wrong(why.into()))
+            }
+            Err(_) => Err(Announcement::NotJudged),
         }
     }
 

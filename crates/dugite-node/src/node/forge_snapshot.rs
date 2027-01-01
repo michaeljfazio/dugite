@@ -19,7 +19,9 @@ use dugite_ledger::state::LedgerState;
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::validation::{ValidationContext, ValidationError};
 use dugite_mempool::capacity::{block_capacity, TxMeasure};
-use dugite_mempool::{KeptSoFarView, MempoolRemoveReason, PoolPass, UtxoDelta};
+use dugite_mempool::{
+    Chosen, EndorserBlockMeasure, KeptSoFarView, MempoolRemoveReason, PoolPass, UtxoDelta,
+};
 use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput};
@@ -459,15 +461,7 @@ pub(crate) fn mempool_params(
     let slot = mempool_slot(&ledger.tip.point).0;
     let due = ledger.era_at_slot_after_tick(slot);
     let endorser_block = ledger.endorser_block_capacity_at(slot);
-    let endorser_block =
-        endorser_block.map(
-            |(bytes, ex_units, ref_scripts_bytes)| dugite_mempool::TxMeasure {
-                bytes,
-                ex_mem: ex_units.mem,
-                ex_steps: ex_units.steps,
-                ref_scripts_bytes,
-            },
-        );
+    let endorser_block = endorser_block.map(measure_of_endorser_block);
     (
         ledger.protocol_params_after_tick(slot),
         if due > ledger.era { due } else { era },
@@ -574,6 +568,40 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
 ///
 /// It ends when `is_over` says so, which is asked before each tx. What it has by then goes into
 /// the block.
+///
+/// `with_endorser_block`: the txs after those of the block are for the endorser block that it
+/// announces, as many of them as fit that, if `base` allows one at `forge_slot`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forge_snapshots(
+    mempool: &dugite_mempool::Mempool,
+    base: &LedgerView<'_>,
+    slot_config: &dugite_ledger::plutus::SlotConfig,
+    forge_slot: SlotNo,
+    recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
+    max_count: usize,
+    leaving: &HashSet<TransactionHash>,
+    with_endorser_block: bool,
+    is_over: &dyn Fn() -> bool,
+) -> Chosen {
+    let ls = base.state();
+    if mempool.is_empty() || ls.epoch_of_slot(forge_slot.0) > ls.epoch.0 {
+        return Chosen::default();
+    }
+    snapshot_at(
+        mempool,
+        base,
+        slot_config,
+        forge_slot,
+        recorded_basis,
+        max_count,
+        leaving,
+        with_endorser_block,
+        is_over,
+    )
+}
+
+/// The block of [`forge_snapshots`] when it announces no endorser block.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forge_snapshot(
     mempool: &dugite_mempool::Mempool,
@@ -585,14 +613,7 @@ pub(crate) fn forge_snapshot(
     leaving: &HashSet<TransactionHash>,
     is_over: &dyn Fn() -> bool,
 ) -> Vec<Transaction> {
-    if mempool.is_empty() {
-        return Vec::new();
-    }
-    let ls = base.state();
-    if ls.epoch_of_slot(forge_slot.0) > ls.epoch.0 {
-        return Vec::new();
-    }
-    snapshot_at(
+    forge_snapshots(
         mempool,
         base,
         slot_config,
@@ -600,8 +621,10 @@ pub(crate) fn forge_snapshot(
         recorded_basis,
         max_count,
         leaving,
+        false,
         is_over,
     )
+    .block
 }
 
 /// How long the forger looks for transactions in the slot itself (`unpreparedTimeLimit`,
@@ -628,8 +651,9 @@ fn snapshot_at(
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
     leaving: &HashSet<TransactionHash>,
+    with_endorser_block: bool,
     is_over: &dyn Fn() -> bool,
-) -> Vec<Transaction> {
+) -> Chosen {
     let ls = base.state();
     let ticked = ls.protocol_params_after_tick(forge_slot.0);
     let mut sequence =
@@ -641,6 +665,7 @@ fn snapshot_at(
         forge_slot,
         recorded_basis,
         max_count,
+        with_endorser_block,
         is_over,
         |tx, view, params, rerun| {
             if leaving.contains(&tx.hash) {
@@ -685,12 +710,14 @@ fn ticked_params_and_rerun(
 /// are those of the ticked era and parameters in every dimension (`getTransactionsToForge` takes
 /// what fits `blockCapacityTxMeasure` of the ticked state, ouroboros-consensus 5.5.0.0
 /// `NodeKernel/Forge.hs`).
+#[allow(clippy::too_many_arguments)]
 fn forge_snapshot_by(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
+    with_endorser_block: bool,
     is_over: &dyn Fn() -> bool,
     verdict: impl FnMut(
         &Transaction,
@@ -698,19 +725,23 @@ fn forge_snapshot_by(
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
     ) -> Result<u64, PooledTxRefusal>,
-) -> Vec<Transaction> {
+) -> Chosen {
     let started = std::time::Instant::now();
     let ls = base.state();
     let recorded_basis = recorded_basis.filter(|_| !base.is_parent());
     let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
     let capacity = block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0));
-    let (txs, dropped) = select(
+    let endorser_block = with_endorser_block
+        .then(|| endorser_block_room(ls, forge_slot))
+        .flatten();
+    let (chosen, dropped) = select(
         mempool,
         forge_slot,
         &ticked,
         rerun_phase2,
         max_count,
         capacity,
+        endorser_block,
         base,
         is_over,
         verdict,
@@ -720,7 +751,8 @@ fn forge_snapshot_by(
         tracing::info!(
             target: "forge",
             slot = forge_slot.0,
-            selected = txs.len(),
+            selected = chosen.block.len(),
+            for_endorser_block = chosen.endorser_block.len(),
             dropped,
             rerun_phase2,
             elapsed_ms,
@@ -730,16 +762,39 @@ fn forge_snapshot_by(
         tracing::debug!(
             target: "forge",
             slot = forge_slot.0,
-            selected = txs.len(),
+            selected = chosen.block.len(),
+            for_endorser_block = chosen.endorser_block.len(),
             elapsed_ms,
             "TraceForgingMempoolSnapshot: pool revalidated against the ticked ledger"
         );
     }
-    txs
+    chosen
 }
 
-/// The selection loop of [`forge_snapshot`], with the verdict injected: the FIFO prefix that
-/// fits `max_count` and `capacity` (`verdict` returns the bytes of reference scripts of each tx
+/// What an endorser block that is announced at `slot` may hold: the capacity that the mempool is
+/// made for, and the bytes of its references (`ebCapacityTxMeasure`).
+fn endorser_block_room(ls: &LedgerState, slot: SlotNo) -> Option<EndorserBlockMeasure> {
+    let transactions = ls.endorser_block_capacity_at(slot.0)?;
+    let limits = ls.endorser_block_limits_at(slot.0)?;
+    Some(EndorserBlockMeasure::capacity(
+        measure_of_endorser_block(transactions),
+        limits.max_references_size,
+    ))
+}
+
+fn measure_of_endorser_block(
+    (bytes, ex_units, ref_scripts_bytes): (u64, dugite_primitives::transaction::ExUnits, u64),
+) -> TxMeasure {
+    TxMeasure {
+        bytes,
+        ex_mem: ex_units.mem,
+        ex_steps: ex_units.steps,
+        ref_scripts_bytes,
+    }
+}
+
+/// The selection loop of [`forge_snapshots`], with the verdict injected: the FIFO prefix that
+/// fits `max_count` and `capacity` and then `endorser_block` (`verdict` returns the bytes of reference scripts of each tx
 /// it accepts), restricted to the txs whose inputs
 /// resolve against `on_chain` plus the txs accepted before them ([`UtxoDelta`]) and that
 /// `verdict` accepts. A refused tx (a TTL expiry included: the verdict at the forging slot
@@ -753,6 +808,7 @@ fn select(
     rerun_phase2: bool,
     max_count: usize,
     capacity: TxMeasure,
+    endorser_block: Option<EndorserBlockMeasure>,
     base: &LedgerView<'_>,
     is_over: &dyn Fn() -> bool,
     mut verdict: impl FnMut(
@@ -761,7 +817,7 @@ fn select(
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
     ) -> Result<u64, PooledTxRefusal>,
-) -> (Vec<Transaction>, usize) {
+) -> (Chosen, usize) {
     // The UTxO the block being assembled has produced and consumed so far, on top of the ledger's.
     //
     // `computeSnapshot` threads the ledger state through `reapplyTxs`, so every tx is judged
@@ -801,16 +857,8 @@ fn select(
             }
         }
     };
-    let txs = mempool.get_txs_for_block_filtered(
-        max_count,
-        usize::try_from(capacity.bytes).unwrap_or(usize::MAX),
-        capacity.ex_mem,
-        capacity.ex_steps,
-        capacity.ref_scripts_bytes,
-        is_over,
-        accept,
-    );
-    (txs, dropped)
+    let chosen = mempool.choose_for_block(max_count, capacity, endorser_block, is_over, accept);
+    (chosen, dropped)
 }
 
 #[cfg(test)]
@@ -960,8 +1008,10 @@ pub(super) mod tests {
             Some(&basis),
             500,
             &Default::default(),
+            false,
             &|| false,
         )
+        .block
         .iter()
         .map(|t| t.hash)
         .collect()
@@ -2522,12 +2572,12 @@ pub(super) mod tests {
             .find("\"TraceForgeTickedLedgerState\"")
             .expect("the forge step exists");
         let tail = &src[forge..];
-        assert_eq!(src.matches(" forge_snapshot(\n").count(), 1, "in `choose`");
+        assert_eq!(src.matches(" forge_snapshots(\n").count(), 1, "in `choose`");
         let snapshot = tail
-            .find("self.choose(")
+            .find(".choose(&on, slot, is_tip")
             .expect("the forger selects through the ticked snapshot");
         let forge_block = tail
-            .find("crate::forge::forge_block(")
+            .find("crate::forge::forge_announcing_block(")
             .expect("and then forges");
         assert!(snapshot < forge_block);
         assert!(
@@ -2564,6 +2614,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 Some(&basis),
                 500,
+                false,
                 &|| false,
                 |_, _, _, rerun| {
                     seen.push(rerun);
@@ -2601,12 +2652,14 @@ pub(super) mod tests {
                 SlotNo(slot),
                 recorded,
                 500,
+                false,
                 &|| false,
                 |_, _, params, rerun| {
                     calls.push((params.protocol_version_major, rerun));
                     Ok(0)
                 },
-            );
+            )
+            .block;
             assert_eq!(txs.len(), 1);
             assert_eq!(txs[0].hash, hash);
             calls
@@ -2721,9 +2774,11 @@ pub(super) mod tests {
             SlotNo(ls.first_slot_of_epoch(4) + 10),
             Some(&basis),
             500,
+            false,
             &|| false,
             |_, _, _, _| Ok(0),
         )
+        .block
         .iter()
         .map(|t| t.hash)
         .collect();
@@ -2859,8 +2914,10 @@ pub(super) mod tests {
                 recorded,
                 500,
                 &Default::default(),
+                false,
                 &|| false,
             )
+            .block
             .iter()
             .map(|t| t.hash)
             .collect::<Vec<_>>()

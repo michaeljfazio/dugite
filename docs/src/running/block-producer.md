@@ -167,6 +167,8 @@ From the Dijkstra era on a pool can vote on endorser blocks. Give the node the p
 
 The node votes for an endorser block if the tip of its chain announces it, the announcement came in time, the node has the whole endorser block, and every transaction in it is valid. So a node that is syncing or behind does not vote. A key without a seat in the committee, or one that is not registered, does nothing and causes no warnings.
 
+The node makes endorser blocks as well, and needs no option for it. What is valid in the mempool and does not fit the block goes into an endorser block, up to the limits of the protocol parameters, and the block announces it. The node makes none while the pools with voting keys do not have enough stake to certify one, and none for a block whose transactions it did not choose before the slot began. Peers hear of it at once and can fetch it when the node has it on its disk.
+
 Run a voting key on one node only. Two nodes with the same key both vote, and nothing stops them from voting for two different endorser blocks in one slot. The other nodes count only the first vote of a seat in a slot that reaches them. The node remembers its own votes only while it runs. After a restart it does not vote for an endorser block that was complete before, but it can vote a second time in a slot if another endorser block of that slot arrives then. cardano-node 12.0.1 behaves in the same way.
 
 Another optional flag, `--shelley-cold-key <FILE>`, points at the cold *signing* key and is used only to derive the pool ID for logging and the `dugite_pool_id_info` metric. It is not required for forging — and on a properly secured setup the cold key lives on an air-gapped machine, so most operators leave it unset.

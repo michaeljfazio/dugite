@@ -32,7 +32,7 @@ use dugite_consensus::EraHistory;
 use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::validation::Phase2Basis;
 use dugite_ledger::LedgerState;
-use dugite_mempool::Mempool;
+use dugite_mempool::{Chosen, Mempool};
 use dugite_primitives::block::{Block, Point, ProtocolVersion};
 use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::time::SlotNo;
@@ -43,8 +43,10 @@ use tracing::{debug, error, info};
 use super::connection_lifecycle::FetchedBlock;
 use super::forge_check::{BuiltOn, Elected, ForgeContext, ForgeMode, LeadershipChecks};
 use super::forge_clock::SlotSignal;
-use super::forge_snapshot::{forge_snapshot, horizon_at, select_time, SELECT_FOR};
+use super::forge_snapshot::{forge_snapshots, horizon_at, select_time, SELECT_FOR};
 use super::forging_control::{ForgingControl, ForgingSession};
+use super::leios::own::OwnEndorserBlock;
+use super::leios::LeiosNet;
 use super::pool_sync::PoolSync;
 
 /// What the run loop stores and applies, in the order in which it came.
@@ -79,6 +81,8 @@ struct Prepared {
     /// The block that it extends (`preparedPrevPoint`).
     parent: Point,
     transactions: Vec<Transaction>,
+    /// The one that the block announces.
+    endorser_block: Option<OwnEndorserBlock>,
 }
 
 /// How long the transactions of a block are looked for.
@@ -105,6 +109,8 @@ pub(crate) struct Forger {
     pub(super) protocol_version: ProtocolVersion,
     /// `PreparedForging` of the configuration.
     pub(super) prepares: bool,
+    /// Without it no endorser block is made.
+    pub(super) leios: Option<Arc<LeiosNet>>,
     prepared: Option<Prepared>,
     /// For the transactions of a block that was not prepared.
     pub(super) select_for: Duration,
@@ -135,6 +141,7 @@ impl Forger {
             halt,
             protocol_version,
             prepares: true,
+            leios: None,
             prepared: None,
             select_for: SELECT_FOR,
             #[cfg(test)]
@@ -159,13 +166,15 @@ impl Forger {
     /// The first `mempool` transactions that apply on `on` at `slot` and fit a block, as
     /// `implGetSnapshotFor` hands them to the forger, until `limit`. The verdict runs at `slot`,
     /// so a tx whose TTL has expired there is left out, and so is every tx spending its outputs.
+    /// Those after them are for an endorser block, if it is chosen ahead: the block of a slot that
+    /// has begun announces none (`Measure.zero` in `forge`).
     async fn choose(
         &self,
         on: &BuiltOn,
         slot: SlotNo,
         is_tip: bool,
         limit: Limit<'_>,
-    ) -> Option<Vec<Transaction>> {
+    ) -> Option<Chosen> {
         let mut base = on.view()?;
         let ledger = base.state();
         // That of the state built on, as it is before the change to the epoch of `slot`
@@ -189,7 +198,7 @@ impl Forger {
                     "The first block of an epoch has no transactions: there is no ledger state \
                      of the new epoch in time",
                 );
-                return Some(Vec::new());
+                return Some(Chosen::default());
             };
             ticked = state;
             base = LedgerView::tip(&ticked);
@@ -200,7 +209,7 @@ impl Forger {
             Limit::Unprepared => &select_time,
         };
         Some(tokio::task::block_in_place(|| {
-            forge_snapshot(
+            forge_snapshots(
                 &self.mempool,
                 &base,
                 &slot_config,
@@ -211,6 +220,7 @@ impl Forger {
                 // `NodeKernel/Forge.hs`).
                 usize::MAX,
                 &leaving,
+                matches!(limit, Limit::SlotBegins(_)) && self.leios.is_some(),
                 is_over,
             )
         }))
@@ -273,12 +283,20 @@ impl Forger {
         let chosen = self
             .choose(&on, slot, true, Limit::SlotBegins(is_over))
             .await;
-        self.prepared = chosen.map(|transactions| {
+        self.prepared = chosen.map(|chosen| {
+            let Chosen {
+                block: transactions,
+                endorser_block,
+            } = chosen;
+            // Of 12 MB of transactions: not in the slot itself.
+            let endorser_block =
+                tokio::task::block_in_place(|| OwnEndorserBlock::of(&endorser_block));
             debug!(
                 target: "forge",
                 slot = slot.0,
                 %parent,
                 txs = transactions.len(),
+                for_endorser_block = endorser_block.as_ref().map_or(0, |made| made.transactions()),
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Prepared the block of a slot that is about to begin",
             );
@@ -286,6 +304,7 @@ impl Forger {
                 slot,
                 parent,
                 transactions,
+                endorser_block,
             }
         });
     }
@@ -380,12 +399,12 @@ impl Forger {
         }
         // `forge` takes the prepared block if its slot and its predecessor are these.
         let fits = |p: &Prepared| p.slot == slot && p.parent == ledger.tip.point;
-        let (transactions, is_prepared) = match prepared.filter(fits) {
-            Some(prepared) => (prepared.transactions, true),
+        let (transactions, endorser_block, is_prepared) = match prepared.filter(fits) {
+            Some(prepared) => (prepared.transactions, prepared.endorser_block, true),
             None => {
                 let is_tip = matches!(mode, ForgeMode::ExtendTip);
                 let chosen = self.choose(&on, slot, is_tip, Limit::Unprepared).await?;
-                (chosen, false)
+                (chosen.block, None, false)
             }
         };
         debug!(
@@ -422,7 +441,7 @@ impl Forger {
         }
 
         // ── Step 9: Block.forgeBlock — TraceForgedBlock ───────────────────────
-        match crate::forge::forge_block(
+        match crate::forge::forge_announcing_block(
             session.credentials(),
             &config,
             slot,
@@ -430,8 +449,22 @@ impl Forger {
             prev_hash,
             &epoch_nonce,
             transactions,
+            endorser_block.as_ref().map(OwnEndorserBlock::announcement),
         ) {
-            Ok((block, _)) => {
+            Ok((block, bytes)) => {
+                // Peers hear of it before the block is stored.
+                if let (Some(net), Some(made)) = (&self.leios, endorser_block) {
+                    info!(
+                        target: "forge",
+                        slot = slot.0,
+                        block_hash = %block.header.header_hash.to_hex(),
+                        endorser_block = %made.announcement().hash.to_hex(),
+                        txs = made.transactions(),
+                        txs_size = made.transactions_size(),
+                        "TraceForgedEndorserBlock",
+                    );
+                    net.announce_own(&bytes, made).await;
+                }
                 // Haskell: TraceForgedBlock (Info) — block has been constructed and signed.
                 info!(
                     target: "forge",

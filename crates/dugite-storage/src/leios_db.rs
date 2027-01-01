@@ -440,6 +440,14 @@ impl Files {
     }
 }
 
+#[cfg(feature = "test-support")]
+impl LeiosDb {
+    /// As during a long write: nobody gets anything from the store before the answer is dropped.
+    pub fn hold(&self) -> impl Sized + '_ {
+        self.files.lock()
+    }
+}
+
 impl EndorserBlocks for LeiosDb {
     fn put_body(&self, point: LeiosPoint, body: &[u8]) -> Result<Progress, EbStoreError> {
         let written = self.write(|files| {

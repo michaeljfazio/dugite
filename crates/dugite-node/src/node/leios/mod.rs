@@ -16,6 +16,7 @@ mod certificates;
 pub(crate) mod fetch;
 pub(super) mod fetching;
 pub(super) mod notified;
+pub(super) mod own;
 pub(super) mod serving;
 mod votes;
 pub(super) mod voting;
@@ -88,6 +89,8 @@ pub(crate) struct LeiosNet {
     /// no peer is blamed too early.
     pub(super) last_final: AtomicU64,
     runs: AtomicU64,
+    /// Our own endorser blocks on their way to the disk.
+    own: own::Queue,
 }
 
 impl LeiosNet {
@@ -113,12 +116,18 @@ impl LeiosNet {
             judged: Mutex::default(),
             last_final: AtomicU64::new(0),
             runs: AtomicU64::new(1),
+            own: own::queue(),
         })
     }
 
-    /// Decides what to fetch, and verifies the certificates of stored blocks. Never ends.
+    /// Decides what to fetch, verifies the certificates of stored blocks, and stores our own
+    /// endorser blocks. Never ends.
     pub(crate) async fn run(self: Arc<Self>) {
-        tokio::join!(self.decide_as_it_changes(), self.judge_as_they_come());
+        tokio::join!(
+            self.decide_as_it_changes(),
+            self.judge_as_they_come(),
+            self.store_own_as_they_come(),
+        );
     }
 
     async fn decide_as_it_changes(&self) {
@@ -244,6 +253,20 @@ impl LeiosNet {
         onset: DateTime<Utc>,
         age: TimeDelta,
     ) {
+        let complete = self.store.is_complete(announced.point());
+        self.announced_and_stored(announced, header, onset, age, complete);
+    }
+
+    /// [`Self::announced`], and the store has all of the endorser block or not. This does not ask
+    /// the store, which can be writing for a while.
+    fn announced_and_stored(
+        &self,
+        announced: &Announced,
+        header: &[u8],
+        onset: DateTime<Utc>,
+        age: TimeDelta,
+        complete: bool,
+    ) {
         if announced.election.slot >= self.last_final() {
             let mut passed_on = self.passed_on.lock();
             let headers = passed_on.entry(announced.election).or_default();
@@ -254,7 +277,6 @@ impl LeiosNet {
                 self.accepted.send_replace(());
             }
         }
-        let complete = self.store.is_complete(announced.point());
         let mut fetch = self.fetch.lock();
         fetch.announced(announced.election, announced.hash, complete);
         drop(fetch);

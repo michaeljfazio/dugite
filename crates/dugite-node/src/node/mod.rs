@@ -14352,6 +14352,7 @@ impl Node {
             self.config.node_protocol_version(),
         ));
         forger.prepares = self.config.prepares_blocks();
+        forger.leios = self.leios.clone();
         #[cfg(test)]
         {
             forger.panics = self.panic_for_test.clone();
