@@ -3,16 +3,11 @@ name = "xtask"
 version.workspace = true
 edition.workspace = true
 publish = false
-description = "Dugite workspace task runner — download-upstream-fixtures binary"
-default-run = "xtask"
+description = "Dugite workspace task runner"
 
 [[bin]]
 name = "xtask"
 path = "src/bin/xtask.rs"
-
-[[bin]]
-name = "download-upstream-fixtures"
-path = "src/bin/download-upstream-fixtures.rs"
 
 [dependencies]
 toml    = { workspace = true }

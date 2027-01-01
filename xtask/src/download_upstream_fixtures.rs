@@ -16,20 +16,25 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::Args;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-#[derive(Parser)]
-#[command(
-    name = "download-upstream-fixtures",
-    about = "Download dugite upstream conformance corpus"
-)]
-struct Cli {
+const GITHUB: &str = "https://github.com";
+
+/// Where the corpus comes from is the repository's to say. The hidden options are for the tests.
+#[derive(Args)]
+pub struct Options {
     /// Download only a single area (e.g. `plutus`, `cardano-ledger`).
     /// Omit to download all areas.
     #[arg(long)]
     area: Option<String>,
+    /// The manifest, if not the repository's.
+    #[arg(long, hide = true)]
+    manifest: Option<PathBuf>,
+    /// Where the releases of all repositories are.
+    #[arg(long, hide = true, default_value = GITHUB)]
+    host: String,
 }
 
 // ── Manifest types ────────────────────────────────────────────────────────────
@@ -54,13 +59,13 @@ struct AreaEntry {
     sha256: String,
 }
 
-// ── Main ──────────────────────────────────────────────────────────────────────
+// ── Run ──────────────────────────────────────────────────────────────────────
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
-
+pub fn run(options: Options) -> Result<()> {
     let workspace_root = workspace_root();
-    let manifest_path = workspace_root.join("tests/conformance/upstream/manifest.toml");
+    let manifest_path = options
+        .manifest
+        .unwrap_or_else(|| workspace_root.join("tests/conformance/upstream/manifest.toml"));
     let fixtures_root = std::env::var("DUGITE_UPSTREAM_FIXTURES_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| workspace_root.join("tests/conformance/upstream/fixtures"));
@@ -70,7 +75,7 @@ fn main() -> Result<()> {
     let manifest: Manifest = toml::from_str(&manifest_text)
         .with_context(|| format!("Cannot parse {}", manifest_path.display()))?;
 
-    let areas: Vec<(&String, &AreaEntry)> = if let Some(ref name) = cli.area {
+    let areas: Vec<(&String, &AreaEntry)> = if let Some(ref name) = options.area {
         let entry = manifest
             .area
             .get(name)
@@ -86,11 +91,12 @@ fn main() -> Result<()> {
     }
 
     let github_token = std::env::var("GITHUB_TOKEN").ok();
+    let github_token = token_for(&options.host, github_token);
 
     for (name, entry) in &areas {
         let url = format!(
-            "https://github.com/{}/releases/download/{}/{}",
-            manifest.release.repo, manifest.release.tag, entry.asset
+            "{}/{}/releases/download/{}/{}",
+            options.host, manifest.release.repo, manifest.release.tag, entry.asset
         );
         let target_dir = fixtures_root.join(&entry.target);
 
@@ -112,6 +118,11 @@ fn main() -> Result<()> {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// The token is for GitHub, and no other host gets it.
+fn token_for(host: &str, github_token: Option<String>) -> Option<String> {
+    github_token.filter(|_| host == GITHUB)
+}
 
 fn workspace_root() -> PathBuf {
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -444,5 +455,27 @@ mod digest_tests {
         for (name, area) in &manifest.area {
             check_digest_format(&area.sha256).unwrap_or_else(|e| panic!("{name}: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod token_tests {
+    use super::token_for;
+
+    #[test]
+    fn only_github_gets_the_token() {
+        let gets = |host| token_for(host, Some("token".into())).is_some();
+        assert!(gets("https://github.com"));
+        for host in [
+            "http://github.com",
+            "https://github.com.example.org",
+            "https://github.com@example.org",
+            "https://github.com:8443",
+            "https://example.org",
+            "",
+        ] {
+            assert!(!gets(host), "{host}");
+        }
+        assert_eq!(token_for("https://github.com", None), None);
     }
 }
