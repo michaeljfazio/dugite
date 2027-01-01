@@ -1,61 +1,49 @@
 #!/usr/bin/env bash
 # Launch dugite-relay, dugite-bp and cardano-bp (all Genesis mode; cardano-bp is
-# the pinned cardano-node 11.2.4), then fail unless
+# the pinned cardano-node 12.0.1), then fail unless
 # every relay reaches GSM CaughtUp within the window (see the GSM check below).
 # Logs to logs/<node>.log; PIDs to state/<node>.pid.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# ---- Pinned oracle: cardano-node 11.2.4 ----
+# ---- Pinned oracle: cardano-node 12.0.1 ----
 #
-# This round compares dugite's Genesis-mode relay with cardano-node 11.2.4's,
-# so it runs the durable 11.2.4 release copy in LD_GENESIS_ORACLE_DIR
-# (default $HOME/.cache/dugite-oracle/cardano-node-11.2.4): cardano-node and
+# This round compares dugite's Genesis-mode relay with cardano-node 12.0.1's,
+# so it runs the durable 12.0.1 release copy in LD_GENESIS_ORACLE_DIR
+# (default $HOME/.cache/dugite-oracle/cardano-node-12.0.1): cardano-node and
 # cardano-cli from its bin/, which also holds the dylibs they load.
-# lib/common.sh selects oracle binaries from CARDANO_NODE_BIN /
-# CARDANO_CLI_BIN when it is sourced, so they are set here, before it. Setting
-# either one to a binary outside that directory is refused: the checksum
-# manifest below would not cover it. The devnet must have been set up with the
-# same pair (require_oracle_matches_setup checks this), i.e.
-#   CARDANO_NODE_BIN=<dir>/bin/cardano-node CARDANO_CLI_BIN=<dir>/bin/cardano-cli ./setup.sh
-LD_GENESIS_ORACLE_DIR="${LD_GENESIS_ORACLE_DIR:-$HOME/.cache/dugite-oracle/cardano-node-11.2.4}"
-LD_GENESIS_ORACLE_VERSION="11.2.4"
-# SHA-256 of the release copy's SHA256-ALL.txt. The manifest alone would accept
-# a replaced binary with a regenerated manifest.
-LD_GENESIS_ORACLE_MANIFEST_SHA256="24780e25abeb1aa7a357afaadb2c7b6afaca5784dae7c9924be5c6ee5b6dd8f2"
-_pinned_node="$LD_GENESIS_ORACLE_DIR/bin/cardano-node"
-_pinned_cli="$LD_GENESIS_ORACLE_DIR/bin/cardano-cli"
-if [ -n "${CARDANO_NODE_BIN:-}" ] && [ "$CARDANO_NODE_BIN" != "$_pinned_node" ]; then
-    printf 'run-genesis.sh: CARDANO_NODE_BIN=%s is not the pinned %s; this round runs only the binaries in LD_GENESIS_ORACLE_DIR\n' "$CARDANO_NODE_BIN" "$_pinned_node" >&2
+# lib/oracle-pinned.sh sets CARDANO_NODE_BIN / CARDANO_CLI_BIN for
+# lib/common.sh. Setting either one to a binary outside that directory is
+# refused: the checksum manifest would not cover it. The devnet must have been
+# set up with the same pair (require_oracle_matches_setup checks this), which
+# are the defaults of setup.sh.
+_given_node="${CARDANO_NODE_BIN:-}" _given_cli="${CARDANO_CLI_BIN:-}"
+. "$SCRIPT_DIR/lib/oracle-pinned.sh"
+if [ -n "$_given_node" ] && [ "$_given_node" != "$CARDANO_NODE_BIN" ]; then
+    printf 'run-genesis.sh: CARDANO_NODE_BIN=%s is not the pinned %s; this round runs only the binaries in LD_GENESIS_ORACLE_DIR\n' "$_given_node" "$CARDANO_NODE_BIN" >&2
     exit 1
 fi
-if [ -n "${CARDANO_CLI_BIN:-}" ] && [ "$CARDANO_CLI_BIN" != "$_pinned_cli" ]; then
-    printf 'run-genesis.sh: CARDANO_CLI_BIN=%s is not the pinned %s; this round runs only the binaries in LD_GENESIS_ORACLE_DIR\n' "$CARDANO_CLI_BIN" "$_pinned_cli" >&2
+if [ -n "$_given_cli" ] && [ "$_given_cli" != "$CARDANO_CLI_BIN" ]; then
+    printf 'run-genesis.sh: CARDANO_CLI_BIN=%s is not the pinned %s; this round runs only the binaries in LD_GENESIS_ORACLE_DIR\n' "$_given_cli" "$CARDANO_CLI_BIN" >&2
     exit 1
 fi
-CARDANO_NODE_BIN="$_pinned_node"
-CARDANO_CLI_BIN="$_pinned_cli"
-export CARDANO_NODE_BIN CARDANO_CLI_BIN LD_GENESIS_ORACLE_DIR
 
 . "$SCRIPT_DIR/lib/common.sh"
 . "$SCRIPT_DIR/lib/gsm-check.sh"
-. "$SCRIPT_DIR/lib/oracle-pin.sh"
 
 log_info "=== Local devnet run (Genesis round) ==="
 
 # Refuse to start on any checksum mismatch, missing file or wrong version,
-# before require_oracle runs either binary. Hashing the whole release takes a
-# few seconds; it runs once per round.
-log_info "Verifying the pinned cardano-node $LD_GENESIS_ORACLE_VERSION in $LD_GENESIS_ORACLE_DIR (shasum -a 256 -c SHA256-ALL.txt)"
-verify_pinned_oracle "$LD_GENESIS_ORACLE_DIR" "$LD_GENESIS_ORACLE_VERSION" \
-    "$LD_GENESIS_ORACLE_MANIFEST_SHA256" \
-    || die "the pinned cardano-node $LD_GENESIS_ORACLE_VERSION in $LD_GENESIS_ORACLE_DIR failed verification; refusing to start"
-log_info "Pinned oracle verified: checksums OK, cardano-node $LD_GENESIS_ORACLE_VERSION"
+# before require_oracle runs either binary. Hashing takes about a second;
+# it runs once per round.
+log_info "Verifying the pinned cardano-node $LD_PINNED_ORACLE_VERSION in $LD_GENESIS_ORACLE_DIR"
+require_pinned_oracle
+log_info "Pinned oracle verified: checksums OK, cardano-node $LD_PINNED_ORACLE_VERSION"
 
 _setup_node="$(sed -n 's/^CARDANO_NODE_BIN=//p' "$LD_ORACLE_STATE_FILE" 2>/dev/null || true)"
 [ "$_setup_node" = "$CARDANO_NODE_BIN" ] \
-    || die "the devnet was set up with cardano-node '${_setup_node:-unknown}', not the pinned $CARDANO_NODE_BIN — run: CARDANO_NODE_BIN=$CARDANO_NODE_BIN CARDANO_CLI_BIN=$CARDANO_CLI_BIN ./setup.sh"
+    || die "the devnet was set up with cardano-node '${_setup_node:-unknown}', not the pinned $CARDANO_NODE_BIN — run ./setup.sh without CARDANO_NODE_BIN / CARDANO_CLI_BIN / LD_ORACLE"
 require_oracle_matches_setup
 
 # Genesis-time freshness check — refuse to start if >5 min has passed since setup

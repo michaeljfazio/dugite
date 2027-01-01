@@ -23,6 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
+M="$TMP/manifest.sha256"
 FAIL=0
 REV=206291115de9cc2c6661827e60748468062f421b
 
@@ -31,17 +32,16 @@ make_release() {
     local d="$1" ver="$2" cli_rev="$3"
     rm -rf "$d"; mkdir -p "$d/bin"
     printf '#!/bin/sh\necho "cardano-node %s - darwin-aarch64 - ghc-9.6"\necho "git rev %s"\n' "$ver" "$REV" > "$d/bin/cardano-node"
-    printf '#!/bin/sh\necho "cardano-cli 11.7.0.0 - darwin-aarch64 - ghc-9.6"\necho "git rev %s"\n' "$cli_rev" > "$d/bin/cardano-cli"
+    printf '#!/bin/sh\necho "cardano-cli 12.0.0.0 - darwin-aarch64 - ghc-9.6"\necho "git rev %s"\n' "$cli_rev" > "$d/bin/cardano-cli"
     printf 'not really a dylib\n' > "$d/bin/libsodium.23.dylib"
     chmod +x "$d/bin/cardano-node" "$d/bin/cardano-cli"
-    (cd "$d" && shasum -a 256 bin/cardano-node bin/cardano-cli bin/libsodium.23.dylib > SHA256-ALL.txt)
+    (cd "$d" && shasum -a 256 bin/cardano-node bin/cardano-cli bin/libsodium.23.dylib > "$M")
 }
 
-# expect <label> <want: pass|refuse> <dir> [manifest-sha256]
+# expect <label> <want: pass|refuse> <dir> [manifest]
 expect() {
-    local got err pin="${4:-}"
-    [ -n "$pin" ] || pin="$(shasum -a 256 "$3/SHA256-ALL.txt" 2>/dev/null | awk '{ print $1 }' || true)"
-    if err="$(verify_pinned_oracle "$3" 11.2.4 "${pin:-none}" 2>&1)"; then got=pass; else got=refuse; fi
+    local got err
+    if err="$(verify_pinned_oracle "$3" 12.0.1 "${4:-$M}" 2>&1)"; then got=pass; else got=refuse; fi
     if [ "$got" = "$2" ]; then
         echo "ok:   $1 -> $got${err:+ ($(printf '%s' "$err" | tr '\n' ' ' | sed 's/  */ /g'))}"
     else
@@ -51,45 +51,45 @@ expect() {
 }
 
 D="$TMP/rel"
-make_release "$D" 11.2.4 "$REV"
+make_release "$D" 12.0.1 "$REV"
 expect "1. good release directory" pass "$D"
 
-make_release "$D" 11.2.4 "$REV"
+make_release "$D" 12.0.1 "$REV"
 printf 'tampered\n' >> "$D/bin/libsodium.23.dylib"
 expect "2. changed dylib" refuse "$D"
 
-make_release "$D" 11.2.4 "$REV"
+make_release "$D" 12.0.1 "$REV"
 rm "$D/bin/cardano-cli"
 expect "3. listed file missing" refuse "$D"
 
-make_release "$D" 11.2.4 "$REV"
-rm "$D/SHA256-ALL.txt"
+make_release "$D" 12.0.1 "$REV"
+rm "$M"
 expect "4. no manifest" refuse "$D"
 
-make_release "$D" 11.2.4 "$REV"
-grep -v ' bin/cardano-node$' "$D/SHA256-ALL.txt" > "$D/m" && mv "$D/m" "$D/SHA256-ALL.txt"
+make_release "$D" 12.0.1 "$REV"
+grep -v ' bin/cardano-node$' "$M" > "$D/m" && mv "$D/m" "$M"
 expect "5. manifest omits bin/cardano-node" refuse "$D"
 
-make_release "$D" 11.2.4 "$REV"
+make_release "$D" 12.0.1 "$REV"
 printf 'unlisted\n' > "$D/bin/libextra.1.dylib"
 expect "6. unlisted dylib in bin/" refuse "$D"
 
-make_release "$D" 11.2.3 "$REV"
-expect "7. cardano-node reports 11.2.3" refuse "$D"
+make_release "$D" 12.0.0 "$REV"
+expect "7. cardano-node reports 12.0.0" refuse "$D"
 
-make_release "$D" 11.2.4 "$REV"
+make_release "$D" 12.0.1 "$REV"
 printf '#!/bin/sh\nkill -9 $$\n' > "$D/bin/cardano-node"; chmod +x "$D/bin/cardano-node"
-(cd "$D" && shasum -a 256 bin/cardano-node bin/cardano-cli bin/libsodium.23.dylib > SHA256-ALL.txt)
+(cd "$D" && shasum -a 256 bin/cardano-node bin/cardano-cli bin/libsodium.23.dylib > "$M")
 expect "8. cardano-node killed at exec" refuse "$D"
 
-make_release "$D" 11.2.4 0000000000000000000000000000000000000000
+make_release "$D" 12.0.1 0000000000000000000000000000000000000000
 expect "9. cardano-cli from another git rev" refuse "$D"
 
-make_release "$D" 11.2.4 "$REV"
-PIN="$(shasum -a 256 "$D/SHA256-ALL.txt" | awk '{ print $1 }')"
+make_release "$D" 12.0.1 "$REV"
 printf 'replaced\n' >> "$D/bin/libsodium.23.dylib"
 (cd "$D" && shasum -a 256 bin/cardano-node bin/cardano-cli bin/libsodium.23.dylib > SHA256-ALL.txt)
-expect "10. replaced file, regenerated manifest" refuse "$D" "$PIN"
+expect "10. replaced file, new manifest beside it" refuse "$D"
+expect "11. manifest inside the checked directory" refuse "$D" "$D/SHA256-ALL.txt"
 
 if [ "$FAIL" = 0 ]; then
     echo "ALL PASS"

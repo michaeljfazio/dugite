@@ -3,34 +3,35 @@
 # Sourced; defines functions only. Self-test: lib/test-oracle-pin.sh.
 #
 # The directory is a durable, unmodified copy of a cardano-node release:
-#   <dir>/SHA256-ALL.txt   `shasum -a 256` manifest, paths relative to <dir>
-#   <dir>/bin/             cardano-node, cardano-cli and the dylibs they load
-#                          through @executable_path
+#   <dir>/bin/   cardano-node, cardano-cli and the dylibs they load through
+#                @executable_path
+# The manifest is a `shasum -a 256` list of these files, paths relative to <dir>.
+# It is a file of the repository, never one of the directory: whoever replaces a
+# binary could write a new manifest beside it.
 # Nothing here copies or modifies the directory.
 
-# verify_pinned_oracle <dir> <version> <manifest-sha256> — prints one line per problem on
+# verify_pinned_oracle <dir> <version> <manifest> — prints one line per problem on
 # stderr and returns 1 on the first failed step; returns 0 only when:
-#   1. <dir>/SHA256-ALL.txt exists and lists bin/cardano-node, bin/cardano-cli
-#      and every bin/*.dylib in the directory (a file the manifest leaves out
-#      would otherwise pass unchecked), and its own SHA-256 is the given one
-#      (a regenerated manifest would otherwise accept replaced files);
-#   2. `shasum -a 256 -c SHA256-ALL.txt`, run in <dir>, passes for every line
+#   1. <manifest> exists, is not inside <dir>, and lists bin/cardano-node,
+#      bin/cardano-cli and every bin/*.dylib in the directory (a file the
+#      manifest leaves out would otherwise pass unchecked);
+#   2. `shasum -a 256 -c <manifest>`, run in <dir>, passes for every line
 #      (a missing file is a failure, as is a changed one);
 #   3. `bin/cardano-node --version` reports exactly <version>;
 #   4. `bin/cardano-cli --version` reports the same git rev as the node, so the
 #      cli is from the same release.
 verify_pinned_oracle() {
-    local dir="$1" want="$2" pin="${3:?manifest sha256}" got manifest f rel out node_out cli_out node_ver node_rev cli_rev
-    manifest="$dir/SHA256-ALL.txt"
+    local dir="$1" want="$2" manifest="${3:?manifest}" f rel out node_out cli_out node_ver node_rev cli_rev
     if [ ! -s "$manifest" ]; then
         echo "pinned oracle: no manifest at $manifest" >&2
         return 1
     fi
-    got="$(shasum -a 256 "$manifest" | awk '{ print $1 }')"
-    if [ "$got" != "$pin" ]; then
-        echo "pinned oracle: $manifest has SHA-256 $got, not the pinned $pin" >&2
-        return 1
-    fi
+    manifest="$(cd "$(dirname "$manifest")" && pwd -P)/$(basename "$manifest")"
+    case "$manifest" in
+        "$(cd "$dir" 2>/dev/null && pwd -P)"/*)
+            echo "pinned oracle: the manifest $manifest is inside the directory it has to check" >&2
+            return 1 ;;
+    esac
     for rel in bin/cardano-node bin/cardano-cli; do
         if ! awk -v p="$rel" '$2 == p || $2 == "*" p { found = 1 } END { exit !found }' "$manifest"; then
             echo "pinned oracle: $manifest does not list $rel" >&2
@@ -46,7 +47,7 @@ verify_pinned_oracle() {
         fi
     done
 
-    if ! out="$(cd "$dir" && shasum -a 256 -c SHA256-ALL.txt 2>&1)"; then
+    if ! out="$(cd "$dir" && shasum -a 256 -c "$manifest" 2>&1)"; then
         echo "pinned oracle: checksum verification FAILED in $dir:" >&2
         printf '%s\n' "$out" | grep -v ': OK$' | sed 's/^/    /' >&2
         return 1

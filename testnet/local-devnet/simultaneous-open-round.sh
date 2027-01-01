@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # simultaneous-open-round.sh — one TCP connection opened by dugite and
-# cardano-node 11.2.4 at the same time. macOS only, no root, no packet filter.
+# cardano-node 12.0.1 at the same time. macOS only, no root, no packet filter.
 #
 #   dugite (pool1, the only producer) and cardano-node (a follower) each name
 #   the other as their only peer, and each dials from its own listen port.
@@ -21,7 +21,7 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR" || exit 3
-. "$SCRIPT_DIR/lib/oracle-11.2.4.sh"
+. "$SCRIPT_DIR/lib/oracle-pinned.sh"
 . "$SCRIPT_DIR/lib/common.sh"
 . "$SCRIPT_DIR/lib/own-nodes.sh"
 . "$SCRIPT_DIR/lib/simultaneous-open.sh"
@@ -37,7 +37,7 @@ say() { echo "[$(date -u +%H:%M:%SZ)] $*" | tee -a "$EVID/round.log"; }
 nothing_measured() { say "INCONCLUSIVE: $*"; exit 3; }
 
 [ "$(uname)" = Darwin ] || nothing_measured "the ports can only be held on macOS"
-( check_prereqs && require_pinned_11_2_4 ) || nothing_measured "a binary is missing or is not the pinned one"
+( check_prereqs && require_pinned_oracle ) || nothing_measured "a binary is missing or is not the pinned one"
 busy=$(own_ports_free $D_PORT $C_PORT $D_METRICS $C_PROM $C_EKG) || nothing_measured "port $busy is in use"
 
 say "evidence in $EVID, $("$DUGITE_BIN" --version 2>/dev/null | head -n 1)"

@@ -65,7 +65,7 @@ LD_CARDANO_ARBITER_SOCK="$LD_SOCK_DIR/carb.sock"
 
 # Dugite binary discovered relative to repo root (LD_ROOT/../..)
 LD_REPO_ROOT="$(cd "$LD_ROOT/../.." && pwd)"
-DUGITE_BIN="$LD_REPO_ROOT/target/release/dugite-node"
+DUGITE_BIN="${DUGITE_BIN:-$LD_REPO_ROOT/target/release/dugite-node}"
 
 # ---- Logging ----
 log_info() { printf '\033[0;32m[INFO]\033[0m  %s\n' "$*" >&2; }
@@ -84,7 +84,13 @@ version_ge() {
 # line accepts a node and a cli inside its own [floor, cap) range, so a binary
 # from the other line is refused whichever way round it is mixed in:
 #
-#   LD_ORACLE=11.2.2 (default)  cardano-node 11.2.x >= 11.2.2,
+#   LD_ORACLE=12.0.1 (default)  cardano-node 12.0.x >= 12.0.1,
+#                               cardano-cli 12.0.x (the cli shipped in the
+#                               12.0.1 release; both report git rev
+#                               3d11801b2dbec354dfcd66943981f553a6b0093b),
+#                               rendered MinNodeVersion 12.0.1. The only line
+#                               that can enter Dijkstra (protocol version 12).
+#   LD_ORACLE=11.2.2 (opt-in)   cardano-node 11.2.x >= 11.2.2,
 #                               cardano-cli 11.7.x >= 11.7.0.0 (the cli shipped
 #                               in the 11.2.2 release; both report git rev
 #                               875ce5c93fb46ae6ce81d7f30cf68bf430efd5e4),
@@ -93,11 +99,13 @@ version_ge() {
 #                               cardano-cli >= 11.0.0 and < 11.7.0.0,
 #                               rendered MinNodeVersion 11.0.1.
 #
-# Owner decision (2026-12-02): 11.2.2 is the default; 11.0.1 stays available
-# as an explicit opt-in.
+# A cli of one major version cannot drive the node of the other: cardano-node
+# 12.0.1 refuses node-to-client versions up to 22, and cardano-cli 11.x cannot
+# read several replies of the versions above. So the lines never mix.
 #
 # Binaries: CARDANO_NODE_BIN / CARDANO_CLI_BIN, absolute paths. Unset, the
-# 11.2.2 line uses $HOME/.local/opt/cardano-node-11.2.2/bin/ (the re-signed
+# 12.0.1 line uses $HOME/.cache/dugite-oracle/cardano-node-12.0.1/bin/, the
+# 11.2.2 line $HOME/.local/opt/cardano-node-11.2.2/bin/ (the re-signed
 # release build, see README.md) and the 11.0.1 line uses the cardano-node /
 # cardano-cli on PATH.
 #
@@ -114,8 +122,13 @@ version_ge() {
 # change what this run's `cardano-node` resolves to. require_oracle checks that
 # `command -v` still resolves to the binaries it verified every time it is
 # called, cached or not.
-LD_ORACLE="${LD_ORACLE:-11.2.2}"
+LD_ORACLE="${LD_ORACLE:-12.0.1}"
 case "$LD_ORACLE" in
+    12.0.1)
+        LD_MIN_CARDANO_NODE_VERSION="12.0.1"; LD_CAP_CARDANO_NODE_VERSION="12.1.0"
+        LD_MIN_CARDANO_CLI_VERSION="12.0.0.0"; LD_CAP_CARDANO_CLI_VERSION="12.1.0.0"
+        LD_ORACLE_DEFAULT_BIN_DIR="$HOME/.cache/dugite-oracle/cardano-node-12.0.1/bin"
+        ;;
     11.2.2)
         LD_MIN_CARDANO_NODE_VERSION="11.2.2"; LD_CAP_CARDANO_NODE_VERSION="11.3.0"
         LD_MIN_CARDANO_CLI_VERSION="11.7.0.0"; LD_CAP_CARDANO_CLI_VERSION="11.8.0.0"
@@ -126,10 +139,34 @@ case "$LD_ORACLE" in
         LD_MIN_CARDANO_CLI_VERSION="11.0.0"; LD_CAP_CARDANO_CLI_VERSION="11.7.0.0"
         LD_ORACLE_DEFAULT_BIN_DIR=""
         ;;
-    *) die "LD_ORACLE='$LD_ORACLE' is not a supported oracle line (use 11.2.2, the default, or 11.0.1)" ;;
+    *) die "LD_ORACLE='$LD_ORACLE' is not a supported oracle line (use 12.0.1, the default, 11.2.2 or 11.0.1)" ;;
 esac
 export LD_ORACLE
 LD_ORACLE_SHIM_ROOT="$LD_ROOT/.oracle-bin"
+
+# ---- Era of the `cardano-cli conway ...` calls ----
+# conway: the real cardano-cli. dijkstra, auto: lib/cardano-cli-era.sh, which
+# explains both. LD_ERA sets it; unset, it follows the protocol version that
+# setup.sh gave the genesis (LD_START_PV). LD_CLI_ERA is worked out anew by
+# every script, so a shell that sourced this file before ./setup.sh passes
+# nothing stale on; the shell itself has to source it again.
+LD_START_PV_FILE="$LD_GENESIS/.start-pv"
+LD_CLI_ERA="${LD_ERA:-}"
+if [ -z "$LD_CLI_ERA" ]; then
+    LD_CLI_ERA=conway
+    if [ "$(cat "$LD_START_PV_FILE" 2>/dev/null || true)" = 12 ]; then LD_CLI_ERA=dijkstra; fi
+fi
+case "$LD_CLI_ERA" in
+    conway|dijkstra|auto) ;;
+    *) die "LD_ERA='$LD_CLI_ERA' is not conway, dijkstra or auto" ;;
+esac
+export LD_CLI_ERA LD_MAGIC
+# For a round that crosses the hard fork: this shell and everything it starts.
+ld_set_era() { export LD_ERA="$1" LD_CLI_ERA="$1"; _ld_install_oracle_shims; require_oracle; }
+# The file that `cardano-cli` on PATH has to be.
+_ld_cli_target() {
+    if [ "$LD_CLI_ERA" = conway ]; then printf '%s' "$CARDANO_CLI_BIN"; else printf '%s' "$LD_ROOT/lib/cardano-cli-era.sh"; fi
+}
 LD_ORACLE_STATE_FILE="$LD_STATE/oracle.env"
 LD_ORACLE_SHIM_ERROR=""
 
@@ -167,12 +204,13 @@ _ld_install_oracle_shims() {
     local sum dir name target cur
     sum="$(printf '%s|%s' "$CARDANO_NODE_BIN" "$CARDANO_CLI_BIN" | cksum | awk '{print $1}')"
     dir="$LD_ORACLE_SHIM_ROOT/$LD_ORACLE-$sum"
+    [ "$LD_CLI_ERA" = conway ] || dir="$dir-era"
     if ! mkdir -p "$dir" 2>/dev/null; then
         LD_ORACLE_SHIM_ERROR="could not create the oracle shim directory $dir"
         return 0
     fi
     for name in cardano-node cardano-cli; do
-        if [ "$name" = cardano-node ]; then target="$CARDANO_NODE_BIN"; else target="$CARDANO_CLI_BIN"; fi
+        if [ "$name" = cardano-node ]; then target="$CARDANO_NODE_BIN"; else target="$(_ld_cli_target)"; fi
         cur="$(readlink "$dir/$name" 2>/dev/null || true)"
         if [ -z "$cur" ]; then
             # Several scripts may source this at once: losing the race to
@@ -220,7 +258,7 @@ require_oracle() {
         || die "cardano-cli not found (CARDANO_CLI_BIN='${CARDANO_CLI_BIN}') — set CARDANO_CLI_BIN to a cardano-cli for LD_ORACLE=$LD_ORACLE (see testnet/local-devnet/README.md)"
     local name want got resolved
     for name in cardano-node cardano-cli; do
-        if [ "$name" = cardano-node ]; then want="$CARDANO_NODE_BIN"; else want="$CARDANO_CLI_BIN"; fi
+        if [ "$name" = cardano-node ]; then want="$CARDANO_NODE_BIN"; else want="$(_ld_cli_target)"; fi
         got="$(command -v "$name" 2>/dev/null || true)"
         resolved="$(readlink "$got" 2>/dev/null || printf '%s' "$got")"
         [ "$resolved" = "$want" ] \
@@ -252,12 +290,13 @@ record_oracle_line() {
         printf 'CARDANO_NODE_VERSION=%s\n' "$LD_ORACLE_NODE_VERSION"
         printf 'CARDANO_CLI_BIN=%s\n' "$CARDANO_CLI_BIN"
         printf 'CARDANO_CLI_VERSION=%s\n' "$LD_ORACLE_CLI_VERSION"
+        printf 'START_PV=%s\n' "$LD_START_PV"
     } > "$LD_ORACLE_STATE_FILE"
     mkdir -p "$LD_EVIDENCE"
     jq -n --arg line "$LD_ORACLE" \
         --arg node "$CARDANO_NODE_BIN" --arg node_ver "$LD_ORACLE_NODE_VERSION" \
-        --arg cli "$CARDANO_CLI_BIN" --arg cli_ver "$LD_ORACLE_CLI_VERSION" \
-        '{oracle_line: $line, cardano_node: {bin: $node, version: $node_ver}, cardano_cli: {bin: $cli, version: $cli_ver}}' \
+        --arg cli "$CARDANO_CLI_BIN" --arg cli_ver "$LD_ORACLE_CLI_VERSION" --argjson pv "$LD_START_PV" \
+        '{oracle_line: $line, cardano_node: {bin: $node, version: $node_ver}, cardano_cli: {bin: $cli, version: $cli_ver}, start_protocol_version: $pv}' \
         > "$LD_EVIDENCE/oracle.json"
     log_info "Oracle line $LD_ORACLE recorded in $LD_ORACLE_STATE_FILE and $LD_EVIDENCE/oracle.json"
 }

@@ -8,12 +8,24 @@
 #   LD_SHELLEY_SPEC_EXTRA=f   path to a JSON fragment merged as a THIRD
 #   LD_CONWAY_SPEC_EXTRA=f    overlay onto the shelley/conway genesis spec
 #                             (#1036; checked-in fragments: config/spec/overlays/)
+#   LD_START_PV=10|11|12      protocol version of the genesis. 11 (default) is
+#                             what mainnet runs. 10 is for the hard-fork round
+#                             10 -> 11. 12 starts in Dijkstra and needs
+#                             LD_ORACLE=12.0.1 and a dugite-node that supports it.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export LD_ERA=conway # the marker of the previous devnet must not choose it
 . "$SCRIPT_DIR/lib/common.sh"
 
-log_info "=== Local devnet setup ==="
+LD_START_PV="${LD_START_PV:-11}"
+case "$LD_START_PV" in
+    10|11) ;;
+    12) [ "$LD_ORACLE" = 12.0.1 ] || die "LD_START_PV=12 needs LD_ORACLE=12.0.1, not $LD_ORACLE" ;;
+    *) die "LD_START_PV='$LD_START_PV' is not 10, 11 or 12" ;;
+esac
+
+log_info "=== Local devnet setup (protocol version $LD_START_PV) ==="
 
 check_prereqs
 assert_ports_free
@@ -165,6 +177,9 @@ trap 'rm -rf "$TMP_DEFAULTS" "$TMP_SPEC"' EXIT
 spec_overlay LD_SHELLEY_SPEC_EXTRA \
     "$TMP_DEFAULTS/defaults/shelley-genesis.json" \
     "$LD_CONFIG/spec/shelley-spec.json" "$TMP_SPEC/shelley-spec.json"
+jq --argjson pv "$LD_START_PV" '.protocolParams.protocolVersion = {major: $pv, minor: 0}' \
+    "$TMP_SPEC/shelley-spec.json" > "$TMP_SPEC/shelley-spec.pv.json"
+mv "$TMP_SPEC/shelley-spec.pv.json" "$TMP_SPEC/shelley-spec.json"
 spec_overlay LD_CONWAY_SPEC_EXTRA \
     "$TMP_DEFAULTS/defaults/conway-genesis.json" \
     "$LD_CONFIG/spec/conway-spec.json" "$TMP_SPEC/conway-spec.json"
@@ -270,6 +285,9 @@ cardano-cli conway genesis create-testnet-data \
     --relays           "$LD_CONFIG/relays.json" \
     --out-dir          "$LD_GENESIS"
 
+echo "$LD_START_PV" > "$LD_START_PV_FILE"
+[ "$(jq .protocolParams.protocolVersion.major "$LD_GENESIS/shelley-genesis.json")" = "$LD_START_PV" ] \
+    || die "cardano-cli did not write protocol version $LD_START_PV into shelley-genesis.json"
 log_info "Genesis generated at $LD_GENESIS"
 ls -1 "$LD_GENESIS"
 
@@ -571,14 +589,24 @@ render_template "$LD_CONFIG/templates/cardano-bp.topology.tmpl.json"   "$LD_CONF
 render_template "$LD_CONFIG/templates/cardano-arbiter.config.tmpl.json"   "$LD_CONFIG/cardano-arbiter.config.json"
 render_template "$LD_CONFIG/templates/cardano-arbiter.topology.tmpl.json" "$LD_CONFIG/cardano-arbiter.topology.json"
 
-# The templates pin MinNodeVersion for the default 11.2.2 oracle. Every line
-# (see lib/common.sh) sets it to its own floor, so the opt-in 11.0.1 line
-# lowers it to 11.0.1 and a node below the line's floor refuses to start.
+# The templates pin MinNodeVersion for the default 12.0.1 oracle. Every line
+# (see lib/common.sh) sets it to its own floor, so an opt-in line
+# lowers it and a node below the line's floor refuses to start.
 for f in "$LD_CONFIG/cardano-bp.config.json" "$LD_CONFIG/cardano-arbiter.config.json"; do
     jq --arg v "$LD_MIN_CARDANO_NODE_VERSION" '.MinNodeVersion = $v' "$f" > "$f.tmp" && mv "$f.tmp" "$f" \
         || die "could not set MinNodeVersion in $f"
 done
 log_info "cardano-node configs pinned to MinNodeVersion $LD_MIN_CARDANO_NODE_VERSION (LD_ORACLE=$LD_ORACLE)"
+
+# A chain that starts in Dijkstra: every node enters the era at epoch 0, as the
+# templates do for the eras before it. Without the key a node waits for the hard
+# fork that protocol version 12 brings, which a genesis with 12 never sees.
+if [ "$LD_START_PV" = 12 ]; then
+    for f in "$LD_CONFIG"/dugite-{bp,relay}.config.json "$LD_CONFIG"/cardano-{bp,arbiter}.config.json; do
+        jq '.TestDijkstraHardForkAtEpoch = 0' "$f" > "$f.tmp" && mv "$f.tmp" "$f" \
+            || die "could not set TestDijkstraHardForkAtEpoch in $f"
+    done
+fi
 
 # Sanity check — every rendered file must parse as JSON
 for f in "$LD_CONFIG"/dugite-*.json "$LD_CONFIG"/cardano-*.json; do
