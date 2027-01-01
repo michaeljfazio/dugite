@@ -176,6 +176,19 @@ SUMMARY_JQ='{
 dugite_sum=$(printf '%s' "$dugite_out" | jq -c "$SUMMARY_JQ")
 cardano_sum=$(printf '%s' "$cardano_out" | jq -c "$SUMMARY_JQ")
 
+# One difference is known, in epoch 0 only: cardano-node adds the deposits of the genesis file's
+# pools to the pot at the first boundary (cardano-ledger 12.0.1, Shelley/Transition.hs L555-569,
+# Conway/Rules/Epoch.hs L357), dugite's reply has them from the start. Only that exact amount
+# passes, and the row says so.
+known=""
+pool_deposits=$(jq '(.staking.pools // {} | length) * .protocolParams.poolDeposit' "$LD_GENESIS/shelley-genesis.json" 2>/dev/null) || pool_deposits=0
+epochs=$(printf '%s\n%s\n' "$dugite_out" "$cardano_out" | jq -r '.lastEpoch' | tr '\n' ' ')
+if [ "$epochs" = "0 0 " ] && [ "${pool_deposits:-0}" -gt 0 ] \
+    && [ "$(jq -n --argjson d "$dugite_sum" --argjson c "$cardano_sum" '$d.deposited - $c.deposited')" = "$pool_deposits" ]; then
+    dugite_sum=$(printf '%s' "$dugite_sum" | jq -c --argjson c "$cardano_sum" '.deposited = $c.deposited')
+    known=" (epoch 0: dugite's deposited has the $pool_deposits of the genesis pools more)"
+fi
+
 # Vacuity guard: every field must be FOUND (not null), and the reference must
 # actually hold accounts and pools. Comparing two empty states proves nothing.
 if printf '%s' "$cardano_sum" | jq -e 'any(.[]; . == null) or .accounts == 0 or .stakePools == 0 or any(.accountDeposits[]; . == null)' >/dev/null; then
@@ -193,5 +206,5 @@ if [ "$dugite_sum" != "$cardano_sum" ]; then
 fi
 
 parity_record "$QUERY_NAME" "COMPARED" "decoded" "decoded" \
-    "decodes as NewEpochState JSON on both sockets; ${n_paths} key paths identical; accounts/pools/VRF registry/instant stake/deposited/dormant epochs equal: ${cardano_sum}"
+    "decodes as NewEpochState JSON on both sockets; ${n_paths} key paths identical; accounts/pools/VRF registry/instant stake/deposited/dormant epochs equal: ${cardano_sum}${known}"
 exit 0

@@ -57,10 +57,14 @@ def state(full: bool = True) -> list:
     gov = [[[[], []], [b"p"]], [], [b"c"], [1], [1], [0], [snapshot, ratify]]
     vstate = [dreps, {}, 2 if full else 0]
     dstate = [{b"\x03" * 28: [1, 2]}, {}, {b"g": b"h"}, [{}, {}, 0, 0]]
-    ledger = [[vstate, [{}, {}], dstate], [{}, 3, 4, gov, [{}], 0]]
+    ledger = [
+        [vstate, [{}, {}], dstate],
+        [{}, 3, 4, gov, [{}], 0],
+        [[b"e", 9]] if full else [],
+    ]
     nonmyopic = [{b"\x02" * 28: [1, 2]}, 5]
     epoch_state = [[1_000_000, 2_000_000], ledger, [1, 2, 3, 4], nonmyopic]
-    return [5, {b"\x02" * 28: 3}, {}, epoch_state, [[1]] if full else [], [{}, 1], []]
+    return [2100, 5, {b"\x02" * 28: 3}, {}, epoch_state, [[1]] if full else [], []]
 
 
 def get(s: list, path: tuple[int, ...]):
@@ -128,7 +132,7 @@ def test_a_change_in_each_field_is_reported_there_and_only_there(name: str) -> N
 
 def test_a_difference_outside_the_named_fields_fails(tmp_path: Path) -> None:
     changed = state()
-    changed[3][1][0][0].append(1)  # a fourth item of VState has no name
+    changed[4][1][0][0].append(1)  # a fourth item of VState has no name
     a, b = write(tmp_path / "a", changed), write(tmp_path / "b", state())
     r = run("sample", a, b)
     assert r.returncode == 1
@@ -138,7 +142,7 @@ def test_a_difference_outside_the_named_fields_fails(tmp_path: Path) -> None:
 
 def test_the_note_has_the_offsets_and_the_bytes_of_both_sides() -> None:
     changed = state()
-    list(changed[3][1][0][0][0].values())[0][2] = 501  # the DRep's deposit
+    list(changed[4][1][0][0][0].values())[0][2] = 501  # the DRep's deposit
     a, b = cbor(changed), cbor(state())
     offset = next(i for i, (x, y) in enumerate(zip(a, b)) if x != y)
     note = next(r[3] for r in cls.compare(a, b) if r[1] == "DReps")
@@ -221,7 +225,7 @@ def sampler(tmp_path: Path, tips: list[dict], last: int, need: str, compare=SCRI
     write(world / "full", state())
     write(world / "young", state(full=False))
     changed = state()
-    changed[3][1][0][0][2] = 3  # dormant epochs
+    changed[4][1][0][0][2] = 3  # dormant epochs
     write(world / "changed", changed)
     (world / "tips.json").write_text(json.dumps(tips))
     for name, text in (("cardano-cli", CLI), ("sleep", SLEEP)):
@@ -362,3 +366,34 @@ def test_a_broken_comparer_fails_the_round(tmp_path: Path, command: str) -> None
     code_, v, _ = sampler(tmp_path, [tip(1, 300)], 1, "pools", broken)
     assert code_ == 1
     assert v["red-control-e1-early" if command == "red" else "verdict"][0] == "FAIL"
+
+
+def test_the_layout_of_cardano_node_11_is_refused(tmp_path: Path) -> None:
+    old = state()
+    old = [*old[1:6], [{}, 1], []]  # no slot, and a pool distribution
+    r = run("sample", *[write(tmp_path / n, old) for n in "ab"])
+    assert r.returncode == 3
+    assert "cardano-node 11" in r.stdout
+
+
+def test_the_genesis_pool_deposits_are_known_in_epoch_0_only(tmp_path: Path) -> None:
+    def pair(epoch: int, more: int, fees: int = 0) -> list[Path]:
+        ours, theirs = state(), state()
+        ours[1] = theirs[1] = epoch
+        ours[4][1][1][1] += more
+        ours[4][1][1][2] += fees
+        return [write(tmp_path / "a", ours), write(tmp_path / "b", theirs)]
+
+    r = run("sample", *pair(0, 1_000_000_000), "1000000000")
+    assert r.returncode == 0
+    assert [x.split("\t")[1] for x in r.stdout.splitlines() if x[:5] == "KNOWN"] == [
+        "deposited",
+        "whole-reply",
+    ]
+    for epoch, more, fees, amount in (
+        (1, 1_000_000_000, 0, ["1000000000"]),  # after the boundary
+        (0, 1_000_000_001, 0, ["1000000000"]),  # another amount
+        (0, 1_000_000_000, 1, ["1000000000"]),  # and another field
+        (0, 1_000_000_000, 0, []),  # not asked for
+    ):
+        assert run("sample", *pair(epoch, more, fees), *amount).returncode == 1
