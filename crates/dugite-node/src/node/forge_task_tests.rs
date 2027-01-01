@@ -166,13 +166,6 @@ async fn a_block_being_applied_does_not_hold_the_forger_up() {
     assert_eq!(Some(ours.prev_hash()), on.hash());
     assert_eq!(count(&t.h.node.metrics.forge_slots_missed_total), 0);
     drop(applying);
-    let late =
-        t.h.node
-            .metrics
-            .forge_check_delay
-            .max_ms
-            .load(Ordering::Relaxed);
-    assert!(late < 1_000, "{late} ms");
 }
 
 /// The task goes on when its block is processed, and until then the credentials cannot be

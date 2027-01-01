@@ -161,13 +161,16 @@ fn a_producer_with_an_empty_topology_forges() {
         // returns, so wait for both.
         //
         // The clock moves on when its slot has been checked. The slot in which the node finds
-        // itself at its start is not: there it moves on after a while.
+        // itself at its start is not: until the first check it moves on after a while, and what
+        // a slow start takes of it does not count.
         let observe = async {
             let (mut before, mut moved) = (0, std::time::Instant::now());
             loop {
-                if checks() > before || moved.elapsed() > Duration::from_secs(1) {
+                let waited = before == 0 && moved.elapsed() > Duration::from_secs(1);
+                if checks() > before || waited {
                     (before, moved) = (checks(), std::time::Instant::now());
-                    if steps.fetch_add(1, Ordering::SeqCst) + 1 >= FORGE_SLOTS {
+                    steps.fetch_add(1, Ordering::SeqCst);
+                    if before >= FORGE_SLOTS {
                         return None;
                     }
                 }
@@ -189,7 +192,8 @@ fn a_producer_with_an_empty_topology_forges() {
         let slot = forged.unwrap_or_else(|| {
             panic!("no block forged in {FORGE_SLOTS} slots with an empty topology")
         });
-        assert!(slot > tip && slot < tip + 1 + FORGE_SLOTS);
+        let newest = tip + 1 + steps.load(Ordering::SeqCst);
+        assert!(slot > tip && slot <= newest);
         assert_eq!(
             h.node.peer_manager.read().await.hot_peer_count(),
             0,
@@ -202,7 +206,7 @@ fn a_producer_with_an_empty_topology_forges() {
         let Point::Specific(s, hash) = h.ledger_tip_point().await else {
             panic!("the ledger tip is a block");
         };
-        assert!(s.0 >= slot && s.0 < tip + 1 + FORGE_SLOTS);
+        assert!(s.0 >= slot && s.0 <= newest);
         let cbor = h
             .node
             .chain_db

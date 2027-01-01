@@ -4,6 +4,7 @@ use chrono::TimeDelta;
 use dugite_ledger::state::EbAnnouncement;
 use dugite_primitives::block::EbReferencesAnnouncement;
 use dugite_primitives::hash::{Hash, Hash28};
+use futures::FutureExt;
 
 use tracing::instrument::WithSubscriber;
 
@@ -64,7 +65,10 @@ impl Voting {
             .with_ansi(false)
             .with_max_level(tracing::Level::DEBUG)
             .finish();
-        self.voter = Some(tokio::spawn(voter.run().with_subscriber(log)));
+        let mut run = Box::pin(voter.run().with_subscriber(log));
+        // It has looked at what is stored before the test goes on: that is not voted on.
+        assert!(run.as_mut().now_or_never().is_none(), "the voter goes on");
+        self.voter = Some(tokio::spawn(run));
     }
 
     /// The slot that began this many seconds ago, and a part of one.
@@ -211,7 +215,6 @@ impl Voting {
 async fn we_vote_for_what_our_tip_announces() {
     let mut v = Voting::new(VOTER).await;
     v.start();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let slot = v.slot_ago(1).await;
     v.all_for(slot, HEADER).await;
     let votes = v.wait_for_votes(1).await;
@@ -281,7 +284,6 @@ async fn nothing_from_before_the_start_is_voted_on() {
 async fn without_a_seat_there_is_no_vote() {
     let mut v = Voting::new([0x17; 32]).await;
     v.start();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let slot = v.slot_ago(1).await;
     v.all_for(slot, HEADER).await;
     v.running().await;
@@ -312,12 +314,13 @@ async fn without_a_seat_there_is_no_vote() {
 async fn a_node_that_is_behind_does_not_vote() {
     let mut v = Voting::new(VOTER).await;
     v.start();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     // The votes of others on the second one would still be passed on.
-    for (ago, header) in [(30, HEADER), (9, TWIN)] {
+    for (ended, ago, header) in [(1, 30, HEADER), (2, 9, TWIN)] {
         let slot = v.slot_ago(ago).await;
         v.all_for(slot, header).await;
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        while v.log.lines_with("time to vote ended").len() < ended {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert_eq!(v.votes().await, []);
     }
     assert_eq!(v.log.lines_with("time to vote ended").len(), 2);
@@ -389,7 +392,7 @@ async fn what_rules_a_vote_out() {
 async fn an_equivocation_until_the_time_to_vote_counts() {
     let v = Voting::new(VOTER).await;
     let of = Announced::Payments;
-    let slot = v.slot_ago(1).await;
+    let slot = v.slot_ago(0).await;
     v.all_for(slot, HEADER).await;
     let twin = async {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -422,7 +425,6 @@ async fn nothing_is_ready_for_another_tip() {
 async fn the_ledger_on_its_way_in_a_switch_is_not_our_tip() {
     let mut v = Voting::new(VOTER).await;
     v.start();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let slot = v.slot_ago(1).await;
     let of = Announced::Payments;
     // What the chain that turns out to be bad announces, in a later slot.
@@ -469,7 +471,6 @@ async fn a_ledger_that_was_rolled_back_does_not_hold_a_vote_up() {
 async fn the_tip_that_a_switch_ends_at_is_voted_on() {
     let mut v = Voting::new(VOTER).await;
     v.start();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     v.switch_begins();
     let slot = v.slot_ago(3).await;
     v.all_for(slot, HEADER).await;
@@ -484,7 +485,6 @@ async fn the_tip_that_a_switch_ends_at_is_voted_on() {
 async fn a_block_that_is_being_applied_does_not_hold_a_vote_up() {
     let mut v = Voting::new(VOTER).await;
     v.start();
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let slot = v.slot_ago(1).await;
     v.all_for(slot, HEADER).await;
     while v.log.lines_with("is valid").is_empty() {

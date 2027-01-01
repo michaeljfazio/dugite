@@ -133,18 +133,13 @@ fn a_panic_in_the_block_runner_stops_the_node() {
 #[test]
 fn a_panic_in_the_forger_stops_the_node() {
     with_hang_guard("forger_panics", || async {
-        let (mut h, target) = node_without_peers(|_| {}).await;
+        let (mut h, _) = node_without_peers(|_| {}).await;
         h.enable_forging().await;
-        let panics = h.node.panic_for_test.clone();
-        let run = async {
-            tokio::time::timeout(Duration::from_secs(60), h.node.run())
-                .await
-                .expect("the node runs on without its forger")
-        };
-        let (ended, ()) = tokio::join!(run, async {
-            once_up(|| UnixStream::connect(&target.socket)).await;
-            panics.forger.store(true, Ordering::SeqCst);
-        });
+        // Before the start: the clock of the test stands still, so there may be one check only.
+        h.node.panic_for_test.forger.store(true, Ordering::SeqCst);
+        let ended = tokio::time::timeout(Duration::from_secs(60), h.node.run())
+            .await
+            .expect("the node runs on without its forger");
         assert_eq!(
             ended.unwrap_err().to_string(),
             "the task 'forging' panicked: test: the forger"
