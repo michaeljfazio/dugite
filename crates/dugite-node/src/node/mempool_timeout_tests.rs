@@ -379,8 +379,76 @@ async fn a_local_client_on_conway_is_rejected_when_validation_is_too_slow() {
     server.await.unwrap().expect("the server ends cleanly");
 }
 
-/// The node's validator, answering as a ledger of another era than Conway: the mempool cannot
-/// phrase its own rejection there (`mkEraMkMempoolApplyTxError` is `Nothing` before Conway).
+/// The same in Dijkstra, whose ledger has a failure for it as well: `MempoolFailure text`
+/// (`mkEraMkMempoolApplyTxError`, ouroboros-consensus-cardano 12.0.1 `Shelley/Eras.hs` L323-324),
+/// `Sum MempoolFailure 2 !> To text` (cardano-ledger 12.0.1 `Dijkstra/Rules/Mempool.hs`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_client_on_dijkstra_is_rejected_when_validation_is_too_slow() {
+    use dugite_primitives::era::Era;
+    const DIJKSTRA: u16 = 7;
+    let mut p = params();
+    p.protocol_version_major = 12;
+    let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+    p.dijkstra = Some(genesis.pparams);
+    let mut ledger = ledger_with_funds(8, 0, 0, &p);
+    ledger.era = Era::Dijkstra;
+    let f = Arc::new(fixture(ledger));
+    let history = &f.validator.era_history;
+    let started = history
+        .write()
+        .await
+        .record_era_transition(Era::Dijkstra, 2);
+    started.expect("valid transition");
+    f.mempool
+        .set_timeout_config(Some(MempoolTimeoutConfig::default()));
+    f.mempool.set_clock(Arc::new(ScriptedClock {
+        reads: AtomicUsize::new(0),
+        durations: vec![ms(1200), ms(1600), ms(100)],
+    }));
+    // Its transactions are without the flag.
+    let tx = |i| {
+        let bytes = tx_bytes(i, plain(), &p);
+        let end = bytes.len() - 2;
+        assert_eq!((bytes[0], &bytes[end..]), (0x84, &[0xf5, 0xf6][..]));
+        [&[0x83], &bytes[1..end], &[0xf6]].concat()
+    };
+
+    let (mut ch, mut egress, ingress) = channel(6);
+    let f2 = f.clone();
+    let server = tokio::spawn(async move {
+        let on_accepted = super::serve::n2c_on_accepted(&f2.validator, &f2.mempool, &f2.metrics);
+        LocalTxSubmissionServer::run(&mut ch, &f2.validator, on_accepted).await
+    });
+    for (i, took) in [(0, "1.2s"), (1, "1.6s")] {
+        let bytes = tx(i);
+        let id = dugite_serialization::decode_transaction(DIJKSTRA, &bytes)
+            .expect("decodes")
+            .hash;
+        ingress
+            .send(Bytes::from(submit_msg(DIJKSTRA, &bytes)))
+            .await
+            .unwrap();
+        let text = format!(
+            "MempoolTxTooSlow ({took}) HardForkGenTxId {{getHardForkGenTxId = \
+             S (S (S (S (S (S (S (Z (WrapGenTxId {{unwrapGenTxId = txid: TxId \
+             {{unTxId = SafeHash \"{id}\"}}}}))))))))}}"
+        );
+        assert_eq!(text.len(), 0xde);
+        let expected = format!("820281820781820278de{}", hex::encode(text));
+        assert_eq!(hex::encode(reply(&mut egress).await), expected, "{took}");
+    }
+    ingress
+        .send(Bytes::from(submit_msg(DIJKSTRA, &tx(2))))
+        .await
+        .unwrap();
+    assert_eq!(reply_tag(&reply(&mut egress).await), TAG_ACCEPT_TX);
+    assert_eq!(f.mempool.len(), 1);
+    drop(ingress);
+    server.await.unwrap().expect("the server ends cleanly");
+}
+
+/// The node's validator, answering as a ledger before Conway: the mempool cannot phrase its own
+/// rejection there (`mkEraMkMempoolApplyTxError` is `Nothing`).
 struct AsEra {
     fixture: Arc<Fixture>,
     era: u16,

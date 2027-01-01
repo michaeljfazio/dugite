@@ -366,8 +366,8 @@ async fn a_tx_that_becomes_invalid_while_waiting_is_rejected_with_its_ledger_err
             // And the ledger's reason is the same typed error, not a full pool.
             match f.validator.validate_tx_for_admission(CONWAY, &waiting_tx) {
                 Err(dugite_network::AdmissionBlock::Rejected(
-                    dugite_network::TxValidationError::ConwayMempoolFailure { text },
-                )) => assert_eq!(text, dugite_tx_admission::ALL_INPUTS_SPENT_TEXT),
+                    dugite_network::TxValidationError::AllInputsAreSpent,
+                )) => {}
                 other => panic!("N2N: expected all inputs spent, got {other:?}"),
             }
         } else {
@@ -378,9 +378,7 @@ async fn a_tx_that_becomes_invalid_while_waiting_is_rejected_with_its_ledger_err
             assert_eq!(reply_tag(&reply), TAG_REJECT_TX, "N2C: MsgRejectTx");
             // The exact rejection: `[2, ApplyTxErr]` carrying the MEMPOOL rule's one failure, as
             // the block spent the tx's only input.
-            let expected_error = dugite_network::TxValidationError::ConwayMempoolFailure {
-                text: dugite_tx_admission::ALL_INPUTS_SPENT_TEXT.to_string(),
-            };
+            let expected_error = dugite_network::TxValidationError::AllInputsAreSpent;
             let mut expected = Vec::new();
             let mut enc = minicbor::Encoder::new(&mut expected);
             enc.array(2).unwrap().u64(TAG_REJECT_TX).unwrap();
@@ -2080,17 +2078,16 @@ mod sync_stress {
             tx_bytes: &[u8],
         ) -> bool {
             use dugite_network::{AdmissionBlock, TxValidationError};
-            let Err(AdmissionBlock::Rejected(TxValidationError::ConwayMempoolFailure { text })) =
-                verdict
-            else {
-                return false;
-            };
-            text == dugite_tx_admission::ALL_INPUTS_SPENT_TEXT
-                && self
-                    .inner
-                    .mempool
-                    .as_ref()
-                    .is_some_and(|pool| pool.contains(&super::tx_id(tx_bytes)))
+            matches!(
+                verdict,
+                Err(AdmissionBlock::Rejected(
+                    TxValidationError::AllInputsAreSpent
+                ))
+            ) && self
+                .inner
+                .mempool
+                .as_ref()
+                .is_some_and(|pool| pool.contains(&super::tx_id(tx_bytes)))
         }
     }
 

@@ -100,10 +100,7 @@ pub fn mempool_unelected_committee_voters(
     ))
 }
 
-/// The text of [`MempoolRefusal::AllInputsSpent`] (cardano-ledger 8af7a3a915
-/// `Conway/Rules/Mempool.hs:122-123`).
-pub const ALL_INPUTS_SPENT_TEXT: &str =
-    "All inputs are spent. Transaction has probably already been included";
+pub use dugite_network::ALL_INPUTS_SPENT_TEXT;
 
 /// A refusal the MEMPOOL rule makes itself, before it runs LEDGER.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,11 +115,9 @@ pub enum MempoolRefusal {
 
 impl From<MempoolRefusal> for TxValidationError {
     fn from(refusal: MempoolRefusal) -> Self {
-        TxValidationError::ConwayMempoolFailure {
-            text: match refusal {
-                MempoolRefusal::AllInputsSpent => ALL_INPUTS_SPENT_TEXT.to_string(),
-                MempoolRefusal::UnelectedCommitteeVoters(text) => text,
-            },
+        match refusal {
+            MempoolRefusal::AllInputsSpent => Self::AllInputsAreSpent,
+            MempoolRefusal::UnelectedCommitteeVoters(text) => Self::ConwayMempoolFailure { text },
         }
     }
 }
@@ -150,9 +145,10 @@ impl From<MempoolRefusal> for TxValidationError {
 /// `lblStatic`, so a revalidation repeats them: a vote leaves the pool when its member stops
 /// being elected. Block application does not run the rule, so this must NOT be called there.
 ///
-/// Dijkstra's own rule makes the first check too, but reports it as a constructor without a text
-/// (`AllInputsAreSpent`, tag 3 of `DijkstraMempoolPredFailure`). The refusal is the same here;
-/// the encoder knows only Conway's failures.
+/// Dijkstra's own rule (cardano-ledger 12.0.1 `Dijkstra/Rules/Mempool.hs`) makes the first check
+/// and not the second, which its GOV rule makes, as Conway's does from PV 11. It looks at the
+/// inputs of the top-level tx alone: those of its sub-transactions are LEDGER's. The failure is
+/// `AllInputsAreSpent` there, a constructor without a text.
 pub fn mempool_only_refusal(
     tx: &Transaction,
     context: &dugite_ledger::validation::ValidationContext,

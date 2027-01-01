@@ -735,9 +735,7 @@ async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
     let mary_tx = |ws: &[u8]| [&[0x83][..], &readable[1..witnesses], ws, &[0xf6]].concat();
     match v.validate_tx(mary, &mary_tx(&[0xa0])) {
         // Its one input does not exist: the first check of the ledger's MEMPOOL rule.
-        Err(TxValidationError::ConwayMempoolFailure { text }) => {
-            assert_eq!(text, dugite_tx_admission::ALL_INPUTS_SPENT_TEXT)
-        }
+        Err(TxValidationError::AllInputsAreSpent) => {}
         other => panic!("a Mary tx: expected the ledger's verdict, got {other:?}"),
     }
     match v.validate_tx(mary, &mary_tx(&[0xa1, 0x00, 0x80])) {

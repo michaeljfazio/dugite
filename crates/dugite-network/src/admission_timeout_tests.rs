@@ -17,6 +17,7 @@ use crate::{
     TxValidator,
 };
 
+const DIJKSTRA: u16 = 7;
 const CONWAY: u16 = 6;
 const BABBAGE: u16 = 5;
 const TX_ID: [u8; 32] = [0xab; 32];
@@ -160,20 +161,22 @@ async fn a_validation_within_the_soft_timeout_is_admitted_with_its_duration() {
     }
 }
 
-/// Between soft and hard, `soft < dur <= hard`: Conway discards the tx with
+/// Between soft and hard, `soft < dur <= hard`: Conway, and Dijkstra after it, discards the tx with
 /// `ConwayMempoolFailure "MempoolTxTooSlow (dur) txid"`, whoever submitted it, and the
 /// submitter stays connected (it gets a rejection, not an exception). Before Conway there is no
 /// such error to give (`mkEraMkMempoolApplyTxError` is `Nothing`, `Shelley/Eras.hs` L184-212),
 /// so the tx is admitted as it concluded.
 #[tokio::test]
-async fn a_validation_between_soft_and_hard_is_discarded_in_conway_only() {
+async fn a_validation_between_soft_and_hard_is_discarded_from_conway_on() {
     for remote in [true, false] {
         for (took, shown) in [(ms(1001), "1.001s"), (ms(1200), "1.2s"), (ms(1500), "1.5s")] {
-            assert_eq!(
-                submit(&stub(CONWAY, took, Verdict::Valid), remote).await,
-                too_slow(shown),
-                "conway remote={remote} took={took:?}"
-            );
+            for era in [CONWAY, DIJKSTRA] {
+                assert_eq!(
+                    submit(&stub(era, took, Verdict::Valid), remote).await,
+                    too_slow(shown),
+                    "era={era} remote={remote} took={took:?}"
+                );
+            }
             assert_eq!(
                 submit(&stub(BABBAGE, took, Verdict::Valid), remote).await,
                 Outcome::Admitted(took),
@@ -184,14 +187,14 @@ async fn a_validation_between_soft_and_hard_is_discarded_in_conway_only() {
 }
 
 /// Beyond hard, `dur > hard`: a REMOTE peer's submitter gets the exception (its connection
-/// ends), in every era. A LOCAL client on Conway gets the same soft-style rejection
+/// ends), in every era. A LOCAL client on Conway or Dijkstra gets the same soft-style rejection
 /// (`(Intervene, Just txerr) -> rejectBecauseOfTimeoutSoft`, L287-288); a local client before
 /// Conway gets the exception.
 #[tokio::test]
 async fn a_validation_beyond_the_hard_timeout_ends_the_remote_connection_and_rejects_the_local_one()
 {
     for took in [ms(1501), ms(1600), ms(60_000)] {
-        for era in [CONWAY, BABBAGE] {
+        for era in [DIJKSTRA, CONWAY, BABBAGE] {
             assert_eq!(
                 submit(&stub(era, took, Verdict::Valid), true).await,
                 Outcome::Timeout(took),
@@ -204,10 +207,13 @@ async fn a_validation_beyond_the_hard_timeout_ends_the_remote_connection_and_rej
             "local babbage took={took:?}"
         );
     }
-    assert_eq!(
-        submit(&stub(CONWAY, ms(1600), Verdict::Valid), false).await,
-        too_slow("1.6s")
-    );
+    for era in [CONWAY, DIJKSTRA] {
+        assert_eq!(
+            submit(&stub(era, ms(1600), Verdict::Valid), false).await,
+            too_slow("1.6s"),
+            "local era={era}"
+        );
+    }
 }
 
 /// The soft check precedes the other outcomes (L294-297 is tried before `NotEnoughSpaceLeft`

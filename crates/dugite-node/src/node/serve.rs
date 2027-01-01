@@ -4562,6 +4562,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|l| match l {
                     TxValidationError::ConwayMempoolFailure { text } => Some(text.clone()),
+                    TxValidationError::AllInputsAreSpent => Some(format!("{l}")),
                     _ => None,
                 })
                 .collect(),
@@ -4708,6 +4709,73 @@ mod tests {
                     "PV {pv}, {case}: {refusal:?}"
                 );
             }
+        }
+    }
+
+    /// In Dijkstra the rule looks at the inputs of the top-level transaction alone and its failure
+    /// has no text (cardano-ledger 12.0.1 `Dijkstra/Rules/Mempool.hs`; the cases are those of its
+    /// `Imp/MempoolSpec.hs`). The bytes are cardano-node 12.0.1's answer to a transaction whose
+    /// inputs are all spent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dijkstra_tx_whose_inputs_are_all_spent_is_refused_with_that_one_failure() {
+        use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
+        use dugite_primitives::era::Era;
+        use dugite_primitives::transaction::SubTransaction;
+        const ALL_SPENT: &str = "818207818103";
+
+        let (validator, unspent) = unelected_vote_validator(12, false);
+        let mut ledger = validator.ledger.write().await;
+        ledger.era = Era::Dijkstra;
+        let genesis = dugite_primitives::genesis::DijkstraGenesis::shipped_for_tests();
+        ledger.epochs.protocol_params.dijkstra = Some(genesis.pparams);
+        drop(ledger);
+        let mut history = validator.era_history.write().await;
+        history
+            .record_era_transition(Era::Dijkstra, 2)
+            .expect("valid transition");
+        drop(history);
+
+        let reply = |inputs: Vec<_>, of_sub: Option<_>| {
+            let mut tx = dugite_serialization::decode_transaction(6, &tx_bytes_spending(inputs))
+                .expect("decode");
+            tx.era = Era::Dijkstra;
+            tx.body.sub_transactions = of_sub
+                .map(|input| SubTransaction {
+                    inputs: vec![input],
+                    ..Default::default()
+                })
+                .into_iter()
+                .collect();
+            let bytes = dugite_serialization::encode_transaction(&tx);
+            let refusal = validator.validate_tx(7, &bytes).expect_err("no witness");
+            hex::encode(encode_apply_tx_err(&refusal, 7))
+        };
+        let (spent, other) = (txin(0x51), txin(0x52));
+        for (case, inputs, of_sub) in [
+            ("one input", vec![spent.clone()], None),
+            ("two inputs", vec![spent.clone(), other.clone()], None),
+            ("no inputs", vec![], None),
+            (
+                "a sub-transaction",
+                vec![spent.clone()],
+                Some(unspent.clone()),
+            ),
+        ] {
+            assert_eq!(reply(inputs, of_sub), ALL_SPENT, "{case}");
+        }
+        // With an unspent one the failures are LEDGER's.
+        let bad_inputs = reply(vec![spent.clone(), unspent.clone()], None);
+        let bad_input = format!(
+            "820182018200820181825820{}00",
+            spent.transaction_id.to_hex()
+        );
+        assert!(
+            bad_inputs.replace("d90102", "").contains(&bad_input),
+            "{bad_inputs}"
+        );
+        for refusal in [bad_inputs, reply(vec![unspent], Some(spent))] {
+            assert!(refusal.starts_with("818207"), "{refusal}");
+            assert!(!refusal.contains("8103"), "{refusal}");
         }
     }
 
