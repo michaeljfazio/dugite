@@ -217,7 +217,7 @@ const BYRON_SLOT_LENGTH_MS: i128 = 20_000;
 /// `1655769600000 - 85400*20000 = 1654061600000`). The previous single-era form
 /// rejected `slot < slot_zero_offset`, which incorrectly failed every tx whose
 /// `validity_interval_start`/`ttl` references a pre-Shelley slot.
-pub fn slot_to_posix_ms(slot: u64, sc: &SlotConfig) -> Result<i64, PhaseTwoError> {
+pub fn slot_to_posix_ms(slot: u64, sc: &SlotConfig) -> Result<i128, PhaseTwoError> {
     // Mirror Haskell `Ouroboros.Consensus.HardFork.History.Qry.guardEnd`:
     // a slot `s` is past the horizon iff `s >= boundSlot eraEnd`. When
     // `safe_zone_horizon_slot` is `None`, the era is treated as unbounded
@@ -238,12 +238,9 @@ pub fn slot_to_posix_ms(slot: u64, sc: &SlotConfig) -> Result<i64, PhaseTwoError
     let rel = (slot as i128) - (sc.slot_zero_offset as i128);
     let delta_ms = rel * slot_len_ms;
     let start_ms = (sc.network_start_unix_seconds as i128) * 1_000;
-    let total = start_ms
+    start_ms
         .checked_add(delta_ms)
-        .ok_or_else(|| PhaseTwoError::Internal("slot_to_posix_ms: i128 overflow".to_string()))?;
-    i64::try_from(total).map_err(|_| {
-        PhaseTwoError::Internal(format!("slot_to_posix_ms: result {total} overflows i64"))
-    })
+        .ok_or_else(|| PhaseTwoError::Internal("slot_to_posix_ms: i128 overflow".to_string()))
 }
 
 /// Translate a slot-based `(validity_start, ttl)` tuple into the Plutus
@@ -1592,6 +1589,22 @@ mod tests {
         assert_eq!(slot_to_posix_ms(86_400, &sc).unwrap(), 1_655_769_600_000);
         // Shelley slot 100000 → network_start + (100000-86400)*1000.
         assert_eq!(slot_to_posix_ms(100_000, &sc).unwrap(), 1_655_783_200_000);
+    }
+
+    /// An interval may end at any `Word64` slot. Where the era has no end known, its time is as
+    /// exact as any other (`slotToPOSIXTime`, cardano-ledger 12.0.1 `Alonzo/Plutus/TxInfo.hs`).
+    #[test]
+    fn the_last_slot_has_a_time_beyond_64_bits() {
+        let sc = SlotConfig {
+            network_start_unix_seconds: 1_506_203_091,
+            slot_zero_offset: 0,
+            slot_length_ms: 1_000,
+            safe_zone_horizon_slot: None,
+        };
+        let range = valid_range_to_posix(None, Some(u64::MAX), &sc).unwrap();
+        assert_eq!(range.upper, Some(18_446_744_075_215_754_706_000));
+        let data = format!("{:?}", range.to_data(true));
+        assert!(data.contains("18446744075215754706000"), "{data}");
     }
 
     #[test]

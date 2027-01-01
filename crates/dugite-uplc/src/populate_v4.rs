@@ -140,7 +140,7 @@ fn time_range(
     slots: &SlotConfig,
 ) -> Result<Data, PhaseTwoError> {
     let range = valid_range_to_posix(start, end, slots)?;
-    let time = |time: Option<i64>| maybe(time.map(|time| Data::I(time.into())));
+    let time = |time: Option<i128>| maybe(time.map(|time| Data::I(time.into())));
     Ok(product(vec![time(range.lower), time(range.upper)]))
 }
 
