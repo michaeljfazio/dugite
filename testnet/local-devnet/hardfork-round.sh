@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# hardfork-round.sh — enact a real HardForkInitiation PV10 -> PV11 on a
+# hardfork-round.sh — enact a real HardForkInitiation, PV10 -> PV11 (within
+# Conway) or PV11 -> PV12 (Conway -> Dijkstra, --from 11), on a
 # throwaway devnet, standard 3-node topology (dugite-relay + dugite-bp +
 # cardano-bp; two-forger is NOT required for this round). (#1042)
 #
@@ -34,9 +35,7 @@
 #   3. crates/dugite-ledger/src/validation/phase1.rs:1606-1631 —
 #      `BabbageNonDisjointRefInputs` only fires for 8<PV<11, so PV11
 #      ACCEPTS the ref-input/spent-input overlap for non-V3 txs. tx-zoo
-#      18f's constructor arm INVERTS at PV11 — 18-plutus-edges is
-#      therefore deliberately excluded from the post-HF smoke in step 6.
-#      Do not add it back without first flipping 18f's expectation.
+#      18f asserts the arm of the version the chain is in.
 #   4. crates/dugite-ledger/src/validation/conway.rs:239-263 — PPU
 #      nOpt=0 rejection + strict CostModels structural validation are
 #      both PV>=11 only.
@@ -62,22 +61,23 @@
 # shipping PV11 support: treat any FAIL from step 4 (the PV flip assertion)
 # as blocking, not as a harness flake.
 #
-# NO CONFIG INJECTION — PV11 IS NATIVE ON cardano-node 11.0.1
-# ----------------------------------------------------
-# PRE-FLIGHT RESOLVED (issue #1042 step 2): PV10->PV11 is an INTRA-Conway
-# HardForkInitiation (PV11 is still the Conway era), which cardano-node 11.0.1
-# enacts natively — preview mainnet has run PV11 on 11.0.1 since before this
-# round was written.
+# NO CONFIG INJECTION
+# -------------------
+# The rendered configs stay at their template default, as on preview, which
+# cardano-node 12.0.1 followed from PV11 into Dijkstra with
+# ExperimentalHardForksEnabled=false and no TestDijkstraHardForkAtEpoch. Both
+# nodes have to take the new version from the chain.
 #
-# An earlier revision of this round flipped ExperimentalHardForksEnabled to
-# `true` in the rendered cardano configs as "belt-and-braces". That is WRONG on
-# 11.0.1 and was caught on the first live run: enabling experimental hard forks
-# makes cardano-node require a DijkstraGenesisFile (the NEXT, experimental era
-# after Conway) and refuse to start with `key "DijkstraGenesisFile" not found`.
-# The flag gates the *next* era, not an intra-Conway PV bump. So this round now
-# leaves the rendered configs at their template default
-# (ExperimentalHardForksEnabled=false) — the exact config every other round
-# starts cardano-bp with.
+# PV11 -> PV12 (--from 11)
+# ------------------------
+# The same round, one version up, and the boundary is also an era boundary: the
+# ledger state is translated, blocks get era tag 8, queries and transactions a
+# new era index. cardano-cli's era commands refuse a node in another era, so the
+# round runs with LD_ERA=auto up to the boundary and LD_ERA=dijkstra after it
+# (lib/cardano-cli-era.sh). It needs LD_ORACLE=12.0.1 and a dugite-node whose
+# HIGHEST_PROTOCOL_VERSION (crates/dugite-serialization/src/supported.rs) is at
+# least 12; name it in DUGITE_BIN. Any other dugite-node stops at the boundary
+# and fails step 4.
 #
 # WHAT THIS ROUND REUSES, AND FROM WHERE
 # ---------------------------------------
@@ -116,13 +116,25 @@
 # guardrails setup at all.
 #
 # Usage:
-#   ./hardfork-round.sh [--skip-setup]
+#   ./hardfork-round.sh [--from 10|11] [--skip-setup]        (default: --from 10)
 set +e
 [ -n "${ZSH_VERSION:-}" ] && { unsetopt ERR_EXIT ERR_RETURN 2>/dev/null || true; }
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
-SKIP_SETUP=0
-[ "${1:-}" = "--skip-setup" ] && SKIP_SETUP=1
+SKIP_SETUP=0; HF_FROM=10
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --skip-setup) SKIP_SETUP=1 ;;
+        --from) HF_FROM="${2:-}"; shift ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+    shift
+done
+case "$HF_FROM" in
+    10) HF_TO=11; export LD_ERA=conway ;;
+    11) HF_TO=12; export LD_ERA=auto ;;
+    *) echo "--from '$HF_FROM': use 10 or 11" >&2; exit 2 ;;
+esac
 
 step() { echo; echo "########## $* ##########"; date -u +%H:%M:%SZ; }
 FAILURES=0
@@ -139,11 +151,11 @@ bad()  { printf '\033[0;31m[FAIL]\033[0m %s: %s\n' "$1" "${*:2}"; record "$1" FA
 note() { printf '\033[0;33m[NOTE]\033[0m %s: %s\n' "$1" "${*:2}"; record "$1" NOTE "${*:2}"; }
 
 # ─────────────────────────────────────────────────────────────────────────
-step "0. fresh devnet (no config injection — PV11 HFI is native on cardano-node 11.0.1)"
+step "0. fresh devnet at PV$HF_FROM (no config injection)"
 # ─────────────────────────────────────────────────────────────────────────
 if [ "$SKIP_SETUP" -eq 0 ]; then
     ./stop.sh  >/dev/null 2>&1
-    ./setup.sh >/dev/null 2>&1 || { echo "SETUP FAILED"; exit 2; }
+    LD_START_PV="$HF_FROM" ./setup.sh >/dev/null 2>&1 || { echo "SETUP FAILED"; exit 2; }
 fi
 . ./lib/common.sh
 set -e # as before common.sh stopped setting it; relaxed below
@@ -158,17 +170,11 @@ CSV="$EVID/hardfork-round.csv"
 echo "ts,step,outcome,detail" > "$CSV"
 
 if [ "$SKIP_SETUP" -eq 0 ]; then
-    # PRE-FLIGHT RESOLVED (issue #1042 step 2): PV10->PV11 is an INTRA-Conway
-    # HardForkInitiation — PV11 is still the Conway era, not a new one — and
-    # cardano-node 11.0.1 enacts it NATIVELY (preview mainnet has run PV11 on
-    # 11.0.1 since before this round was written). ExperimentalHardForksEnabled
-    # is NOT needed and is actively HARMFUL on 11.0.1: setting it true makes
-    # cardano-node require a DijkstraGenesisFile (the NEXT, experimental era)
-    # and refuse to start ("key DijkstraGenesisFile not found"). So the round
-    # leaves the rendered configs at their template default (flag=false) — the
-    # same config every other round starts cardano-bp with.
-    note "0-inject-flag" "no config injection — PV11 HFI is intra-Conway and native on cardano-node 11.0.1 (ExperimentalHardForksEnabled would pull in the Dijkstra era and break startup)"
-    ok "0-inject-flag" "rendered configs left at template default (ExperimentalHardForksEnabled=false)"
+    if grep -hE '"ExperimentalHardForksEnabled": *true|TestDijkstraHardFork' config/*.config.json >/dev/null; then
+        bad "0-inject-flag" "a rendered config forces a hard fork; the round has to get it from the chain"
+    else
+        ok "0-inject-flag" "rendered configs left at template default (ExperimentalHardForksEnabled=false, no TestDijkstraHardForkAtEpoch)"
+    fi
 
     ./run.sh >/dev/null 2>&1 || { bad "0-run" "RUN FAILED"; exit 2; }
 fi
@@ -343,23 +349,24 @@ run_16e() {
     fi
 }
 
-# run_zoo_smoke <step-id> <socket> <csv-out> — run the post-HF negative/
-# bookkeeping smoke against one socket, asserting zero FAIL rows.
-# 18-plutus-edges is deliberately NOT included — see pre-flight finding 3.
+# run_zoo_smoke <step-id> <socket> <csv-out> — run the post-HF smoke against
+# one socket, asserting zero FAIL rows.
 run_zoo_smoke() {
     local sid="$1" sock="$2" csv="$3"
     rm -f "$csv"
     ZOO_SOCKET="$sock" ZOO_RESULTS_CSV="$csv" \
-        ./tx-zoo/run-all.sh 01-bookkeeping 08-negative 16-cert-negatives \
+        ./tx-zoo/run-all.sh 01-bookkeeping 08-negative 16-cert-negatives 18-plutus-edges \
         >"$EVID/zoo-smoke-$sid.log" 2>&1
-    local total fails
+    local rc=$? total fails
     total=$(tail -n +2 "$csv" 2>/dev/null | wc -l | tr -d ' ')
     if [ -z "$total" ] || [ "$total" -eq 0 ]; then
         bad "$sid" "zoo smoke produced no rows at all — $csv empty; see $EVID/zoo-smoke-$sid.log"
         return
     fi
     fails=$(awk -F, 'NR>1 && $3=="FAIL"' "$csv" | wc -l | tr -d ' ')
-    if [ "$fails" -eq 0 ]; then
+    if [ "$fails" -eq 0 ] && [ "$rc" -ne 0 ]; then
+        bad "$sid" "zoo smoke: 0 FAIL of $total rows, but the zoo ended with exit $rc — see $EVID/zoo-smoke-$sid.log"
+    elif [ "$fails" -eq 0 ]; then
         ok "$sid" "zoo smoke clean: $total rows, 0 FAIL (state-skips non-fatal) — $csv"
     else
         bad "$sid" "zoo smoke: $fails FAIL row(s) of $total — see $csv"
@@ -410,7 +417,7 @@ classify_sampler() {
 }
 
 # ─────────────────────────────────────────────────────────────────────────
-step "1. zoo setup, then assert PV=10 on both sockets + run 16e pre-HF"
+step "1. zoo setup, then assert PV=$HF_FROM on both sockets + run 16e pre-HF"
 # ─────────────────────────────────────────────────────────────────────────
 # The zoo --setup (keys + on-chain funding for wallet-a) MUST run before the
 # pre-HF 16e: 16e builds a stake-registration tx from wallet-a, so without
@@ -423,20 +430,18 @@ fi
 PVD=$(pv_major "$LD_RELAY_SOCK")
 PVH=$(pv_major "$LD_CARDANO_BP_SOCK")
 echo "  protocolVersion.major: dugite(relay)=$PVD haskell(cardano-bp)=$PVH"
-# RED-PROOF: this must observe 10/10 here. Flipping the expected literal
-# below from 10 to 11 (asserting the PV11 state BEFORE any proposal has
-# even been built) must FAIL on a freshly-injected devnet — there is no
-# path for PV to be 11 this early.
-if [ "$PVD" = "10" ] && [ "$PVH" = "10" ]; then
-    ok "1-pv-pre" "PV major=10 on both sockets"
+# RED-PROOF: asserting $HF_TO here, before any proposal has even been built,
+# must FAIL on a fresh devnet.
+if [ "$PVD" = "$HF_FROM" ] && [ "$PVH" = "$HF_FROM" ]; then
+    ok "1-pv-pre" "PV major=$HF_FROM on both sockets"
 else
-    bad "1-pv-pre" "expected PV10 on both sockets before proposing; got dugite=$PVD haskell=$PVH"
+    bad "1-pv-pre" "expected PV$HF_FROM on both sockets before proposing; got dugite=$PVD haskell=$PVH"
 fi
-run_16e "1-16e-pre-hf" 10 "$EVID/16e-pre-hf.csv"
+run_16e "1-16e-pre-hf" "$HF_FROM" "$EVID/16e-pre-hf.csv"
 run_ledger_state_parity "1-ledger-state-pre-hf" 0
 
 # ─────────────────────────────────────────────────────────────────────────
-step "2. DRep power + propose/vote HardForkInitiation PV11"
+step "2. DRep power + propose/vote HardForkInitiation PV$HF_TO"
 # ─────────────────────────────────────────────────────────────────────────
 # cardano-cli fetches the DRep metadata, so the server runs before 05a.
 ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
@@ -484,7 +489,7 @@ ANCHOR_URL=$(zoo_anchor_url hardfork)
 ANCHOR_HASH=$(zoo_anchor_hash hardfork)
 [ -n "$ANCHOR_HASH" ] || { bad "2-anchor" "could not compute anchor hash — aborting"; ./stop.sh >/dev/null 2>&1; exit 2; }
 
-# ---- propose HardForkInitiation PV 10 -> 11 (06c's build logic, inlined
+# ---- propose the HardForkInitiation (06c's build logic, inlined
 #      per the header note) ----
 ACTION="$ZOO_TMP/hfi.action"
 cardano-cli conway governance action create-hardfork \
@@ -492,7 +497,7 @@ cardano-cli conway governance action create-hardfork \
     --governance-action-deposit "$GOV_DEPOSIT" \
     --deposit-return-stake-verification-key-file "$WA/stake.vkey" \
     --anchor-url "$ANCHOR_URL" --anchor-data-hash "$ANCHOR_HASH" \
-    --protocol-major-version 11 \
+    --protocol-major-version "$HF_TO" \
     --protocol-minor-version 0 \
     --out-file "$ACTION" 2>"$ZOO_TMP/hfi.action.err"
 if [ ! -s "$ACTION" ]; then
@@ -514,7 +519,7 @@ else
         if SUB=$(cardano-cli conway transaction submit --testnet-magic "$LD_MAGIC" \
                     --socket-path "$LD_RELAY_SOCK" --tx-file "$ZOO_TMP/hfi.signed" 2>&1); then
             if [ "${#HFI_TXID}" -eq 64 ]; then
-                ok "2-propose-hfi" "HardForkInitiation PV10->11 proposed: $HFI_TXID#0"
+                ok "2-propose-hfi" "HardForkInitiation PV$HF_FROM->$HF_TO proposed: $HFI_TXID#0"
                 HFI_PROPOSED=1
             else
                 bad "2-propose-hfi" "txid did not parse as 64 hex chars: '$HFI_TXID'"
@@ -596,11 +601,11 @@ FLIP_H="$EVID/pv-flip-haskell.epoch"
     while [ "$(date +%s)" -lt "$deadline" ]; do
         if [ ! -s "$FLIP_D" ]; then
             p=$(pv_major "$LD_RELAY_SOCK"); e=$(cur_epoch "$LD_RELAY_SOCK")
-            [ "$p" = "11" ] && echo "$e" > "$FLIP_D"
+            [ "$p" = "$HF_TO" ] && echo "$e" > "$FLIP_D"
         fi
         if [ ! -s "$FLIP_H" ]; then
             p=$(pv_major "$LD_CARDANO_BP_SOCK"); e=$(cur_epoch "$LD_CARDANO_BP_SOCK")
-            [ "$p" = "11" ] && echo "$e" > "$FLIP_H"
+            [ "$p" = "$HF_TO" ] && echo "$e" > "$FLIP_H"
         fi
         [ -s "$FLIP_D" ] && [ -s "$FLIP_H" ] && break
         sleep 5
@@ -623,20 +628,49 @@ wait "$MON_PID" 2>/dev/null
 PVD2=$(pv_major "$LD_RELAY_SOCK")
 PVH2=$(pv_major "$LD_CARDANO_BP_SOCK")
 echo "  protocolVersion.major after boundary wait: dugite(relay)=$PVD2 haskell(cardano-bp)=$PVH2"
-if [ "$PVD2" = "11" ] && [ "$PVH2" = "11" ]; then
-    ok "4-pv-post" "PV major=11 on both sockets — HardForkInitiation enacted"
+if [ "$PVD2" = "$HF_TO" ] && [ "$PVH2" = "$HF_TO" ]; then
+    ok "4-pv-post" "PV major=$HF_TO on both sockets — HardForkInitiation enacted"
 else
-    bad "4-pv-post" "expected PV11 on both sockets after enactment; got dugite=$PVD2 haskell=$PVH2 — this is a NO-GO signal, not a harness flake"
+    bad "4-pv-post" "expected PV$HF_TO on both sockets after enactment; got dugite=$PVD2 haskell=$PVH2 — this is a NO-GO signal, not a harness flake"
 fi
 
 D_FLIP=$(cat "$FLIP_D" 2>/dev/null)
 H_FLIP=$(cat "$FLIP_H" 2>/dev/null)
 if [ -n "$D_FLIP" ] && [ -n "$H_FLIP" ] && [ "$D_FLIP" = "$H_FLIP" ]; then
-    ok "4-flip-epoch-match" "both sockets flipped to PV11 in epoch $D_FLIP"
+    ok "4-flip-epoch-match" "both sockets flipped to PV$HF_TO in epoch $D_FLIP"
 elif [ -n "$D_FLIP" ] && [ -n "$H_FLIP" ]; then
     bad "4-flip-epoch-match" "sockets flipped in DIFFERENT epochs: dugite=$D_FLIP haskell=$H_FLIP"
 else
     bad "4-flip-epoch-match" "flip epoch not recorded for at least one socket (dugite=$D_FLIP haskell=$H_FLIP) — see $FLIP_D / $FLIP_H"
+fi
+
+# The era that the two nodes say their tip is in. Within Conway it must not move.
+if [ "$HF_TO" = 12 ]; then WANT_ERA=Dijkstra; else WANT_ERA=Conway; fi
+era_of() { cardano-cli query tip --testnet-magic "$LD_MAGIC" --socket-path "$1" 2>/dev/null | jq -r '.era // empty'; }
+ERA_D=$(era_of "$LD_RELAY_SOCK"); ERA_H=$(era_of "$LD_CARDANO_BP_SOCK")
+if [ "$ERA_D" = "$WANT_ERA" ] && [ "$ERA_H" = "$WANT_ERA" ]; then
+    ok "4-era-post" "both tips are in $WANT_ERA"
+else
+    bad "4-era-post" "expected both tips in $WANT_ERA; got dugite=$ERA_D haskell=$ERA_H"
+fi
+
+# Blocks keep coming after the boundary and both nodes hold the same one: the
+# forger is dugite-bp, so this is cardano-node accepting its blocks of the new
+# version, by hash.
+POST_HF_BLOCKS=10
+TIP0=$(cardano-cli query tip --testnet-magic "$LD_MAGIC" --socket-path "$LD_CARDANO_BP_SOCK" 2>/dev/null | jq -r '.block // empty')
+same=0; B_H=""
+for i in $(seq 1 60); do
+    T_H=$(cardano-cli query tip --testnet-magic "$LD_MAGIC" --socket-path "$LD_CARDANO_BP_SOCK" 2>/dev/null | jq -r '"\(.block) \(.hash)"')
+    T_D=$(cardano-cli query tip --testnet-magic "$LD_MAGIC" --socket-path "$LD_DUGITE_BP_SOCK" 2>/dev/null | jq -r '"\(.block) \(.hash)"')
+    B_H="${T_H%% *}"
+    if [ -n "$TIP0" ] && [ "$T_H" = "$T_D" ] && [ "${B_H:-0}" -ge $((TIP0 + POST_HF_BLOCKS)) ] 2>/dev/null; then same=1; break; fi
+    sleep 3
+done
+if [ "$same" -eq 1 ]; then
+    ok "4-blocks-post" "cardano-bp went from block $TIP0 to $B_H at PV$HF_TO and has dugite-bp's hash"
+else
+    bad "4-blocks-post" "cardano-bp did not follow dugite-bp for $POST_HF_BLOCKS blocks after block ${TIP0:-?} (cardano-bp: ${T_H:-?}; dugite-bp: ${T_D:-?})"
 fi
 
 # Stop the samplers "cleanly": let them reach their own --seconds deadline
@@ -653,24 +687,22 @@ if [ -n "$RSP_PID" ]; then
 fi
 
 # ─────────────────────────────────────────────────────────────────────────
-step "5. re-run 16e post-HF — expect the PV11 constructor"
+[ "$HF_TO" = 12 ] && ld_set_era dijkstra
+set +e
+step "5. re-run 16e post-HF — expect the constructor of PV$HF_TO"
 # ─────────────────────────────────────────────────────────────────────────
-# RED-PROOF: passing want_pv=10 here (post-HF, live PV should now be 11)
-# must FAIL — the live chain will answer with DepositIncorrectDELEG, which
-# will not match the pinned IncorrectDepositDELEG expectation, and run_16e
-# reports FAIL rather than silently accepting whichever constructor showed
-# up. The literal `11` below is load-bearing; do not derive it from PVD2.
-run_16e "5-16e-post-hf" 11 "$EVID/16e-post-hf.csv"
+# RED-PROOF: passing want_pv=10 here must FAIL: from PV11 on, Dijkstra
+# included (its DELEG rule is Conway's: cardano-ledger 12.0.1,
+# eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Deleg.hs), the chain
+# answers with DepositIncorrectDELEG. $HF_TO is the version this round
+# proposed, never the one it read back.
+run_16e "5-16e-post-hf" "$HF_TO" "$EVID/16e-post-hf.csv"
 # The devnet's genesis registers two pools, each with its own VRF key.
 run_ledger_state_parity "5-ledger-state-post-hf" 2
 
 # ─────────────────────────────────────────────────────────────────────────
-step "6. post-HF zoo smoke (01-bookkeeping, 08-negative, 16-cert-negatives)"
+step "6. post-HF zoo smoke (01-bookkeeping, 08-negative, 16-cert-negatives, 18-plutus-edges)"
 # ─────────────────────────────────────────────────────────────────────────
-# 18-plutus-edges is deliberately excluded: 18f's BabbageNonDisjointRefInputs
-# constructor arm INVERTS at PV11 (pre-flight finding 3) and would need its
-# own expectation flip before it belongs in a post-HF smoke.
-#
 # ONE run, against the relay (dugite) socket. An earlier revision ran the
 # same scripts a SECOND time against the cardano-bp socket for "both-socket
 # parity", but both runs draw from the same funder wallet — the first run's
@@ -681,7 +713,7 @@ step "6. post-HF zoo smoke (01-bookkeeping, 08-negative, 16-cert-negatives)"
 # fails unless the tx reaches BOTH dugite-bp AND cardano-bp with the same
 # verdict, and the bidirectional-parity round (1p) runs these exact
 # categories through both sockets with disjoint per-batch wallets. So the
-# post-HF smoke asserts dugite accepts/rejects correctly at PV11; it does not
+# post-HF smoke asserts dugite accepts/rejects correctly after the fork; it does not
 # re-submit the identical bytes to a second socket on a shared wallet.
 run_zoo_smoke "6-zoo-smoke" "$LD_RELAY_SOCK" "$EVID/zoo-smoke.csv"
 
