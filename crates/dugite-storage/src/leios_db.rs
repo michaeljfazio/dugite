@@ -446,6 +446,11 @@ impl LeiosDb {
     pub fn hold(&self) -> impl Sized + '_ {
         self.files.lock()
     }
+
+    /// Keep so many of those that no stored block certifies, and not the 4,096 of a node.
+    pub fn limit_files(&self, files: usize) {
+        self.files.lock().volatile.limits.files = files;
+    }
 }
 
 impl EndorserBlocks for LeiosDb {

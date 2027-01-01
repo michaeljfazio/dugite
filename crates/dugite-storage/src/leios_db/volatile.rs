@@ -98,7 +98,7 @@ impl Entry {
 #[derive(Debug)]
 pub(super) struct Volatile {
     dir: PathBuf,
-    limits: Limits,
+    pub(super) limits: Limits,
     entries: BTreeMap<LeiosPoint, Entry>,
     /// Those that a stored block certifies, whether they are here or not.
     certified: BTreeSet<LeiosPoint>,
