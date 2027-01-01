@@ -364,7 +364,6 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
         ValidationError::TooManyCollateralInputs { .. } => "TooManyCollateralInputs".to_string(),
         ValidationError::CollateralHasTokens(_) => "CollateralHasTokens".to_string(),
         ValidationError::CollateralMismatch { .. } => "CollateralMismatch".to_string(),
-        ValidationError::MultiAssetNotConserved { .. } => "MultiAssetNotConserved".to_string(),
         ValidationError::DuplicateInput(_) => "DuplicateInput".to_string(),
         ValidationError::OutputValueTooLarge { .. } => "OutputValueTooLarge".to_string(),
         ValidationError::WrongNetworkInTxBody { .. } => "WrongNetworkInTxBody".to_string(),

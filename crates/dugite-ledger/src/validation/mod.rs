@@ -1227,12 +1227,6 @@ pub enum ValidationError {
         "TxInfo translation for PlutusV3 or V4: reference inputs not disjoint from inputs: {0:?}"
     )]
     ReferenceInputsNotDisjointFromInputs(Vec<String>),
-    #[error("Multi-asset not conserved for policy {policy}: inputs+mint={input_side}, outputs={output_side}")]
-    MultiAssetNotConserved {
-        policy: String,
-        input_side: i128,
-        output_side: i128,
-    },
     /// Haskell `ExUnitsTooBigUTxO (Mismatch RelLTEQ OrdExUnits)`: the transaction's
     /// summed redeemer budget is above `maxTxExUnits` in memory or in steps.
     #[error("Max execution units exceeded: total ({total_mem}, {total_steps}) > max ({max_mem}, {max_steps})")]
@@ -2971,9 +2965,7 @@ impl ValidationError {
         let is_dijkstra = era >= dugite_primitives::era::Era::Dijkstra;
         match self {
             Self::RefScriptsSizeTooBig { .. } | Self::TreasuryValueMismatch { .. } => !is_dijkstra,
-            Self::ValueNotConserved { .. }
-            | Self::MultiAssetNotConserved { .. }
-            | Self::WrongNetworkWithdrawal { .. } => is_dijkstra,
+            Self::ValueNotConserved { .. } | Self::WrongNetworkWithdrawal { .. } => is_dijkstra,
             Self::InSubTransaction { error, .. } => error.runs_only_for_valid_tx(era),
             Self::WithdrawalsExceedAccountBalance { .. }
             | Self::ValueNotConservedInLegacyMode { .. }

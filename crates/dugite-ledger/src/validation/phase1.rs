@@ -736,6 +736,28 @@ fn add_assets(into: &mut WideAssets, from: &dugite_primitives::value::MultiAsset
     }
 }
 
+/// Add the minted quantities of `mint` to what is consumed and the burned ones to what is
+/// produced.
+fn add_mint(
+    consumed: &mut WideAssets,
+    produced: &mut WideAssets,
+    mint: &BTreeMap<
+        dugite_primitives::hash::PolicyId,
+        BTreeMap<dugite_primitives::value::AssetName, i64>,
+    >,
+) {
+    for (policy, assets) in mint {
+        for (name, qty) in assets {
+            let side = if *qty > 0 {
+                &mut *consumed
+            } else {
+                &mut *produced
+            };
+            *side.entry((*policy, name.clone())).or_insert(0) += u128::from(qty.unsigned_abs());
+        }
+    }
+}
+
 /// The failure payload's `WideValue`: no zero quantities, nothing clamped.
 fn wide_value(coin: u128, assets: &WideAssets) -> dugite_primitives::value::WideValue {
     let mut multi_asset: std::collections::BTreeMap<_, std::collections::BTreeMap<_, u128>> =
@@ -770,12 +792,6 @@ pub(super) fn has_multi_assets_in_tx(tx: &Transaction, utxo_set: &dyn UtxoLookup
 // Helper: Dijkstra batch value conservation (consumed / produced over every level)
 // ---------------------------------------------------------------------------
 
-/// Asset key of the multi-asset balance below.
-type AssetKey = (
-    dugite_primitives::hash::PolicyId,
-    dugite_primitives::value::AssetName,
-);
-
 /// Consumed and produced value of a Dijkstra transaction, summed over the
 /// top-level transaction and every sub-transaction (#1507).
 pub(super) struct DijkstraBatchBalance {
@@ -784,9 +800,17 @@ pub(super) struct DijkstraBatchBalance {
     /// Lovelace produced: outputs, donation and proposal deposits of every
     /// level, the top-level fee, and the deposits of the batch's certificates.
     pub(super) produced: u128,
-    /// Per asset, `inputs + mint - outputs` over every level. Every entry is
-    /// zero exactly when the multi-asset parts of consumed and produced agree.
-    pub(super) assets: BTreeMap<AssetKey, i128>,
+    /// The tokens consumed: of the inputs, and minted.
+    pub(super) consumed_assets: WideAssets,
+    /// The tokens produced: of the outputs, and burned.
+    pub(super) produced_assets: WideAssets,
+}
+
+impl DijkstraBatchBalance {
+    /// Neither side holds a token of which it has none, so equal sides compare equal.
+    pub(super) fn tokens_agree(&self) -> bool {
+        self.consumed_assets == self.produced_assets
+    }
 }
 
 /// Value conservation over a whole Dijkstra batch, as cardano-ledger
@@ -887,7 +911,8 @@ pub(super) fn dijkstra_batch_balance(
     let mut consumed: u128 = 0;
     // The fee is the top level's alone.
     let mut produced: u128 = body.fee.0 as u128;
-    let mut assets: BTreeMap<AssetKey, i128> = BTreeMap::new();
+    let mut consumed_assets = WideAssets::new();
+    let mut produced_assets = WideAssets::new();
 
     for level in &levels {
         // A level's inputs are a set (`inputsTxBodyL`): each counts once.
@@ -901,11 +926,7 @@ pub(super) fn dijkstra_batch_balance(
                 continue;
             };
             consumed += output.value.coin.0 as u128;
-            for (policy, names) in &output.value.multi_asset {
-                for (name, qty) in names {
-                    *assets.entry((*policy, name.clone())).or_insert(0) += *qty as i128;
-                }
-            }
+            add_assets(&mut consumed_assets, &output.value.multi_asset);
         }
 
         consumed += level
@@ -920,19 +941,11 @@ pub(super) fn dijkstra_batch_balance(
                 consumed += refund.0 as u128;
             }
         }
-        for (policy, names) in level.mint {
-            for (name, qty) in names {
-                *assets.entry((*policy, name.clone())).or_insert(0) += *qty as i128;
-            }
-        }
+        add_mint(&mut consumed_assets, &mut produced_assets, level.mint);
 
         for output in level.outputs {
             produced += output.value.coin.0 as u128;
-            for (policy, names) in &output.value.multi_asset {
-                for (name, qty) in names {
-                    *assets.entry((*policy, name.clone())).or_insert(0) -= *qty as i128;
-                }
-            }
+            add_assets(&mut produced_assets, &output.value.multi_asset);
         }
         produced += level.donation.map(|d| d.0 as u128).unwrap_or(0);
         // `localProducedValue` adds `fold directDeposits` (cardano-ledger 95b369053fd3,
@@ -956,10 +969,13 @@ pub(super) fn dijkstra_batch_balance(
         super::conway::calculate_deposits_and_refunds(&batch_certs, params, registered_pools, None);
     produced += deposits as u128;
 
+    consumed_assets.retain(|_, quantity| *quantity != 0);
+    produced_assets.retain(|_, quantity| *quantity != 0);
     DijkstraBatchBalance {
         consumed,
         produced,
-        assets,
+        consumed_assets,
+        produced_assets,
     }
 }
 
@@ -1532,35 +1548,6 @@ pub(super) fn run_phase1_rules(
     // failure.
     let cert_gov_rules_run = tx.is_valid;
 
-    // Did every input resolve to a UTxO?
-    //
-    // #1030 item 1: the precondition for the checks that need input VALUES
-    // (Rule 3 conservation) or input ADDRESSES (Rule 9b witness completeness).
-    // Those two used to be gated on `errors.is_empty()`, which conflated "this
-    // check cannot be computed" with "something else already went wrong" and so
-    // shortened the reported failure list on any multi-failure transaction.
-    // Haskell's `?!` never short-circuits, so all applicable failures reach
-    // MsgRejectTx.
-    //
-    // Only the Dijkstra batch balance (Rule 3) asks it. Before Dijkstra Rule 3, and Rule
-    // 9b in every era, go over the inputs that exist, as Haskell does.
-    //
-    // Deliberately NARROW: only the variants that mean a UTxO lookup did not
-    // produce an entry. `ValueNotConserved` is not here — it is a RESULT of this
-    // check, not a precondition for it.
-    //
-    // `spend_input_missing` is reported SEPARATELY from the error list because the
-    // bad-inputs failure is one `BadInputsUTxO` over spend ∪ collateral ∪ reference
-    // (see Rule 2): the list entry alone cannot say whether a SPEND input was among
-    // the missing ones, and only a missing spend input blocks that balance. A
-    // missing collateral or reference input never did, and still does not.
-    fn inputs_resolved(errors: &[ValidationError], spend_input_missing: bool) -> bool {
-        !spend_input_missing
-            && !errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::NoInputs))
-    }
-
     // ------------------------------------------------------------------
     // Rule 1: Must have at least one input
     // ------------------------------------------------------------------
@@ -1996,13 +1983,8 @@ pub(super) fn run_phase1_rules(
     // did, put several `BadInputsUTxO` items in the reply where cardano-node
     // sends one.
     //
-    // The verdict is unchanged (any missing input rejects the transaction). What
-    // still differs by input KIND is the effect on the OTHER rules: only a missing
-    // SPEND input blocks the Dijkstra batch balance through `inputs_resolved`; a
-    // missing collateral or reference input never did. `spend_input_missing` carries that
-    // distinction now that the list entry no longer does.
+    // The verdict is unchanged: any missing input rejects the transaction.
     let mut input_value: u128 = 0;
-    let mut spend_input_missing = false;
     let mut missing_inputs: std::collections::BTreeSet<
         &dugite_primitives::transaction::TransactionInput,
     > = std::collections::BTreeSet::new();
@@ -2012,7 +1994,6 @@ pub(super) fn run_phase1_rules(
                 input_value += output.value.coin.0 as u128;
             }
             None => {
-                spend_input_missing = true;
                 missing_inputs.insert(input);
             }
         }
@@ -2022,18 +2003,11 @@ pub(super) fn run_phase1_rules(
             missing_inputs.insert(input);
         }
     }
-    // Rule 3b below used to run with a missing REFERENCE input pending, because that
-    // failure was raised later (Rule 9). It must stay reachable when the ONLY failure
-    // so far is a bad-inputs set made solely of reference inputs.
-    let only_reference_inputs_missing = {
-        let before = missing_inputs.len();
-        for input in body.reference_inputs.iter() {
-            if utxo_set.lookup(input).is_none() {
-                missing_inputs.insert(input);
-            }
+    for input in body.reference_inputs.iter() {
+        if utxo_set.lookup(input).is_none() {
+            missing_inputs.insert(input);
         }
-        before == 0 && !missing_inputs.is_empty()
-    };
+    }
     if !missing_inputs.is_empty() {
         errors.push(ValidationError::BadInputsUTxO(
             missing_inputs.into_iter().cloned().collect(),
@@ -2079,8 +2053,9 @@ pub(super) fn run_phase1_rules(
     // A spending input that is not in the UTxO counts for nothing: consumed is
     // `sumUTxO (txInsFilter utxo inputs)` (cardano-ledger 8af7a3a915
     // `Mary/UTxO.hs:72-81`), so a tx that balances only with it gets this failure
-    // behind `BadInputsUTxO` (measured on cardano-node 11.2.4). `input_value` and
-    // `consumed_assets` are sums over the inputs found.
+    // behind `BadInputsUTxO` (measured on cardano-node 11.2.4), and one without any input
+    // behind `InputSetEmptyUTxO` (`Babbage/Rules/Utxo.hs` L372-385, a `runTest` each). `input_value`
+    // and `consumed_assets` are sums over the inputs found.
     // ------------------------------------------------------------------
     //
     // Dijkstra (#1507): consumed and produced are summed over the top-level
@@ -2097,39 +2072,21 @@ pub(super) fn run_phase1_rules(
     // the rest of it balances (cardano-ledger 12.0.1 `Rules/Utxo.hs:386-401`; Conway checks both).
     if tx.era >= Era::Dijkstra {
         super::dijkstra::check_withdrawal_addresses(tx, errors);
-    }
-    let dijkstra_balance =
-        if tx.era >= Era::Dijkstra && tx.is_valid && inputs_resolved(errors, spend_input_missing) {
-            Some(dijkstra_batch_balance(
-                body,
-                &body.sub_transactions,
-                utxo_set,
-                params,
-                registered_pools,
-            ))
-        } else {
-            None
-        };
-    if tx.era >= Era::Dijkstra {
-        if let Some(balance) = &dijkstra_balance {
-            if balance.consumed != balance.produced {
+        if tx.is_valid {
+            let subs = &body.sub_transactions;
+            let balance = dijkstra_batch_balance(body, subs, utxo_set, params, registered_pools);
+            if balance.consumed != balance.produced || !balance.tokens_agree() {
                 let fee = body.fee.0 as u128;
                 errors.push(ValidationError::ValueNotConserved {
                     inputs: balance.consumed.min(u64::MAX as u128) as u64,
                     outputs: balance.produced.saturating_sub(fee).min(u64::MAX as u128) as u64,
                     fee: body.fee.0,
-                    consumed: dugite_primitives::value::WideValue {
-                        coin: balance.consumed,
-                        multi_asset: Default::default(),
-                    },
-                    produced: dugite_primitives::value::WideValue {
-                        coin: balance.produced,
-                        multi_asset: Default::default(),
-                    },
+                    consumed: wide_value(balance.consumed, &balance.consumed_assets),
+                    produced: wide_value(balance.produced, &balance.produced_assets),
                 });
             }
         }
-    } else if !body.inputs.is_empty() {
+    } else {
         let output_value: u128 = body.outputs.iter().map(|o| o.value.coin.0 as u128).sum();
         let withdrawal_value: u128 = body.withdrawals.values().map(|l| l.0 as u128).sum();
 
@@ -2159,36 +2116,26 @@ pub(super) fn run_phase1_rules(
         // are unbounded `Integer`s and a sum that wrapped would flip the verdict
         // (some on-chain bundles hold near-`u64::MAX` quantities). Computed only when
         // some token can be involved, so an ADA-only transaction costs nothing extra.
-        let (consumed_assets, produced_assets) = if !body.mint.is_empty()
-            || has_multi_assets_in_tx(tx, utxo_set)
-        {
-            let mut consumed_assets: WideAssets = BTreeMap::new();
-            let mut produced_assets: WideAssets = BTreeMap::new();
-            // Same PV<9 dedup as Rule 2 above: a duplicated spend input's
-            // bundle is counted once, matching Haskell's `Set.fromList`
-            // decode (issue #786).
-            for input in distinct_inputs.iter().copied() {
-                if let Some(output) = utxo_set.lookup(input) {
-                    add_assets(&mut consumed_assets, &output.value.multi_asset);
+        let (consumed_assets, produced_assets) =
+            if !body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set) {
+                let mut consumed_assets: WideAssets = BTreeMap::new();
+                let mut produced_assets: WideAssets = BTreeMap::new();
+                // Same PV<9 dedup as Rule 2 above: a duplicated spend input's
+                // bundle is counted once, matching Haskell's `Set.fromList`
+                // decode (issue #786).
+                for input in distinct_inputs.iter().copied() {
+                    if let Some(output) = utxo_set.lookup(input) {
+                        add_assets(&mut consumed_assets, &output.value.multi_asset);
+                    }
                 }
-            }
-            for (policy, assets) in &body.mint {
-                for (name, qty) in assets {
-                    let side = if *qty > 0 {
-                        &mut consumed_assets
-                    } else {
-                        &mut produced_assets
-                    };
-                    *side.entry((*policy, name.clone())).or_insert(0) += qty.unsigned_abs() as u128;
+                add_mint(&mut consumed_assets, &mut produced_assets, &body.mint);
+                for output in &body.outputs {
+                    add_assets(&mut produced_assets, &output.value.multi_asset);
                 }
-            }
-            for output in &body.outputs {
-                add_assets(&mut produced_assets, &output.value.multi_asset);
-            }
-            (consumed_assets, produced_assets)
-        } else {
-            Default::default()
-        };
+                (consumed_assets, produced_assets)
+            } else {
+                Default::default()
+            };
         // A `Value` holds no zero quantity: two bundles are equal by what they hold.
         let (mut consumed_assets, mut produced_assets) = (consumed_assets, produced_assets);
         consumed_assets.retain(|_, q| *q != 0);
@@ -2207,34 +2154,6 @@ pub(super) fn run_phase1_rules(
                 consumed: to_value(consumed, &consumed_assets),
                 produced: to_value(produced, &produced_assets),
             });
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Rule 3b: Multi-asset conservation
-    // ------------------------------------------------------------------
-    //
-    // Non-Dijkstra: folded into Rule 3 above (Haskell has ONE
-    // `ValueNotConservedUTxO` for the whole `Value`). Dijkstra (#1507): over every
-    // level, from the same batch balance as Rule 3.
-    if tx.era >= Era::Dijkstra {
-        if let (true, Some(balance)) = (
-            errors.is_empty() || (only_reference_inputs_missing && errors.len() == 1),
-            &dijkstra_balance,
-        ) {
-            if let Some(((policy, _asset), balance)) =
-                balance.assets.iter().find(|(_, qty)| **qty != 0)
-            {
-                errors.push(ValidationError::MultiAssetNotConserved {
-                    policy: policy.to_hex(),
-                    input_side: if *balance > 0 { *balance } else { 0 },
-                    output_side: if *balance < 0 {
-                        balance.unsigned_abs() as i128
-                    } else {
-                        0
-                    },
-                });
-            }
         }
     }
 

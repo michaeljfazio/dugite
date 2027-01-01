@@ -84,7 +84,6 @@ pub(crate) fn is_asked_of_the_batch(error: &ValidationError) -> bool {
         error,
         E::FeeTooSmall { .. }
             | E::ValueNotConserved { .. }
-            | E::MultiAssetNotConserved { .. }
             | E::TxTooLarge { .. }
             | E::RefScriptsSizeTooBig { .. }
             | E::MissingScriptWitness(_)
@@ -210,7 +209,7 @@ pub(in crate::validation) fn check_legacy_balance(
         return;
     }
     let alone = dijkstra_batch_balance(&tx.body, &[], utxo, params, pools);
-    let tokens_agree = alone.assets.values().all(|left| *left == 0);
+    let tokens_agree = alone.tokens_agree();
     if alone.consumed != alone.produced || !tokens_agree {
         errors.push(ValidationError::ValueNotConservedInLegacyMode {
             consumed: alone.consumed,
