@@ -43,7 +43,7 @@ use tracing::{debug, error, info};
 use super::connection_lifecycle::FetchedBlock;
 use super::forge_check::{BuiltOn, Elected, ForgeContext, ForgeMode, LeadershipChecks};
 use super::forge_clock::SlotSignal;
-use super::forge_snapshot::{forge_snapshot, select_time, with_horizon};
+use super::forge_snapshot::{forge_snapshot, select_time, with_horizon, SELECT_FOR};
 use super::forging_control::{ForgingControl, ForgingSession};
 use super::pool_sync::PoolSync;
 
@@ -81,6 +81,15 @@ struct Prepared {
     transactions: Vec<Transaction>,
 }
 
+/// How long the transactions of a block are looked for.
+#[derive(Clone, Copy)]
+enum Limit<'a> {
+    /// The block is prepared: until its slot begins, the epoch change included.
+    SlotBegins(&'a (dyn Fn() -> bool + Sync)),
+    /// For [`Forger::select_for`], which begins when the epoch change is made.
+    Unprepared,
+}
+
 /// Checks slots and makes blocks. All it reads is shared or its own.
 pub(crate) struct Forger {
     pub(super) control: Arc<ForgingControl>,
@@ -97,6 +106,11 @@ pub(crate) struct Forger {
     /// `PreparedForging` of the configuration.
     pub(super) prepares: bool,
     prepared: Option<Prepared>,
+    /// For the transactions of a block that was not prepared.
+    pub(super) select_for: Duration,
+    /// An epoch change takes this much longer.
+    #[cfg(test)]
+    pub(super) tick_takes: Duration,
     #[cfg(test)]
     pub(super) panics: Arc<super::linked_task::PanicForTest>,
 }
@@ -122,6 +136,9 @@ impl Forger {
             protocol_version,
             prepares: true,
             prepared: None,
+            select_for: SELECT_FOR,
+            #[cfg(test)]
+            tick_takes: Duration::ZERO,
             #[cfg(test)]
             panics: Arc::default(),
         }
@@ -140,14 +157,14 @@ impl Forger {
     }
 
     /// The first `mempool` transactions that apply on `on` at `slot` and fit a block, as
-    /// `implGetSnapshotFor` hands them to the forger, until `is_over`. The verdict runs at `slot`,
+    /// `implGetSnapshotFor` hands them to the forger, until `limit`. The verdict runs at `slot`,
     /// so a tx whose TTL has expired there is left out, and so is every tx spending its outputs.
     async fn choose(
         &self,
         on: &BuiltOn,
         slot: SlotNo,
         is_tip: bool,
-        is_over: &(dyn Fn() -> bool + Sync),
+        limit: Limit<'_>,
     ) -> Option<Vec<Transaction>> {
         let mut base = on.view()?;
         let ledger = base.state();
@@ -163,7 +180,7 @@ impl Forger {
         let basis = basis.filter(|_| is_tip);
         let ticked;
         if ledger.epoch_of_slot(slot.0) > ledger.epoch.0 && !self.mempool.is_empty() {
-            let Some(state) = self.in_later_epoch(on, slot, is_over).await else {
+            let Some(state) = self.in_later_epoch(on, slot, limit).await else {
                 info!(
                     target: "forge",
                     slot = slot.0,
@@ -176,6 +193,11 @@ impl Forger {
             ticked = state;
             base = LedgerView::tip(&ticked);
         }
+        let select_time = select_time(self.select_for);
+        let is_over: &dyn Fn() -> bool = match limit {
+            Limit::SlotBegins(begins) => begins,
+            Limit::Unprepared => &select_time,
+        };
         Some(tokio::task::block_in_place(|| {
             forge_snapshot(
                 &self.mempool,
@@ -193,22 +215,34 @@ impl Forger {
         }))
     }
 
-    /// The ledger of `on` after the change to the epoch of `slot`. `None` if `is_over` before it is
-    /// made, or if the change is a hard fork too: no transaction in the mempool is of the new era.
+    /// The ledger of `on` after the change to the epoch of `slot`. `None` if the change is a hard
+    /// fork too: no transaction in the mempool is of the new era.
     ///
-    /// cardano-node waits however long this takes, and has no time left for transactions then
-    /// (`prepareBlock`). The same empty block is made here without the delay.
+    /// cardano-node waits however long this takes. If the slot begins meanwhile, a block that is
+    /// being prepared has no time left for transactions then (`prepareBlock`): `None` too, so the
+    /// same empty block is made without the delay. One that is not prepared looks for its
+    /// transactions after the change (`forge`), and is as late as that makes it.
     async fn in_later_epoch(
         &self,
         on: &BuiltOn,
         slot: SlotNo,
-        is_over: &(dyn Fn() -> bool + Sync),
+        limit: Limit<'_>,
     ) -> Option<LedgerState> {
         let BuiltOn::Tip(at) = on else {
             return None;
         };
         let at = Arc::clone(at);
-        let ticked = until(is_over, move || at.state.ticked_to_later_epoch(slot)).await??;
+        #[cfg(test)]
+        let tick_takes = self.tick_takes;
+        let tick = move || {
+            #[cfg(test)]
+            std::thread::sleep(tick_takes);
+            at.state.ticked_to_later_epoch(slot)
+        };
+        let ticked = match limit {
+            Limit::SlotBegins(begins) => until(begins, tick).await??,
+            Limit::Unprepared => until(&|| false, tick).await??,
+        };
         ticked
             .inspect_err(|e| {
                 error!(target: "forge", slot = slot.0, "The epoch change failed on a copy: {e}")
@@ -235,7 +269,9 @@ impl Forger {
         let parent = tip.state.tip.point.clone();
         let on = BuiltOn::Tip(tip);
         let started = std::time::Instant::now();
-        let chosen = self.choose(&on, slot, true, is_over).await;
+        let chosen = self
+            .choose(&on, slot, true, Limit::SlotBegins(is_over))
+            .await;
         self.prepared = chosen.map(|transactions| {
             debug!(
                 target: "forge",
@@ -347,7 +383,7 @@ impl Forger {
             Some(prepared) => (prepared.transactions, true),
             None => {
                 let is_tip = matches!(mode, ForgeMode::ExtendTip);
-                let chosen = self.choose(&on, slot, is_tip, &select_time()).await?;
+                let chosen = self.choose(&on, slot, is_tip, Limit::Unprepared).await?;
                 (chosen, false)
             }
         };

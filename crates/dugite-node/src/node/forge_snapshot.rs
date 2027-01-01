@@ -611,14 +611,14 @@ pub(crate) fn forge_snapshot(
 /// How long the forger looks for transactions in the slot itself (`unpreparedTimeLimit`,
 /// ouroboros-consensus 12.0.1 `NodeKernel/Forge.hs`). An unoptimized build may take longer in the
 /// tests that count what a block takes.
-const SELECT_FOR: Duration = match cfg!(all(test, debug_assertions)) {
+pub(super) const SELECT_FOR: Duration = match cfg!(all(test, debug_assertions)) {
     true => Duration::from_secs(30),
     false => Duration::from_millis(100),
 };
 
-/// The time that the forger has from now on, if it has not prepared its block.
-pub(super) fn select_time() -> impl Fn() -> bool {
-    let until = Instant::now() + SELECT_FOR;
+/// Whether `time` has passed from now on.
+pub(super) fn select_time(time: Duration) -> impl Fn() -> bool {
+    let until = Instant::now() + time;
     move || Instant::now() >= until
 }
 

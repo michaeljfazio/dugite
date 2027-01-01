@@ -17,6 +17,7 @@
 //! | Network  | P2P flags, peer targets, network magic                    |
 //! | Genesis  | Paths and hashes for all four genesis files               |
 //! | Protocol | Protocol name, Cardano mode, HFC flags                    |
+//! | Consensus | Consensus mode and its options, block preparation         |
 //! | Logging  | Minimum severity, tracers, log format                     |
 //! | Advanced | Performance knobs, memory limits, etc.                    |
 
@@ -838,7 +839,7 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
     },
     ParamDef {
         key: "ConsensusMode",
-        section: "Network",
+        section: "Consensus",
         param_type: ParamType::Enum {
             // The only spellings cardano-node takes, and the only ones the node
             // takes in an envelope. In the flat form it also reads dugite's old
@@ -856,7 +857,7 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
     },
     ParamDef {
         key: "PreparedForging",
-        section: "Network",
+        section: "Consensus",
         param_type: ParamType::Bool,
         default: "true",
         description: "Whether a block producer chooses the transactions of a block one \
@@ -1058,7 +1059,7 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
     },
     ParamDef {
         key: "LowLevelGenesisOptions",
-        section: "Genesis",
+        section: "Consensus",
         param_type: ParamType::Object {
             fields: LOW_LEVEL_GENESIS_OPTIONS_FIELDS,
         },
@@ -1422,6 +1423,7 @@ pub const SECTION_ORDER: &[&str] = &[
     "Network",
     "Genesis",
     "Protocol",
+    "Consensus",
     "Logging",
     "Advanced",
     "Diffusion",
