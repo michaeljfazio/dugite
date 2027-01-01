@@ -7,11 +7,11 @@
 //! of the blocks that peers send, behind those that came before it, and the task waits for what
 //! becomes of it (`addBlockAsync`, `blockProcessed`).
 //!
-//! As cardano-node does in every era (`pncPreparedForging = Just True`, cardano-node 12.0.1
-//! `Configuration/POM.hs` L859), it looks one slot ahead, and chooses the transactions of a block
-//! before its slot begins. If the tip is another one by then, it chooses again, in a tenth of a
-//! second. The certificate, the KES period and all else belong to the slot in which the block is
-//! signed.
+//! As cardano-node does in every era, unless `PreparedForging` in the configuration is false
+//! (`pncPreparedForging = Just True`, cardano-node 12.0.1 `Configuration/POM.hs` L859), it looks
+//! one slot ahead, and chooses the transactions of a block before its slot begins. If the tip is
+//! another one by then, it chooses again, in a tenth of a second. The certificate, the KES period
+//! and all else belong to the slot in which the block is signed.
 //!
 //! # One block for one slot
 //!
@@ -91,7 +91,11 @@ pub(crate) struct Forger {
     /// The highest version this software supports, NOT the on-chain ledger version, as
     /// cardano-node's `cardanoProtocolVersion`.
     pub(super) protocol_version: ProtocolVersion,
+    /// `PreparedForging` of the configuration.
+    pub(super) prepares: bool,
     prepared: Option<Prepared>,
+    #[cfg(test)]
+    pub(super) panics: Arc<super::linked_task::PanicForTest>,
 }
 
 impl Forger {
@@ -113,7 +117,10 @@ impl Forger {
             era_history,
             halt,
             protocol_version,
+            prepares: true,
             prepared: None,
+            #[cfg(test)]
+            panics: Arc::default(),
         }
     }
 
@@ -177,7 +184,7 @@ impl Forger {
         is_over: &(dyn Fn() -> bool + Sync),
     ) {
         self.prepared = None;
-        if is_over() || self.halt.borrow().is_some() {
+        if !self.prepares || self.halt.borrow().is_some() {
             return;
         }
         let Some(tip) = self.context.leads_ahead(session.credentials(), slot) else {
@@ -233,6 +240,8 @@ impl Forger {
         session: &ForgingSession<'_>,
         wall_clock_slot: SlotNo,
     ) -> Option<Block> {
+        #[cfg(test)]
+        self.panics.in_forger();
         let prepared = self.prepared.take();
         // A halted ledger is on a tip the chain has left: forging on it
         // would extend a dead fork.
@@ -384,6 +393,8 @@ impl ForgeTask {
         let mut replaced = self.forger.control.subscribe();
         let mut ledgers = self.forger.context.ledgers.clone();
         let mut has_begun = false;
+        // The slot after the last one that was checked, which was looked at ahead.
+        let mut ahead: Option<SlotNo> = None;
         loop {
             let slot_began = tokio::select! {
                 biased;
@@ -411,28 +422,48 @@ impl ForgeTask {
                 );
                 self.forger.leadership.last_slot = Some(slot.0);
             }
-            if slot_began {
-                self.forger.leadership.times.slot_began(slot, began);
-            }
-            let control = Arc::clone(&self.forger.control);
-            // Held until our block is processed, so a SIGHUP that disables forging
-            // is not acknowledged while a check or a block is in progress.
-            let Some(session) = control.begin().await else {
-                self.forger.does_not_forge();
-                continue;
-            };
-            if let Some(block) = self.forger.forge(&session, slot).await {
-                if self.add(block).await.is_none() {
+            // While our last block was being processed, this slot and more can have begun. If we
+            // lead it we make its block all the same, late, and without transactions if none were
+            // chosen before it began. The slots between it and the current one are lost
+            // (`lookAhead (slot + 1) current` in `runForge`).
+            let passed = ahead.take().filter(|ahead| slot_began && *ahead < slot);
+            if let Some(passed) = passed {
+                if self.check(passed, false).await.is_none() {
                     return;
                 }
             }
-            let (clock, shutdown) = (&self.clock, &self.shutdown);
-            let is_over = || {
-                clock.has_changed().unwrap_or(true) || session.superseded() || *shutdown.borrow()
-            };
-            let next = SlotNo(slot.0.saturating_add(1));
-            self.forger.prepare(&session, next, &is_over).await;
+            if slot_began {
+                self.forger.leadership.times.slot_began(slot, began);
+            }
+            match self.check(slot, self.forger.prepares).await {
+                Some(next) => ahead = next,
+                None => return,
+            }
         }
+    }
+
+    /// Check `slot`, make its block, and then look at the next slot if `looks_ahead`. That one is
+    /// returned. `None` when the node stops.
+    async fn check(&mut self, slot: SlotNo, looks_ahead: bool) -> Option<Option<SlotNo>> {
+        let control = Arc::clone(&self.forger.control);
+        // Held until our block is processed, so a SIGHUP that disables forging
+        // is not acknowledged while a check or a block is in progress.
+        let Some(session) = control.begin().await else {
+            self.forger.does_not_forge();
+            return Some(None);
+        };
+        if let Some(block) = self.forger.forge(&session, slot).await {
+            self.add(block).await?;
+        }
+        if !looks_ahead {
+            return Some(None);
+        }
+        let (clock, shutdown) = (&self.clock, &self.shutdown);
+        let is_over =
+            || clock.has_changed().unwrap_or(true) || session.superseded() || *shutdown.borrow();
+        let next = SlotNo(slot.0.saturating_add(1));
+        self.forger.prepare(&session, next, &is_over).await;
+        Some(Some(next))
     }
 
     /// Give our block to the run loop, and wait until it is processed. `None` when the node

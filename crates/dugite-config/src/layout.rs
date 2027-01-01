@@ -45,7 +45,10 @@ const SECTIONS: &[(&str, &[&str])] = &[
             "RequiresNetworkMagic",
         ],
     ),
-    ("Consensus", &["ConsensusMode", "LowLevelGenesisOptions"]),
+    (
+        "Consensus",
+        &["ConsensusMode", "LowLevelGenesisOptions", "PreparedForging"],
+    ),
     (
         "Network",
         &[

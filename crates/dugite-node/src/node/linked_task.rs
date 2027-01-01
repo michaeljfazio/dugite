@@ -156,6 +156,8 @@ pub(crate) struct PanicForTest {
     pub(crate) next_connection: AtomicBool,
     /// The task that waits for the UTxO RPC server.
     pub(crate) rpc_server: AtomicBool,
+    /// The forger, while it checks a slot.
+    pub(crate) forger: AtomicBool,
 }
 
 #[cfg(test)]
@@ -163,6 +165,12 @@ impl PanicForTest {
     pub(crate) fn in_rpc_server(&self) {
         if self.rpc_server.load(Ordering::SeqCst) {
             panic!("test: the UTxO RPC server");
+        }
+    }
+
+    pub(crate) fn in_forger(&self) {
+        if self.forger.load(Ordering::SeqCst) {
+            panic!("test: the forger");
         }
     }
 

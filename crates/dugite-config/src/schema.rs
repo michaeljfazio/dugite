@@ -855,6 +855,17 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         reloadability: Reloadability::Restart,
     },
     ParamDef {
+        key: "PreparedForging",
+        section: "Network",
+        param_type: ParamType::Bool,
+        default: "true",
+        description: "Whether a block producer chooses the transactions of a block one \
+                      slot before a slot it leads. When false it does so when the slot \
+                      has begun, and its blocks certify and announce no endorser block.",
+        tuning_hint: "Leave it on, as in cardano-node.",
+        reloadability: Reloadability::Restart,
+    },
+    ParamDef {
         key: "SyncTargetNumberOfActivePeers",
         section: "Network",
         param_type: ParamType::U64 { min: 0, max: 100 },

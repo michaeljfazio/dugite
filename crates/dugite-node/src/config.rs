@@ -616,6 +616,10 @@ pub struct NodeConfig {
     #[serde(default)]
     pub low_level_genesis_options: Option<LowLevelGenesisOptions>,
 
+    /// cardano-node `PreparedForging`: see [`NodeConfig::prepares_blocks`].
+    #[serde(default)]
+    pub prepared_forging: Option<bool>,
+
     /// Path to a lightweight-checkpoints JSON file (cardano-node
     /// `CheckpointsFile`): `{"checkpoints":[{"blockNo":N,"hash":hex},...]}`.
     /// Resolved relative to the config file's directory. Checkpoints are
@@ -1403,6 +1407,13 @@ impl NodeConfig {
         self.network_magic.unwrap_or_else(|| self.network.magic())
     }
 
+    /// Whether the node prepares a block one slot before a slot it leads. cardano-node
+    /// 12.0.1 `POM.hs` L859: unset is on. Off (`NoPreparation`, `Run.hs` L438-441), it makes each
+    /// block when its slot has begun, and the block certifies and announces no endorser block.
+    pub fn prepares_blocks(&self) -> bool {
+        self.prepared_forging.unwrap_or(true)
+    }
+
     /// Resolve effective peer sharing setting.
     ///
     /// If `peer_sharing` is explicitly set in the config, returns that value.
@@ -1622,6 +1633,7 @@ impl Default for NodeConfig {
             test_dijkstra_hard_fork_at_epoch: None,
             consensus_mode: ConsensusMode::default(),
             low_level_genesis_options: None,
+            prepared_forging: None,
             checkpoints_file: None,
             checkpoints_file_hash: None,
             sync_target_number_of_active_peers: 5,
@@ -2507,6 +2519,21 @@ mod tests {
             serde_json::to_string(&ConsensusMode::PraosMode).unwrap(),
             r#""PraosMode""#
         );
+    }
+
+    /// cardano-node's default is to prepare, and its flat form takes `null` for no value.
+    #[test]
+    fn prepared_forging_is_on_by_default() {
+        let read = |json: &str| serde_json::from_str::<NodeConfig>(json);
+        for (json, prepares) in [
+            ("{}", true),
+            (r#"{"PreparedForging": null}"#, true),
+            (r#"{"PreparedForging": true}"#, true),
+            (r#"{"PreparedForging": false}"#, false),
+        ] {
+            assert_eq!(read(json).unwrap().prepares_blocks(), prepares, "{json}");
+        }
+        assert!(read(r#"{"PreparedForging": 1}"#).is_err());
     }
 
     // ── LowLevelGenesisOptions (cardano-node GenesisConfigFlags) ────────────
