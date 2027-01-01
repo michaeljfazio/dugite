@@ -2063,6 +2063,8 @@ pub enum ValidationError {
     PoolRetirementTooEarly {
         retirement_epoch: u64,
         current_epoch: u64,
+        /// The last epoch allowed, which the failure names as well.
+        max_epoch: u64,
     },
     /// Pool registration's reward account is on the wrong network.
     ///
