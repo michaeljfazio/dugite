@@ -5,6 +5,7 @@ use super::govstate::{decode_committee, decode_govstate};
 use super::pparams::decode_pparams;
 use super::praos::decode_praos_state;
 use super::snapshots::decode_snapshots;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::{EpochNo, SlotNo};
 
@@ -774,7 +775,7 @@ fn test_decode_snapshots() {
 #[test]
 fn test_decode_govstate() {
     let data = include_bytes!("../../test_fixtures/preview_govstate_e1259.cbor");
-    let (gov, consumed) = decode_govstate(data).unwrap();
+    let (gov, consumed) = decode_govstate(data, Era::Conway).unwrap();
 
     // Every byte in the fixture must be consumed — it contains exactly one
     // ConwayGovState value.
@@ -1365,8 +1366,8 @@ fn decode_inline_utxo_rejects_a_malformed_key() {
 /// decoders read it inline.
 #[test]
 fn bare_decoders_require_the_input_to_be_consumed_exactly() {
-    assert!(super::decode_bare_ledger_state(&[0x80]).is_err());
-    assert!(super::decode_bare_new_epoch_state(&[0x80]).is_err());
+    assert!(super::decode_bare_ledger_state(&[0x80], Era::Conway).is_err());
+    assert!(super::decode_bare_new_epoch_state(&[0x80], Era::Conway).is_err());
 }
 
 // ── telescope era ────────────────────────────────────────────────────────────
@@ -2000,8 +2001,9 @@ const CARDANO_NODE_11_2_2_NEW_EPOCH_STATE: &[u8] =
 /// to read three bare `SnapShot`s and refused a real 11.2.x state.
 #[test]
 fn a_real_cardano_node_11_2_2_new_epoch_state_decodes_with_its_wrapped_snapshots() {
-    let (nes, _utxo) = super::decode_bare_new_epoch_state(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE)
-        .unwrap_or_else(|e| panic!("a real 11.2.2 state must import: {e}"));
+    let (nes, _utxo) =
+        super::decode_bare_new_epoch_state(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE, Era::Conway)
+            .unwrap_or_else(|e| panic!("a real 11.2.2 state must import: {e}"));
     for (name, s) in [
         ("mark", &nes.snapshots.mark),
         ("set", &nes.snapshots.set),
@@ -2030,14 +2032,14 @@ fn a_real_cardano_node_11_2_2_new_epoch_state_decodes_with_its_wrapped_snapshots
 #[test]
 fn drep_pulsing_state_decodes_real_preview_bytes() {
     let data = include_bytes!("../../test_fixtures/preview_govstate_e1259.cbor");
-    let (gov, _) = decode_govstate(data).unwrap();
+    let (gov, _) = decode_govstate(data, Era::Conway).unwrap();
     let p = gov
         .drep_pulsing
         .as_ref()
         .expect("decode_govstate always decodes the pulser");
     // The raw capture and the typed decode describe the same bytes.
     let (again, consumed) =
-        super::govstate::decode_drep_pulsing_state(&gov.drep_pulsing_raw).unwrap();
+        super::govstate::decode_drep_pulsing_state(&gov.drep_pulsing_raw, Era::Conway).unwrap();
     assert_eq!(consumed, gov.drep_pulsing_raw.len());
     assert_eq!(again.ps_proposals.len(), p.ps_proposals.len());
     // A live testnet has registered DReps and pools in the frozen registries.
@@ -2074,7 +2076,8 @@ fn drep_pulsing_state_decodes_real_preview_bytes() {
 #[test]
 fn drep_pulsing_state_decodes_a_real_cardano_node_11_2_2_state() {
     let (nes, _utxo) =
-        super::decode_bare_new_epoch_state(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE).unwrap();
+        super::decode_bare_new_epoch_state(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE, Era::Conway)
+            .unwrap();
     let p = nes.gov_state.drep_pulsing.as_ref().expect("pulser decoded");
     eprintln!(
         "11.2.2 pulser: treasury(ens)={} treasury(nes)={} proposals={} enacted={} committee={}",

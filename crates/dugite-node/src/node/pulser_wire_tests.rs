@@ -338,7 +338,11 @@ async fn an_imported_pulser_is_served_with_the_bytes_cardano_node_wrote() {
     let data = include_bytes!(
         "../../../dugite-serialization/test_fixtures/preview_govstate_e1259_node_bytes.cbor"
     );
-    let (gov, read) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+    let (gov, read) = dugite_serialization::haskell_snapshot::decode_govstate(
+        data,
+        dugite_primitives::era::Era::Conway,
+    )
+    .unwrap();
     assert_eq!(read, data.len());
     let wire = at(data, &[6]);
     let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(

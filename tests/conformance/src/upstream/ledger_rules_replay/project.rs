@@ -713,7 +713,7 @@ pub fn from_haskell(imp: &ImpState, scope: Scope) -> Projection {
             None => "-".into(),
         },
     );
-    match decode_proposals_with_roots(&gs.proposals_raw) {
+    match decode_proposals_with_roots(&gs.proposals_raw, imp.era) {
         Ok(pr) => {
             let root = |o: &Option<dugite_serialization::haskell_snapshot::HaskellGovActionId>| {
                 o.as_ref()

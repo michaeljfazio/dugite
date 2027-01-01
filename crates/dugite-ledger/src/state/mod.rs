@@ -2465,6 +2465,7 @@ impl LedgerState {
         // full proposal-state payload (~5.7 MB on preview epoch 1308).
         match dugite_serialization::haskell_snapshot::decode_proposals_with_roots(
             &hs.new_epoch_state.gov_state.proposals_raw,
+            hs.era,
         ) {
             Ok(decoded) => {
                 // ── Enacted roots (`pRoots` / `toPrevGovActionIds`) ──────
