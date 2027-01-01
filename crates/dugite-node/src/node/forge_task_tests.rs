@@ -144,20 +144,23 @@ async fn a_block_being_applied_does_not_hold_the_forger_up() {
     let applying = h.node.ledger_state.clone().write_owned().await;
     let mut t = Task::of(h);
     t.in_slot(tip + 1);
-    let mut checks = 0;
-    for slot in tip + 2..=leads {
-        // The ones before may be ours too.
-        while let Ok(ToApply::Own(own)) = t.blocks.try_recv() {
-            drop(own);
-        }
+    let mut ours: Option<Block> = None;
+    for (checks, slot) in (1..).zip(tip + 2..=leads) {
         t.slot(slot);
-        checks += 1;
-        t.checked(checks).await;
+        let start = std::time::Instant::now();
+        while t.checks() < checks {
+            assert!(start.elapsed() < SOON, "slot {slot} is not checked");
+            // The one before may be ours too: the forger goes on when its block is taken.
+            let next = tokio::time::timeout(Duration::from_millis(5), t.blocks.recv()).await;
+            if let Ok(Some(ToApply::Own(own))) = next {
+                ours = Some(own.block);
+            }
+        }
     }
     let ours = loop {
-        let ours = t.own_block().await.block;
-        if ours.slot().0 == leads {
-            break ours;
+        match ours {
+            Some(ours) if ours.slot().0 == leads => break ours,
+            _ => ours = Some(t.own_block().await.block),
         }
     };
     assert_eq!(Some(ours.prev_hash()), on.hash());

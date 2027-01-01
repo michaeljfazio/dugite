@@ -224,7 +224,17 @@ async fn we_vote_for_what_our_tip_announces() {
     };
     assert_eq!(votes, [vote]);
     let judge = v.net.shadow.certificate_judge(slot).unwrap();
-    let certificate = v.net.votes.certificate(&HEADER).expect("the whole stake");
+    // It is made after the vote is passed on.
+    let certificate = async {
+        loop {
+            if let Some(made) = v.net.votes.certificate(&HEADER) {
+                break made;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    let certificate = tokio::time::timeout(std::time::Duration::from_secs(20), certificate).await;
+    let certificate = certificate.expect("the whole stake");
     assert_eq!(judge(&HEADER, &certificate), Ok(()));
 
     // After a switch to a fork: neither for the twin in the same slot, nor in an earlier slot.
