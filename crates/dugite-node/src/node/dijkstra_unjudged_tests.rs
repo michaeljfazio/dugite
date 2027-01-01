@@ -58,6 +58,8 @@ enum Announced {
     Payment,
     /// One with something in it that is no transaction.
     Garbage,
+    /// [`runs_v4`], valid before this slot.
+    RunsV4(u64),
     OfSize(u32),
 }
 
@@ -79,6 +81,11 @@ impl Announced {
             Self::Payments => payments().each_ref().map(in_a_block).to_vec(),
             Self::Payment => vec![in_a_block(&payments()[0])],
             Self::Garbage => vec![vec![0x01]],
+            Self::RunsV4(before) => {
+                let mut tx = runs_v4();
+                tx.body.ttl = Some(SlotNo(before));
+                vec![in_a_block(&tx)]
+            }
             Self::OfSize(_) => unreachable!("nobody has it"),
         };
         let references = transactions.iter().map(|tx| EbReference {

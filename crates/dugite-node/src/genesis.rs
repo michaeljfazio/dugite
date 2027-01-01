@@ -1379,7 +1379,7 @@ impl ShelleyGenesis {
             slot_length: slot_length_ms,
             // Per-tx safe-zone horizon is injected by the tx validator
             // (`LedgerTxValidator::validate`) using
-            // `EraHistory::safe_zone_horizon_slot(ledger_tip)` immediately
+            // `EraHistory::forecast_horizon` immediately
             // before each `evaluate_plutus_scripts` call. The static
             // SlotConfig built here has no per-tip knowledge.
             safe_zone_horizon_slot: None,

@@ -14,7 +14,6 @@
 use dugite_ledger::utxo::CompositeUtxoView;
 use dugite_ledger::validation::{validate_transaction_with_context, ValidationContext};
 use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
-use dugite_primitives::time::SlotNo;
 
 use super::decode::{decode_apply_tx_err, Wire};
 use super::fixture::{Expected, Fixture};
@@ -489,14 +488,12 @@ fn validate_into(
         .with_network(dugite_primitives::network::NetworkId::Testnet);
     run.context_none = none_fields(&context);
 
-    // The per-tx safe-zone horizon, from the era history, exactly as the node injects it.
+    // The horizon of the era history, as the node's mempool has it. The node counts from its tip;
+    // a fixture names one slot, which `build` takes for the tip too, and no hard fork to come.
     let mut slot_config = prepared.slot_config;
-    if let Some(h) = prepared
-        .era_history
-        .safe_zone_horizon_slot(SlotNo(prepared.current_slot))
-    {
-        slot_config.safe_zone_horizon_slot = Some(h);
-    }
+    let (started, next) = ledger.forks_around(prepared.current_slot);
+    slot_config.safe_zone_horizon_slot =
+        (prepared.era_history).forecast_horizon(ledger.tip.point.slot(), started, next);
 
     let utxo_view = CompositeUtxoView::new(&ledger.utxo.utxo_set, Default::default());
     let tx_size = fixture.transaction.len() as u64;

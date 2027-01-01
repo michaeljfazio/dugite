@@ -520,6 +520,10 @@ struct PastTheForecast {
 /// (`Dijkstra/TxInfo.hs` L596). Only a guard of the top level is shown every sub, and the
 /// intersection of all intervals (L842-892). That ends where one of them ends, which was
 /// translated before it, so it has no failure of its own.
+///
+/// The tag of the transaction changes nothing: both rules ask before they look at it, and the
+/// contexts are made for scripts that are to fail too (`babbageEvalScriptsTxInvalid`,
+/// `Babbage/Rules/Utxos.hs` L201-206).
 #[test]
 fn every_level_is_asked_for_the_time_of_its_own_end() {
     const NOTHING: PastTheForecast = PastTheForecast {
@@ -556,8 +560,16 @@ fn every_level_is_asked_for_the_time_of_its_own_end() {
         ("a guard", [OF_TOP, CONTEXT, OF_TOP]),
         ("a guard and the sub", [OF_TOP, OF_SUB, BOTH]),
     ];
-    for (who, want) in cases {
-        for near in [None, Some(SlotNo(HORIZON - 1))] {
+    let nears = [None, Some(SlotNo(HORIZON - 1))];
+    for (is_valid, near) in [true, false]
+        .into_iter()
+        .flat_map(|v| nears.map(|n| (v, n)))
+    {
+        for (who, want) in cases {
+            if who == "nobody" && !is_valid {
+                // No script fails.
+                continue;
+            }
             let far = Some(SlotNo(HORIZON));
             for (ends, want) in [
                 ((near, near), NOTHING),
@@ -567,26 +579,27 @@ fn every_level_is_asked_for_the_time_of_its_own_end() {
             ] {
                 let mut w = v4_world();
                 if who != "nobody" {
-                    provide(&mut w, true);
+                    provide(&mut w, is_valid);
                 }
                 if ["the top", "both"].contains(&who) {
-                    mint(&mut w, true);
+                    mint(&mut w, is_valid);
                 }
                 if who.starts_with("a guard") {
-                    w.body().guards = vec![Credential::Script(hash(true))];
+                    w.body().guards = vec![Credential::Script(hash(is_valid))];
                     w.redeem(RedeemerTag::Guarding);
                 }
                 if ["the sub", "both", "a guard and the sub"].contains(&who) {
-                    sub_that_runs(&mut w, true, |_| {});
+                    sub_that_runs(&mut w, is_valid, |_| {});
                 } else {
                     w.sub(&[], |_| {});
                 }
+                w.tx.is_valid = is_valid;
                 w.body().ttl = ends.0;
                 w.body().sub_transactions[0].ttl = ends.1;
                 w.finish();
                 w.ledger.slot_config = w.ledger.slot_config.with_safe_zone_horizon(HORIZON);
                 w.ledger.phase2_apply_horizon = Some(HORIZON);
-                let case = format!("{who} runs, ends {ends:?}");
+                let case = format!("{who} runs, tag: {is_valid}, ends {ends:?}");
                 let refusal = w.mempool().err().unwrap_or_default();
                 let sub = w.tx.body.sub_transactions[0].tx_id.to_hex();
                 let in_sub = refusal.contains(&format!("{sub}: OutsideForecast: "));
@@ -597,9 +610,13 @@ fn every_level_is_asked_for_the_time_of_its_own_end() {
                 };
                 assert_eq!(told, want, "{case}: {refusal}");
                 assert_eq!(refusal.is_empty(), want == NOTHING, "{case}: {refusal}");
-                // A block is refused as soon as one check fails.
+                // A block is refused as soon as one check fails, and so is an endorser block.
                 let block = w.clone_of_ledger_applies(BlockValidationMode::ValidateAll);
                 assert_eq!(block.is_ok(), want == NOTHING, "{case}: {block:?}");
+                let vote = w.before_a_vote(Some(HORIZON));
+                assert_eq!(vote.is_ok(), want == NOTHING, "{case}, a vote: {vote:?}");
+                let names_it = format!("{vote:?}").contains("OutsideForecast");
+                assert_eq!(names_it, want.top || want.sub, "{case}, a vote: {vote:?}");
             }
         }
     }

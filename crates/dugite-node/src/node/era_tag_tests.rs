@@ -204,6 +204,25 @@ pub(super) fn build_node(dir: &std::path::Path, storage: dugite_storage::Storage
     try_build_node(dir, storage).expect("Node::new on a temp database")
 }
 
+/// As [`build_node`], with these hard fork triggers in the configuration.
+pub(super) fn build_node_with_triggers(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+    triggers: &std::collections::BTreeMap<Era, u64>,
+) -> Node {
+    let mut config = config_for_magic(42);
+    set_triggers(&mut config, triggers);
+    try_build_node_with_config(dir, storage, config).expect("Node::new on a temp database")
+}
+
+fn config_for_magic(magic: u64) -> NodeConfig {
+    NodeConfig {
+        shelley_genesis_file: Some("shelley-genesis.json".into()),
+        network_magic: Some(magic),
+        ..NodeConfig::default()
+    }
+}
+
 /// Drop `node` and wait until nothing holds its database, for a test that opens
 /// the same directory again. The chain-selection task has a share of the
 /// `ChainDB` and lets go of it only when it runs next, after the drop. (A real
@@ -254,12 +273,7 @@ pub(super) fn try_build_node_for_magic(
     storage: dugite_storage::StorageConfig,
     magic: u64,
 ) -> anyhow::Result<Node> {
-    let config = NodeConfig {
-        shelley_genesis_file: Some("shelley-genesis.json".into()),
-        network_magic: Some(magic),
-        ..NodeConfig::default()
-    };
-    try_build_node_with_config(dir, storage, config)
+    try_build_node_with_config(dir, storage, config_for_magic(magic))
 }
 
 /// `Node::new` on the database in `dir` for `config`, whose files resolve
@@ -308,9 +322,14 @@ fn start_in_the_genesis_era(dir: &std::path::Path, config: &mut NodeConfig) {
     if crate::node::epoch::shelley_transition_epoch_for_magic(magic).unwrap_or(0) != 0 {
         return;
     }
-    let triggers = triggers_up_to(Era::from_protocol_major(major));
-    let at = |era| triggers.get(&era).copied();
-    config.test_shelley_hard_fork_at_epoch = at(Era::Shelley).or(Some(0));
+    let mut triggers = triggers_up_to(Era::from_protocol_major(major));
+    triggers.insert(Era::Shelley, 0);
+    set_triggers(config, &triggers);
+}
+
+pub(super) fn set_triggers(config: &mut NodeConfig, at: &std::collections::BTreeMap<Era, u64>) {
+    let at = |era| at.get(&era).copied();
+    config.test_shelley_hard_fork_at_epoch = at(Era::Shelley);
     config.test_allegra_hard_fork_at_epoch = at(Era::Allegra);
     config.test_mary_hard_fork_at_epoch = at(Era::Mary);
     config.test_alonzo_hard_fork_at_epoch = at(Era::Alonzo);

@@ -109,7 +109,7 @@ pub struct SlotConfig {
     /// Exclusive upper-bound slot past which slot→POSIX translation must
     /// fail with `TimeTranslationPastHorizon`. `None` means unbounded
     /// (only safe for tests; production callers MUST plumb the value
-    /// computed by `EraHistory::safe_zone_horizon_slot(ledger_tip)`).
+    /// computed by `EraHistory::forecast_horizon`).
     ///
     /// Mirrors Haskell `Ouroboros.Consensus.HardFork.History.Qry.guardEnd`:
     /// `guard $ p b` where `p = \end -> absSlot < boundSlot end`.

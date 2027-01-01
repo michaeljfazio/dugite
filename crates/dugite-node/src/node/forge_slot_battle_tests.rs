@@ -45,7 +45,7 @@ fn outpoint(id: Hash32, index: u32) -> TransactionInput {
 }
 
 /// The output the harness ledger holds under `tag`.
-fn funded(tag: u8) -> TransactionInput {
+pub(super) fn funded(tag: u8) -> TransactionInput {
     outpoint(Hash32::from_bytes([tag; 32]), 0)
 }
 
@@ -81,7 +81,7 @@ fn hashes(txs: &[Transaction]) -> Vec<Hash32> {
     txs.iter().map(|tx| tx.hash).collect()
 }
 
-fn cost_models() -> CostModels {
+pub(super) fn cost_models() -> CostModels {
     CostModels {
         plutus_v1: Some(vec![100; 166]),
         ..Default::default()
@@ -386,7 +386,7 @@ async fn the_horizon_is_counted_from_the_parent() {
         let history = b.h.node.era_history.read().await;
         let at = |tip| {
             history
-                .safe_zone_horizon_slot(SlotNo(tip))
+                .forecast_horizon(Some(SlotNo(tip)), None, None)
                 .expect("bounded")
         };
         let edge = (b.parent.0..EPOCH_LENGTH).find(|tip| at(tip + 1) != at(b.parent.0));

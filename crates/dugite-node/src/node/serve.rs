@@ -1168,7 +1168,7 @@ pub(crate) struct LedgerTxValidator {
     pub mempool: Option<Arc<dugite_mempool::Mempool>>,
     pub network: dugite_primitives::network::NetworkId,
     /// Live era history. Used to compute the per-tx safe-zone horizon
-    /// (`EraHistory::safe_zone_horizon_slot(ledger_tip)`) that
+    /// (`EraHistory::forecast_horizon`) that
     /// dugite-uplc enforces during Plutus context translation, mirroring
     /// Haskell `TimeTranslationPastHorizon`. See Round-1 audit finding
     /// `audit-findings/2026-05-28-skill-self-audit.md` "DUGITE BUG
@@ -2074,7 +2074,11 @@ impl LedgerTxValidator {
         // inverting it; no new deadlock risk is introduced here.
         let per_tx_slot_config = tokio::task::block_in_place(|| {
             let eh = self.era_history.blocking_read();
-            super::forge_snapshot::with_horizon(self.slot_config, &eh, &ledger.tip.point)
+            let slot = super::forge_snapshot::mempool_slot(&ledger.tip.point).0;
+            dugite_ledger::plutus::SlotConfig {
+                safe_zone_horizon_slot: super::forge_snapshot::horizon_at(&eh, &ledger, slot),
+                ..self.slot_config
+            }
         });
 
         #[cfg(test)]

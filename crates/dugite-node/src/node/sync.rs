@@ -911,11 +911,8 @@ impl Node {
                     seq_anchored = true;
                 }
                 ls.phase2_apply_horizon = if block.era >= dugite_primitives::era::Era::Babbage {
-                    let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                    self.era_history
-                        .read()
-                        .await
-                        .phase2_apply_horizon_slot(dugite_primitives::time::SlotNo(pre_tip))
+                    let history = self.era_history.read().await;
+                    crate::node::forge_snapshot::horizon_at(&history, &ls, block.slot().0)
                 } else {
                     None
                 };
@@ -2277,9 +2274,11 @@ impl Node {
                             if validate {
                                 ls.phase2_apply_horizon =
                                     if block.era >= dugite_primitives::era::Era::Babbage {
-                                        let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                                        self.era_history.read().await.phase2_apply_horizon_slot(
-                                            dugite_primitives::time::SlotNo(pre_tip),
+                                        let history = self.era_history.read().await;
+                                        crate::node::forge_snapshot::horizon_at(
+                                            &history,
+                                            &ls,
+                                            block.slot().0,
                                         )
                                     } else {
                                         None

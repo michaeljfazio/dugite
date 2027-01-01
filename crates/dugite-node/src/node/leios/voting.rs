@@ -51,6 +51,7 @@ use super::votes::{AddedVote, Admitted, Window};
 use super::LeiosNet;
 use crate::forge::BlockProducerCredentials;
 use crate::node::endorser_blocks::Stored;
+use crate::node::forge_snapshot::horizon_at;
 use crate::node::forging_control::ForgingControl;
 use crate::node::header_shadow::Committee;
 use crate::node::visible_chain::{OurTip, TipLedgers};
@@ -370,15 +371,6 @@ pub(in crate::node) async fn make_ready(
     let endorser_block = endorser_block.map_err(NotVoted::Invalid)?;
     let endorser_block = endorser_block.ok_or(NotVoted::NotStored)?;
     let transactions = endorser_block.transactions.len();
-    let horizon = match net.shadow.slot_times() {
-        Some(times) => {
-            // Not the later horizon that blocks are held to: that one is made so that no valid
-            // block is refused.
-            let history = times.era_history.read().await;
-            history.safe_zone_horizon_slot(point.slot)
-        }
-        None => None,
-    };
     // Of the tip that peers see (`withReadOnlyForkerAtPoint` at the announcing block), wherever
     // the ledger is meanwhile. If it is not there yet, our tip has moved on, and the voter drops
     // this, or the copy is about to be made.
@@ -395,6 +387,13 @@ pub(in crate::node) async fn make_ready(
     };
     let state = BeforeVote(newest.state.clone_for_mempool());
     drop(newest);
+    let horizon = match net.shadow.slot_times() {
+        Some(times) => {
+            let history = times.era_history.read().await;
+            horizon_at(&history, &state.0, point.slot.0)
+        }
+        None => None,
+    };
     let stop = CancellationToken::new();
     let _stops_when_dropped = stop.clone().drop_guard();
     let judged = blocking(move || {

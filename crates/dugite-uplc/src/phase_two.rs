@@ -64,7 +64,7 @@ use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionO
 /// `None` means **unbounded** (no horizon enforcement) — only safe to
 /// use for tests, never in production. The dugite-ledger caller is
 /// responsible for plumbing the correct horizon from `EraHistory
-/// ::safe_zone_horizon_slot(ledger_tip)`. See
+/// ::forecast_horizon`. See
 /// `crates/dugite-consensus/src/era_history.rs` for the canonical
 /// formula and `audit-findings/2026-05-28-skill-self-audit.md` for the
 /// Round-1 P0 regression this enforces against.

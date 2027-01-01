@@ -578,99 +578,60 @@ impl EraHistory {
         Ok(entry.params.slot_length_ms)
     }
 
-    /// Compute the safe-zone horizon slot — the exclusive upper bound past
-    /// which slot-to-time translation throws `PastHorizon` in Haskell.
+    /// The first slot whose time is not known to a ledger with the tip `ledger_tip`: a script
+    /// transaction whose validity interval has a bound at or past it is refused
+    /// (`guardEnd`, `HardFork/History/Qry.hs`: `absSlot < boundSlot end`).
     ///
-    /// Mirrors the Haskell formula in `Ouroboros.Consensus.HardFork.History
-    /// .Summary.summarize` for the last (open) era:
+    /// `started` and `next` are what the ledger knows of hard forks at the slot of the block
+    /// (`LedgerState::forks_around`): the epoch of the last one that the tick to this slot
+    /// takes, and the epoch of the one after it. `reconstructSummary` (ouroboros-consensus
+    /// 12.0.1 `HardFork/Combinator/State/Infra.hs` L194-310):
     ///
     /// ```haskell
-    /// hi = case eraSafeZone of
-    ///   UnsafeIndefiniteSafeZone -> EraUnbounded
+    /// TransitionKnown epoch ->
+    ///   let currentEnd = History.mkUpperBound params currentStart epoch
+    ///       nextStart = currentEnd
+    ///    in ... eraEnd = applySafeZone nextParams nextStart (boundSlot nextStart)
+    /// TransitionUnknown ledgerTip ->
+    ///   ... eraEnd = applySafeZone params currentStart (next ledgerTip)
+    /// applySafeZone params@EraParams{..} start = case eraSafeZone of
+    ///   UnsafeIndefiniteSafeZone -> const EraUnbounded
     ///   StandardSafeZone safeFromTip ->
-    ///     EraEnd
-    ///       . mkUpperBound params lo
-    ///       . slotToEpochBound params lo
-    ///       . addSlots safeFromTip
-    ///       $ max (next ledgerTip) (boundSlot lo)
+    ///     EraEnd . History.mkUpperBound params start
+    ///       . History.slotToEpochBound params start . History.addSlots safeFromTip
+    /// next Origin = SlotNo 0
+    /// next (NotOrigin s) = succ s
     /// ```
     ///
-    /// The dugite translation:
+    /// So it is the first epoch boundary at or after the safe zone, and the safe zone begins
+    /// with the slot after the tip, or with the next era if its start is known. A fork that is
+    /// known reaches further: with a safe zone shorter than an epoch, the time up to the end of
+    /// the new era's first epoch is known. A tip before an era that the tick has started cannot
+    /// be further from it than the safe zone, since no header is forecast past that.
     ///
-    /// ```text
-    /// anchor    = max(ledger_tip_slot + 1, era_start_slot)
-    /// raw_hi    = anchor + safe_zone_slots
-    /// (q, r)    = (raw_hi - era_start_slot) divMod epoch_size
-    /// hi_epoch  = era_start_epoch + if r == 0 { q } else { q + 1 }
-    /// horizon   = era_start_slot + (hi_epoch - era_start_epoch) * epoch_size
-    /// ```
-    ///
-    /// A slot `s` is **past horizon** iff `s >= horizon` (strict less-than
-    /// is translatable). This matches Haskell `guard $ p b` where
-    /// `p = \end -> absSlot < boundSlot end`.
-    ///
-    /// Returns `None` only when `safe_zone == 0` (which we treat as
-    /// "unbounded — no horizon enforcement"). Returns `Some(horizon_slot)`
-    /// otherwise. The horizon for an era already-closed by a hard fork is
-    /// the era's explicit end bound (callers that want post-tip horizon
-    /// for the OPEN era should pass the latest ledger tip).
-    ///
-    /// Permalink reference (Haskell):
-    /// https://github.com/IntersectMBO/ouroboros-consensus/blob/main/ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/HardFork/History/Summary.hs#L331
-    pub fn safe_zone_horizon_slot(&self, ledger_tip: SlotNo) -> Option<u64> {
-        // Look up the era containing `ledger_tip` (or fall back to the
-        // current/open era when the tip is in a previously-closed era
-        // and we're computing for what comes next).
-        let entry = match self.find_era_for_slot(ledger_tip.0) {
-            Ok(e) => e,
-            Err(_) => self.entries.last()?,
+    /// `None` if the safe zone is 0, which stands for an era without an end.
+    pub fn forecast_horizon(
+        &self,
+        ledger_tip: Option<SlotNo>,
+        started: Option<u64>,
+        next: Option<u64>,
+    ) -> Option<u64> {
+        // All eras from Shelley on have the same parameters (`shelleyEraParams`), so this is
+        // right too where this history does not have an era yet, or still has one that the
+        // ledger was rolled back from.
+        let era = match next.or(started) {
+            Some(epoch) => self.find_era_for_epoch(epoch),
+            None => self.find_era_for_slot(ledger_tip.map_or(0, |tip| tip.0)),
         };
-        let anchor = std::cmp::max(ledger_tip.0.saturating_add(1), entry.start.slot);
-        entry.safe_zone_end(anchor).map(|end| end.slot)
-    }
-
-    /// Conservative **apply-time** phase-2 horizon (#733 correction 1).
-    ///
-    /// Haskell's apply-time horizon depends on whether the next era
-    /// transition is already known to the ledger (`reconstructSummary`,
-    /// `HardFork/Combinator/State/Infra.hs`):
-    ///
-    /// - `TransitionUnknown ledgerTip`: horizon = first epoch boundary at
-    ///   or after `tip + 1 + safeZone` — [`Self::safe_zone_horizon_slot`].
-    /// - `TransitionKnown E` (hard fork enacted for the next boundary,
-    ///   `E = tipEpoch + 1`): the current era ends exactly at `E`, and the
-    ///   NEXT era's safe zone applies **from its start**
-    ///   (`applySafeZone nextParams nextStart (boundSlot nextStart)`), so
-    ///   the horizon is the start of epoch `E + 1` — up to a full epoch
-    ///   beyond the unknown-case bound.
-    ///
-    /// dugite's `EraHistory` records transitions when they happen, not one
-    /// epoch ahead, so it cannot distinguish the two cases. For block
-    /// FATALITY the sound choice is the MAXIMUM of the possible horizons: a
-    /// slot past this bound is past every horizon Haskell could be using,
-    /// so rejecting the block can never be a false fatality at a hard-fork
-    /// window (mainnet ep 364–366, 506–508, and every future HF). Blocks in
-    /// the gap between the actual Haskell horizon and this bound are
-    /// warn-only (callers keep the trust-consensus path for them).
-    ///
-    /// For Shelley-based eras (`safe_zone < epoch_size`) this is simply the
-    /// start of `tipEpoch + 2`. Degenerate parameter sets fall back to the
-    /// unknown-case bound.
-    pub fn phase2_apply_horizon_slot(&self, ledger_tip: SlotNo) -> Option<u64> {
-        let unknown = self.safe_zone_horizon_slot(ledger_tip)?;
-        let entry = match self.find_era_for_slot(ledger_tip.0) {
-            Ok(e) => e,
-            Err(_) => self.entries.last()?,
+        let era = era.ok().or(self.entries.last())?;
+        let start_of = |epoch: u64| Some(era.compute_end_bound(epoch).ok()?.slot);
+        let after_tip = ledger_tip.map_or(0, |tip| tip.0.saturating_add(1));
+        let from = match (next, started) {
+            (Some(next), _) => start_of(next)?,
+            (None, Some(started)) => after_tip.max(start_of(started)?),
+            (None, None) => after_tip.max(era.start.slot),
         };
-        let epoch_size = entry.params.epoch_size;
-        if epoch_size == 0 {
-            return Some(unknown);
-        }
-        let era_start_slot = entry.start.slot;
-        let tip_epoch_index = ledger_tip.0.saturating_sub(era_start_slot) / epoch_size;
-        let known = era_start_slot
-            .saturating_add(tip_epoch_index.saturating_add(2).saturating_mul(epoch_size));
-        Some(unknown.max(known))
+        era.safe_zone_end(from).map(|end| end.slot)
     }
 
     /// Genesis window `sgen` applicable at `slot`.
@@ -1526,7 +1487,7 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // safe_zone_horizon_slot — mirrors Haskell `HardFork.History.Summary`
+    // forecast_horizon — mirrors Haskell `HardFork.History.Summary`
     // -----------------------------------------------------------------------
 
     /// Devnet-shaped EraHistory: instant Byron→Shelley at epoch 0, single open
@@ -1557,7 +1518,7 @@ mod tests {
         // next epoch boundary in an epoch_size=400 era: epoch 1 starts at
         // slot 400, epoch 2 at slot 800. 626 is in epoch 1, so the
         // horizon is the *next* boundary: slot 800.
-        let horizon = eh.safe_zone_horizon_slot(SlotNo(265)).unwrap();
+        let horizon = eh.forecast_horizon(Some(SlotNo(265)), None, None).unwrap();
         assert_eq!(horizon, 800, "horizon must match the Haskell EraEnd");
         // And the requested SlotNo 865 from the rejection MUST be past
         // the horizon (>= 800).
@@ -1569,7 +1530,7 @@ mod tests {
         // Anchor = max(0+1, 0) = 1. 1 + 360 = 361. Round up: 361 is in
         // epoch 0 (slots 0..399), so the next-boundary horizon is 400.
         let eh = devnet_400_safe360();
-        assert_eq!(eh.safe_zone_horizon_slot(SlotNo(0)), Some(400));
+        assert_eq!(eh.forecast_horizon(Some(SlotNo(0)), None, None), Some(400));
     }
 
     #[test]
@@ -1578,7 +1539,7 @@ mod tests {
         // hi_epoch_offset = 1 → horizon = 400. The Haskell formula gives
         // the same: `divMod 400 400 = (1, 0)`, take `q` (not q+1).
         let eh = devnet_400_safe360();
-        assert_eq!(eh.safe_zone_horizon_slot(SlotNo(39)), Some(400));
+        assert_eq!(eh.forecast_horizon(Some(SlotNo(39)), None, None), Some(400));
     }
 
     #[test]
@@ -1588,47 +1549,71 @@ mod tests {
         // epoch 1): anchor = 741, +360 = 1101. Round to next boundary in
         // epoch_size=400: 1200 (epoch 3 start).
         let eh = devnet_400_safe360();
-        assert_eq!(eh.safe_zone_horizon_slot(SlotNo(740)), Some(1200));
+        assert_eq!(
+            eh.forecast_horizon(Some(SlotNo(740)), None, None),
+            Some(1200)
+        );
     }
 
+    /// A hard fork that is known moves the horizon to the end of the new era's first epoch
+    /// (`Infra.hs` L211-241): "the transition is already known. The safe zone applies from the
+    /// start of the next era". Without one it is counted from the tip, L258-270, and the start of
+    /// the epoch after the next is too late.
     #[test]
-    fn test_phase2_apply_horizon_is_start_of_tip_epoch_plus_two() {
-        // #733 correction 1: the conservative apply horizon must cover the
-        // TransitionKnown case (HF enacted at E = tipEpoch+1 → next era's
-        // safe zone from its start → horizon = start of E+1). For all
-        // Shelley-shaped eras (safe_zone < epoch_size) that is the start of
-        // tipEpoch + 2.
+    fn only_a_known_fork_moves_the_horizon_past_the_safe_zone_of_the_tip() {
         let eh = devnet_400_safe360();
-        // tip 265 in epoch 0: unknown-case = 800 (epoch 2 start);
-        // known-case = start of epoch 2 = 800. max = 800.
-        assert_eq!(eh.phase2_apply_horizon_slot(SlotNo(265)), Some(800));
-        // tip 39 in epoch 0: unknown-case = 400; known-case = 800. max=800
-        // — one full epoch beyond the unknown bound (the gap the issue
-        // documents).
-        assert_eq!(eh.phase2_apply_horizon_slot(SlotNo(39)), Some(800));
-        // tip 740 in epoch 1: unknown-case = 1200; known = start of epoch 3
-        // = 1200. max = 1200.
-        assert_eq!(eh.phase2_apply_horizon_slot(SlotNo(740)), Some(1200));
-        // Apply horizon is always >= the admission (unknown-case) horizon.
-        for tip in [0u64, 39, 265, 399, 400, 740, 1199] {
-            assert!(
-                eh.phase2_apply_horizon_slot(SlotNo(tip)).unwrap()
-                    >= eh.safe_zone_horizon_slot(SlotNo(tip)).unwrap(),
-                "apply horizon must dominate the admission horizon (tip={tip})"
+        // The last tip whose safe zone ends with its epoch is 39: 39 + 1 + 360 = 400.
+        for (tip, unknown) in [
+            (None, 400),
+            (Some(0), 400),
+            (Some(39), 400),
+            (Some(40), 800),
+            (Some(399), 800),
+            (Some(400), 800),
+            (Some(439), 800),
+            (Some(440), 1200),
+            (Some(799), 1200),
+        ] {
+            let tip = tip.map(SlotNo);
+            let next = tip.map_or(0, |t| t.0) / 400 + 1;
+            assert_eq!(
+                eh.forecast_horizon(tip, None, None),
+                Some(unknown),
+                "{tip:?}"
+            );
+            // `E` is the next epoch for a voted fork: the horizon is the start of `E + 1`.
+            let known = eh.forecast_horizon(tip, None, Some(next));
+            assert_eq!(known, Some((next + 1) * 400), "{tip:?}");
+            // A trigger can name any epoch.
+            assert_eq!(
+                eh.forecast_horizon(tip, None, Some(9)),
+                Some(4_000),
+                "{tip:?}"
             );
         }
     }
 
+    /// The first block of a new era: the summary is made after `extendToSlot`, so the safe zone
+    /// counts from the later of the slot after the tip and the start of the new era. That is the
+    /// horizon that the blocks before it had, once the fork was known.
     #[test]
-    fn test_phase2_apply_horizon_zero_safe_zone_unbounded() {
-        let p = EraParams {
-            epoch_size: 400,
-            slot_length_ms: 1000,
-            safe_zone: 0,
-            genesis_window: 120,
-        };
-        let eh = EraHistory::from_genesis(p.clone(), p, 0);
-        assert_eq!(eh.phase2_apply_horizon_slot(SlotNo(100)), None);
+    fn the_first_block_of_an_era_has_the_horizon_of_the_last_one_before_it() {
+        let eh = devnet_400_safe360();
+        for tip in [300, 399] {
+            let first = eh.forecast_horizon(Some(SlotNo(tip)), Some(1), None);
+            assert_eq!(first, Some(800));
+            assert_eq!(eh.forecast_horizon(Some(SlotNo(tip)), None, Some(1)), first);
+        }
+        // Another fork can be known at once, by a trigger.
+        let tip = Some(SlotNo(399));
+        assert_eq!(eh.forecast_horizon(tip, Some(1), Some(3)), Some(1600));
+        // It does not matter whether the history has the era already.
+        let mut ahead = devnet_400_safe360();
+        ahead.record_era_transition(Era::Allegra, 1).unwrap();
+        for (started, next) in [(None, None), (None, Some(1)), (Some(1), None)] {
+            let of = |history: &EraHistory| history.forecast_horizon(tip, started, next);
+            assert_eq!(of(&ahead), of(&eh), "{started:?}, {next:?}");
+        }
     }
 
     #[test]
@@ -1641,7 +1626,7 @@ mod tests {
             genesis_window: 120,
         };
         let eh = EraHistory::from_genesis(p.clone(), p, 0);
-        assert_eq!(eh.safe_zone_horizon_slot(SlotNo(100)), None);
+        assert_eq!(eh.forecast_horizon(Some(SlotNo(100)), None, None), None);
     }
 
     #[test]
@@ -1660,7 +1645,10 @@ mod tests {
         };
         let eh = EraHistory::from_genesis(p.clone(), p, 0);
         // anchor=1, +129600 = 129601. r=129601, q=0, q+1=1. horizon = 432000.
-        assert_eq!(eh.safe_zone_horizon_slot(SlotNo(0)), Some(432000));
+        assert_eq!(
+            eh.forecast_horizon(Some(SlotNo(0)), None, None),
+            Some(432000)
+        );
     }
 }
 
