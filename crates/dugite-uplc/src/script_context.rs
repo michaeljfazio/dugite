@@ -127,8 +127,10 @@ pub struct TxInInfo {
 /// `Interval POSIXTime` formulation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PosixTimeRange {
-    pub lower: Option<i64>,
-    pub upper: Option<i64>,
+    /// Milliseconds. `POSIXTime` is an `Integer`, and the time of the last slot there can be does
+    /// not fit in 64 bits.
+    pub lower: Option<i128>,
+    pub upper: Option<i128>,
 }
 
 /// V1 TxInfo. Mirrors `PlutusV1.Contexts.TxInfo` — the original
@@ -1718,7 +1720,7 @@ mod tests {
             ))],
             wdrl: vec![(Credential::PubKey([0x33; 28]), BigInt::from(500_000u64))],
             valid_range: PosixTimeRange {
-                lower: Some(1_666_656_000_000i64),
+                lower: Some(1_666_656_000_000i128),
                 upper: None,
             },
             signatories: vec![[0x55; 28]],

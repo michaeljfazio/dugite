@@ -194,8 +194,8 @@ fn posix_time_range_always_valid_has_correct_structure() {
 ///   upper = Constr 0 [Constr 1 [I(ttl_ms)], Constr 0 []]  -- Finite, open
 #[test]
 fn posix_time_range_finite_bounds_have_correct_structure() {
-    let vs_ms = 1_643_594_463_000i64;
-    let ttl_ms = 1_643_598_062_000i64;
+    let vs_ms = 1_643_594_463_000i128;
+    let ttl_ms = 1_643_598_062_000i128;
     let r = PosixTimeRange {
         lower: Some(vs_ms),
         upper: Some(ttl_ms),
@@ -250,7 +250,7 @@ fn posix_time_range_finite_bounds_have_correct_structure() {
 fn posix_time_range_ttl_only_upper_closure_is_era_gated() {
     let r = PosixTimeRange {
         lower: None,
-        upper: Some(1_781_858_645_000i64),
+        upper: Some(1_781_858_645_000i128),
     };
     let upper_closure = |conway: bool| -> Data {
         let Ok((outer_tag, outer)) = r.to_data(conway).into_constr() else {
@@ -282,8 +282,8 @@ fn posix_time_range_ttl_only_upper_closure_is_era_gated() {
 #[test]
 fn posix_time_range_does_not_use_old_flat_encoding() {
     let r = PosixTimeRange {
-        lower: Some(1_000_000i64),
-        upper: Some(2_000_000i64),
+        lower: Some(1_000_000i128),
+        upper: Some(2_000_000i128),
     };
     let d = r.to_data(false);
     let Data::Constr(ref __tag, ref outer) = d else {
