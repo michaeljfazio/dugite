@@ -418,9 +418,39 @@ fn cost_of_an_epoch_change_on_a_real_ledger() {
             assert_eq!(facts.epoch_of_slot(slot), ls.epoch.0 + 1);
             println!("COST   facts for slot {slot}: {:?}", start.elapsed());
         }
+        // What the forger does for our first block of the epoch.
+        let copy = ls.clone_for_mempool();
+        let start = Instant::now();
+        let ticked = copy.ticked_to_later_epoch(SlotNo(first));
+        println!("COST   the epoch change on a copy: {:?}", start.elapsed());
         let before = heap_in_use();
         let boundary = apply(&mut ls, first);
         let after = heap_in_use();
+        if let Some(ticked) = ticked {
+            let ticked = ticked.unwrap();
+            let seen = |ls: &dugite_ledger::LedgerState| {
+                let (c, e, g) = (&ls.certs, &ls.epochs, &ls.gov.governance);
+                let pools = (c.pool_params.clone(), c.future_pool_params.clone());
+                let keys = (c.vrf_key_hashes.clone(), c.bls_key_hashes.clone());
+                let deposits = (c.stake_key_deposits.clone(), c.total_stake_key_deposits);
+                let pots = (e.treasury, e.reserves, ls.epoch);
+                let gov = dugite_ledger::state::GovernanceState {
+                    drep_pulsing_state: None,
+                    ..(**g).clone()
+                };
+                let retiring = c.pending_retirements.clone();
+                let params = e.protocol_params.clone();
+                (
+                    (c.reward_accounts.clone(), c.delegations.clone(), retiring),
+                    (pools, keys, deposits),
+                    (pots, params, gov),
+                )
+            };
+            let (ours, chains) = (seen(&ticked), seen(&ls));
+            assert!(ours.0 == chains.0, "the accounts");
+            assert!(ours.1 == chains.1, "the pools");
+            assert!(ours.2 == chains.2, "the pots, parameters or governance");
+        }
         let next: Vec<_> = (1..=3).map(|i| apply(&mut ls, first + 20 * i)).collect();
         let later = heap_in_use();
         blocks.sort();
