@@ -325,7 +325,7 @@ fi
         rel="${f#"${CONTENT_DIR}/"}"
         [[ $first -eq 1 ]] && first=0 || printf ","
         printf '\n  "%s": "sha256:%s"' "$rel" "$hash"
-    done < <(find "${CONTENT_DIR}" -name "*.cbor" -type f -print0 | sort -z)
+    done < <(find "${CONTENT_DIR}" \( -name "*.cbor" -o -name "conformance_dump_era.txt" \) -type f -print0 | sort -z)
     echo ""
     echo "}"
 } > "${WORK_DIR}/hashes.json"

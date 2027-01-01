@@ -44,12 +44,48 @@ use crate::upstream::ledger_rules_replay::imp_state::{
     IMP_EPOCH_LENGTH, IMP_MAX_LOVELACE_SUPPLY, IMP_SECURITY_PARAM, IMP_SLOT_LENGTH_MS,
     IMP_SYSTEM_START_MS,
 };
+use crate::upstream::ledger_rules_replay::replay::sha256_hex;
 use crate::upstream::ledger_rules_replay::vector::ImpVector;
 
 /// Tip hash the imported ledger starts at; the harness block's `prev_hash`.
 const TIP_HASH: [u8; 32] = [0xA0; 32];
 /// `sgNetworkMagic` of the ImpSpec genesis.
 const IMP_NETWORK_MAGIC: u64 = 123_456;
+
+/// The forecast horizon of a vector that has one, by the SHA-256 of its signal. The ImpSpec puts it
+/// into the `EpochInfo` of the `Globals` (`withForecastHorizon`, cardano-ledger 12.0.1
+/// `Dijkstra/ImpTest.hs` L834-858), which are not in the dump. Without it every slot has a time.
+///
+/// Both are ten slots after the current one, "rejects a Plutus tx whose upper bound is at the
+/// forecast horizon" (`UtxoSpec.hs` L802) and the same of a sub-transaction (`SubUtxoSpec.hs` L71).
+pub fn forecast_horizon(sig_sha256: &str) -> Option<u64> {
+    match sig_sha256 {
+        "25a3278b5d244a2a5b135bb30a0ad7010287b13987e8f03ec6d7066111604a12"
+        | "0e1e0dd80a213b82a64ff4a2b5c7902268682d12cc179d1c1145c62721c329f1" => Some(5_179_691),
+        _ => None,
+    }
+}
+
+/// `failure` with the text that the ImpSpec's `EpochInfo` gives for a slot past `horizon`, for
+/// ours. It is the message of a test, and a node's would be another one.
+fn with_the_text_of_the_spec(failure: Vec<u8>, slot: u64, horizon: u64) -> Vec<u8> {
+    let text = |text: String| {
+        let mut cbor = Vec::new();
+        let written = minicbor::Encoder::new(&mut cbor).str(&text).is_ok();
+        assert!(written, "a Vec takes every write");
+        cbor
+    };
+    let ours = text(format!(
+        "PastHorizon: slot {slot} is at or past the horizon {horizon}"
+    ));
+    let theirs = text(format!(
+        "Slot SlotNo {slot} is at or past the forecast horizon SlotNo {horizon}"
+    ));
+    match failure.strip_suffix(&ours[..]) {
+        Some(before) => [before, &theirs].concat(),
+        None => failure,
+    }
+}
 
 /// Build dugite's ledger state from a decoded ImpSpec state.
 ///
@@ -293,6 +329,8 @@ pub fn apply_ledger(mut state: LedgerState, vec: &ImpVector, env_slot: Option<u6
         }
     };
     let slot = env_slot.unwrap_or(0);
+    let horizon = forecast_horizon(&sha256_hex(&vec.sig_cbor));
+    state.slot_config.safe_zone_horizon_slot = horizon;
 
     let validator = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx = state.mempool_validation_context();
@@ -329,7 +367,14 @@ pub fn apply_ledger(mut state: LedgerState, vec: &ImpVector, env_slot: Option<u6
     };
     let (validator, failures) = match validator {
         Ok(Ok(())) => (ValidatorVerdict::default(), vec![]),
-        Ok(Err((verdict, Ok(failures)))) => (verdict, failures),
+        Ok(Err((verdict, Ok(failures)))) => match horizon {
+            None => (verdict, failures),
+            // Both intervals end at the horizon itself.
+            Some(end) => {
+                let as_told = |failure| with_the_text_of_the_spec(failure, end, end);
+                (verdict, failures.into_iter().map(as_told).collect())
+            }
+        },
         Ok(Err((_, Err(e)))) => return harness(format!("the encoded rejection: {e}")),
         Err(p) => return harness(format!("validator panicked: {}", panic_message(&p))),
     };

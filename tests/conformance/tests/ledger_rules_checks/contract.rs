@@ -8,7 +8,8 @@
 
 use dugite_conformance::upstream::ledger_rules_replay::expected::{
     decode_reject_check, entry_for, gate, issue_for, manifest_tag, pinned_counts,
-    DecodeRejectVector, Entry, Expected, Gate, DECODE_REJECT_VECTORS, ISSUE_TITLES,
+    DecodeRejectVector, Entry, Expected, Gate, DECODE_REJECT_VECTORS, DECODE_REJECT_VECTORS_12_0_1,
+    ISSUE_TITLES,
 };
 use dugite_conformance::upstream::ledger_rules_replay::replay::{
     decode_reject_observed, HaskellRule, Verdict,
@@ -407,7 +408,12 @@ fn another_signal_or_rule_verdict_under_a_listed_id_is_a_harness_error() {
 
 #[test]
 fn every_listed_vector_pins_a_full_signal_digest_and_both_classes_are_distinct() {
-    for v in DECODE_REJECT_VECTORS {
+    let of_12_0_1 = DECODE_REJECT_VECTORS_12_0_1;
+    for v in of_12_0_1 {
+        assert!(decode_reject_check(v.id, v.corpus_tag, &v.observed()).is_ok());
+        assert!(decode_reject_check(v.id, &exp(&[]).corpus_tag, &v.observed()).is_err());
+    }
+    for v in DECODE_REJECT_VECTORS.iter().chain(of_12_0_1) {
         assert_eq!(v.sig_sha256.len(), 64, "{}", v.id);
         assert!(
             v.sig_sha256

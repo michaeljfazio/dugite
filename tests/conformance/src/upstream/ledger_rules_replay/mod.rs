@@ -651,7 +651,12 @@ fn run_checks(dir: &Path, selection: Selection) {
                     Verdict::AgreedReject(_) => t.agreed_reject += 1,
                     // An unlisted (or unreviewed) decode rejection is a harness error.
                     Verdict::DecodeReject(o) => {
-                        let tag = expected::manifest_tag().unwrap_or_default();
+                        // Only the vectors of 12.0.1 are surveyed, which no manifest pins yet.
+                        let tag = if survey {
+                            expected::CORPUS_12_0_1.to_string()
+                        } else {
+                            expected::manifest_tag().unwrap_or_default()
+                        };
                         if expected::decode_reject_check(&id, &tag, o).is_ok() {
                             if o.starts_with("DECODE_REJECT_RULE_ACCEPTED") {
                                 t.decode_reject_rule_accepted += 1
