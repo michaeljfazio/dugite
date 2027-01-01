@@ -2003,12 +2003,7 @@ pub(super) fn run_phase1_rules(
             }
         }
     }
-    for input in body.collateral.iter() {
-        if utxo_set.lookup(input).is_none() {
-            missing_inputs.insert(input);
-        }
-    }
-    for input in body.reference_inputs.iter() {
+    for input in body.collateral.iter().chain(&body.reference_inputs) {
         if utxo_set.lookup(input).is_none() {
             missing_inputs.insert(input);
         }
@@ -2018,7 +2013,9 @@ pub(super) fn run_phase1_rules(
         let of_the_subs = super::dijkstra::inputs_of_sub_transactions(body);
         missing_inputs.extend(of_the_subs.filter(|input| utxo_set.lookup(input).is_none()));
     }
-    if !missing_inputs.is_empty() {
+    // A sub-transaction's are asked for with the top level's. SUBUTXO asks only for those it
+    // spends, in the UTxO the sub-transactions before it leave: `judge_sub_transactions`.
+    if !missing_inputs.is_empty() && !is_sub {
         errors.push(ValidationError::BadInputsUTxO(
             missing_inputs.into_iter().cloned().collect(),
         ));

@@ -9,8 +9,9 @@
 //! transaction ([`super::super::validate_level`], in the form of [`as_transaction`]) with these
 //! differences:
 //!
-//! - the outputs it names are looked up in the UTxO before the transaction: no level can spend or
-//!   read what another one creates (`Rules/SubUtxo.hs:215-262`);
+//! - the outputs it names are looked up in the UTxO before the transaction, and no level can spend
+//!   or read what another one creates (`Rules/Utxo.hs:369-375`, asked of every level at once). What
+//!   it spends must also be in the UTxO those before it leave (`Rules/SubUtxo.hs:247-248`);
 //! - accounts, certificates, votes and proposals are judged on the state that the ones before it
 //!   have left, as the top level's are on what all of them have left ([`after`]);
 //! - a script that any level provides serves it, and missing or unneeded scripts are the top
@@ -20,7 +21,7 @@
 //! - PlutusV1 to V3 cannot run in it at all (`TxInfo.hs:530-541`), and what runs, runs with the
 //!   scripts of the top level, once every level has passed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use dugite_primitives::credentials::Credential;
@@ -107,22 +108,22 @@ pub(in crate::validation) fn judge_sub_transactions(
 ) -> (ValidationContext, Vec<ValidationError>) {
     let mut state = original.clone();
     let mut failures = Vec::new();
-    let mut spent: HashSet<&TransactionInput> = HashSet::new();
+    let mut changes = UtxoChanges::default();
     let provided = Provided::by(tx, utxo);
     for sub in &tx.body.sub_transactions {
         let level = as_transaction(sub, tx.is_valid);
         let needed = script_hashes_needed(&level, utxo);
         let mut errors = Vec::new();
 
-        // `Rules/SubUtxo.hs:236-240`; that they are in the original UTxO is asked of every level.
-        let gone: Vec<String> = (sub.inputs.iter().filter(|input| spent.contains(input)))
-            .map(ToString::to_string)
-            .collect();
+        // `Rules/SubUtxo.hs:247-248`: what it spends has to be in the UTxO that those before have
+        // left. That everything is in the original UTxO is asked by the top level, for all of them.
+        let gone = changes.missing(&sub.inputs, utxo);
         if !gone.is_empty() {
-            errors.push(ValidationError::SubBadInputsUTxO { inputs: gone });
+            let inputs = gone.iter().map(ToString::to_string).collect();
+            errors.push(ValidationError::SubBadInputsUTxO { inputs });
         }
         if tx.is_valid {
-            spent.extend(&sub.inputs);
+            changes.apply(sub);
         }
 
         // Whatever `isValid` says, as every error of the translation.
@@ -184,17 +185,16 @@ pub(in crate::validation) fn inputs_of_sub_transactions(
     subs.flat_map(|sub| sub.inputs.iter().chain(&sub.reference_inputs))
 }
 
-/// The inputs the top level spends that are not in the UTxO the sub-transactions leave. Each takes
-/// out what it spends and then puts in its outputs (`updateUTxOAndInstantStake`,
-/// `Shelley/Rules/Utxo.hs` L618-633), unless the transaction is phase-2 invalid.
-pub(in crate::validation) fn inputs_gone_after_sub_transactions(
-    tx: &Transaction,
-    utxo: &dyn UtxoLookup,
-) -> Vec<TransactionInput> {
-    let mut changed: HashMap<TransactionInput, bool> = HashMap::new();
-    for sub in tx.body.sub_transactions.iter().filter(|_| tx.is_valid) {
-        changed.extend(sub.inputs.iter().map(|input| (input.clone(), false)));
-        changed.extend((0..sub.outputs.len() as u32).map(|index| {
+/// What sub-transactions have changed in the UTxO. Each takes out what it spends and then puts in
+/// its outputs (`updateUTxOAndInstantStake`, `Shelley/Rules/Utxo.hs` L618-633).
+#[derive(Default)]
+struct UtxoChanges(HashMap<TransactionInput, bool>);
+
+impl UtxoChanges {
+    fn apply(&mut self, sub: &SubTransaction) {
+        let spent = sub.inputs.iter().map(|input| (input.clone(), false));
+        self.0.extend(spent);
+        self.0.extend((0..sub.outputs.len() as u32).map(|index| {
             let transaction_id = sub.tx_id;
             let output = TransactionInput {
                 transaction_id,
@@ -203,12 +203,33 @@ pub(in crate::validation) fn inputs_gone_after_sub_transactions(
             (output, true)
         }));
     }
-    let is_there = |input: &&TransactionInput| match changed.get(input) {
-        Some(there) => *there,
-        None => utxo.lookup(input).is_some(),
-    };
-    let gone: BTreeSet<_> = tx.body.inputs.iter().filter(|i| !is_there(i)).collect();
-    gone.into_iter().cloned().collect()
+
+    /// Those of `inputs` that are not in `utxo` with these changes.
+    fn missing(
+        &self,
+        inputs: &[TransactionInput],
+        utxo: &dyn UtxoLookup,
+    ) -> BTreeSet<TransactionInput> {
+        let is_there = |input: &&TransactionInput| match self.0.get(input) {
+            Some(there) => *there,
+            None => utxo.lookup(input).is_some(),
+        };
+        inputs.iter().filter(|i| !is_there(i)).cloned().collect()
+    }
+}
+
+/// The inputs the top level spends that are not in the UTxO the sub-transactions leave, which is
+/// the original one if the transaction is phase-2 invalid.
+pub(in crate::validation) fn inputs_gone_after_sub_transactions(
+    tx: &Transaction,
+    utxo: &dyn UtxoLookup,
+) -> Vec<TransactionInput> {
+    let mut changes = UtxoChanges::default();
+    for sub in tx.body.sub_transactions.iter().filter(|_| tx.is_valid) {
+        changes.apply(sub);
+    }
+    let gone = changes.missing(&tx.body.inputs, utxo);
+    gone.into_iter().collect()
 }
 
 /// `ValueNotConservedInLegacyMode` (`Rules/Utxo.hs:401-410`): a top level that runs PlutusV1 to V3
