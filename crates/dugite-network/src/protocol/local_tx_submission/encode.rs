@@ -90,7 +90,7 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
         })
         .collect();
     if era_id == CONWAY_ERA_ID {
-        failures.sort_by_key(|failure| conway_report_rank(failure));
+        failures.sort_by_key(|failure| report_rank(failure, &UTXO_CHECK_ORDER));
     } else if era_id >= DIJKSTRA_ERA_ID {
         let ranked = failures.iter().zip(&errors).map(|(conway, err)| {
             let mut own = Vec::new();
@@ -102,7 +102,7 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
                     text
                 });
             }
-            (dijkstra_report_rank(conway), own)
+            (report_rank(conway, &DIJKSTRA_UTXO_CHECK_ORDER), own)
         });
         let mut ranked: Vec<_> = ranked.collect();
         ranked.sort_by_key(|(rank, _)| *rank);
@@ -122,75 +122,31 @@ const CONWAY_ERA_ID: u16 = 6;
 /// That of Dijkstra.
 const DIJKSTRA_ERA_ID: u16 = 7;
 
-/// `ConwayLedgerPredFailure` tags in the order Conway's MEMPOOL rule reports them: LEDGER's own
-/// checks, CERTS, GOV, UTXOW (`Conway/Rules/Ledger.hs:376-447`; the two withdrawal failures in
-/// `Shelley/Rules/Ledger.hs:372-374`), and last MEMPOOL's own failure (7). Our text fallback has
-/// tag 7 too, so it goes last as well.
-const LEDGER_REPORT_ORDER: [u8; 9] = [5, 6, 4, 8, 9, 2, 3, 1, 7];
+/// `ConwayLedgerPredFailure` tags in the order LEDGER checks them: its own checks, CERTS, GOV,
+/// UTXOW (`Conway/Rules/Ledger.hs` L384-462 of cardano-ledger 12.0.1, the two withdrawal failures in
+/// `Shelley/Rules/Ledger.hs` L370-388; `Dijkstra/Rules/Ledger.hs` L412-482 has the same order). Our
+/// text fallback has MEMPOOL's tag, 7, and goes last.
+const LEDGER_CHECK_ORDER: [u8; 9] = [5, 6, 4, 8, 9, 2, 3, 1, 7];
+
+/// `ConwayUtxowPredFailure` tags in the order `babbageUtxowTransition` checks them
+/// (`Babbage/Rules/Utxow.hs` L340-404), which Dijkstra's keeps.
+const UTXOW_CHECK_ORDER: [u8; 18] = [
+    4, 9, 3, 14, 11, 12, 15, 10, 1, 2, 5, 6, 7, 8, 16, 17, 13, 18,
+];
 
 /// `ConwayUtxoPredFailure` tags in the order UTXO checks them: `babbageUtxoValidation`
-/// (`Babbage/Rules/Utxo.hs:371-427`) with `feesOK` (L195-212) and `validateTotalCollateral`
-/// (L241-256) in place, then UTXOS (0).
-const UTXO_REPORT_ORDER: [u8; 23] = [
+/// (`Babbage/Rules/Utxo.hs` L345-427) with the collateral group of `validateTotalCollateral`
+/// (L223-243) in place, then UTXOS (0).
+const UTXO_CHECK_ORDER: [u8; 23] = [
     22, 2, 17, 4, // disjoint reference inputs, validity interval, forecast, no inputs
-    5, 13, 15, 12, 20, 19, // feesOK: the fee, then the collateral
+    5, 13, 15, 12, 20, 19, // the fee, then the collateral
     1, 6, // bad inputs, value not conserved
     9, 21, 11, 10, 7, 8, 16, // outputs, networks
     3, 14, 18, // tx size, execution units, too many collateral inputs
     0,
 ];
 
-/// `ConwayUtxowPredFailure` tags in the order `babbageUtxowTransition` checks them
-/// (`Babbage/Rules/Utxow.hs:364-404`). They are reported in REVERSE, see [`conway_report_rank`].
-const UTXOW_CHECK_ORDER: [u8; 18] = [
-    4, 9, 3, 14, 11, 12, 15, 10, 1, 2, 5, 6, 7, 8, 16, 17, 13, 18,
-];
-
-/// Where an encoded `ConwayLedgerPredFailure` stands in the list cardano-node sends.
-///
-/// small-steps puts each new failure at the FRONT of the rule's list, and a rule that calls
-/// another puts the callee's failures in front one by one, which turns them around
-/// (`Control/State/Transition/Extended.hs`, `runClause`, `Predicate` and `SubTrans`;
-/// cardano-ledger 8af7a3a915). Nothing turns the final list. Conway applies a submitted
-/// transaction with `@"MEMPOOL"` (`Conway.hs:55`), so the depth decides the direction:
-///
-/// - LEDGER (one call deep): in the order checked;
-/// - UTXOW (two): latest first;
-/// - UTXO (three): in the order checked. UTXOW calls UTXO last, so UTXO's failures come before
-///   UTXOW's own.
-///
-/// Failures with the same rank keep the order they came in; that includes everything inside
-/// CERTS and inside GOV. Eras before Conway are not ranked; Dijkstra has [`dijkstra_report_rank`].
-fn conway_report_rank(failure: &[u8]) -> (usize, usize) {
-    // Every level is `[tag, ..]`; only the UTXOW and UTXO levels are looked into.
-    let mut dec = minicbor::Decoder::new(failure);
-    let mut tag = || {
-        dec.array().ok()?;
-        dec.u8().ok()
-    };
-    let position = |order: &[u8], tag: Option<u8>| {
-        order
-            .iter()
-            .position(|t| Some(*t) == tag)
-            .unwrap_or(order.len())
-    };
-    let ledger = tag();
-    let within = if ledger != Some(1) {
-        0
-    } else {
-        match tag() {
-            Some(0) => position(&UTXO_REPORT_ORDER, tag()),
-            utxow => {
-                let checked = position(&UTXOW_CHECK_ORDER, utxow);
-                UTXO_REPORT_ORDER.len() + 1 + (UTXOW_CHECK_ORDER.len() - checked)
-            }
-        }
-    };
-    (position(&LEDGER_REPORT_ORDER, ledger), within)
-}
-
-/// `ConwayUtxoPredFailure` tags in the order Dijkstra's UTXO checks them (cardano-ledger 12.0.1
-/// `Dijkstra/Rules/Utxo.hs` L359-444): bad inputs come before the fee.
+/// The same in Dijkstra (`Dijkstra/Rules/Utxo.hs` L359-444): bad inputs come before the fee.
 const DIJKSTRA_UTXO_CHECK_ORDER: [u8; 23] = [
     22, 2, 17, 4, // disjoint reference inputs, validity interval, forecast, no inputs
     1, 5, 13, 15, 12, 20, 19, // bad inputs, the fee, the collateral
@@ -200,36 +156,48 @@ const DIJKSTRA_UTXO_CHECK_ORDER: [u8; 23] = [
     0,
 ];
 
-/// The same for a Dijkstra reply, of the failure in Conway's form. The small-steps of
-/// cardano-ledger 12.0.1 puts a new failure at the END of the list, a callee's as well
-/// (`Extended.hs` L722-738), so every rule reports in the order it checks: LEDGER as Conway's
-/// (`Dijkstra/Rules/Ledger.hs` L412-482), then UTXOW, which calls UTXO last.
-fn dijkstra_report_rank(conway: &[u8]) -> (usize, usize, usize) {
-    let mut dec = minicbor::Decoder::new(conway);
+/// Where a failure stands in the list that cardano-node sends, from its encoding as a
+/// `ConwayLedgerPredFailure` and the order in which the era's UTXO checks.
+///
+/// The small-steps of cardano-ledger 12.0.1 puts a new failure at the END of the list, a callee's
+/// as well (`Control/State/Transition/Extended.hs` L722-738), so every rule of every era reports in
+/// the order it checks, and UTXOW calls UTXO last. Up to 11.2 it put them in front, and the order
+/// depended on how deep the rule was called.
+///
+/// Conway's MEMPOOL has one failure that LEDGER's may follow, of the votes of unelected committee
+/// members, and tells it first (`Conway/Rules/Mempool.hs` L125-148). Failures with the same rank
+/// keep the order they came in; that includes everything inside CERTS and inside GOV. Eras before
+/// Conway are not ranked.
+fn report_rank(failure: &[u8], utxo_order: &[u8]) -> (usize, usize, usize) {
+    // Every level is `[tag, ..]`; only the UTXOW and UTXO levels are looked into.
+    let mut dec = minicbor::Decoder::new(failure);
     let mut tag = || {
         dec.array().ok()?;
         dec.u8().ok()
     };
+    // From 1: 0 is before all.
     let position = |order: &[u8], tag: Option<u8>| {
-        order
-            .iter()
-            .position(|t| Some(*t) == tag)
-            .unwrap_or(order.len())
+        let known = order.iter().position(|t| Some(*t) == tag);
+        known.unwrap_or(order.len()) + 1
     };
     let ledger = tag();
-    let rank = position(&LEDGER_REPORT_ORDER, ledger);
-    if ledger != Some(1) {
-        return (rank, 0, 0);
-    }
-    match tag() {
-        Some(0) => (
-            rank,
-            UTXOW_CHECK_ORDER.len() + 1,
-            position(&DIJKSTRA_UTXO_CHECK_ORDER, tag()),
-        ),
-        utxow => (rank, position(&UTXOW_CHECK_ORDER, utxow), 0),
+    let rank = position(&LEDGER_CHECK_ORDER, ledger);
+    match ledger {
+        Some(1) => match tag() {
+            Some(0) => (
+                rank,
+                UTXOW_CHECK_ORDER.len() + 2,
+                position(utxo_order, tag()),
+            ),
+            utxow => (rank, position(&UTXOW_CHECK_ORDER, utxow), 0),
+        },
+        Some(7) if dec.str().is_ok_and(|t| t.starts_with(UNELECTED_VOTERS)) => (0, 0, 0),
+        _ => (rank, 0, 0),
     }
 }
+
+/// How the text of MEMPOOL's failure begins that is told beside those of LEDGER.
+const UNELECTED_VOTERS: &str = "Unelected committee members";
 
 /// Flatten a `TxValidationError` into a list of individual errors.
 /// The `Multiple` variant is recursively expanded.
@@ -3399,7 +3367,7 @@ mod tests {
         .to_vec();
         let mut sorted = told.clone();
         sorted.reverse();
-        sorted.sort_by_key(|failure| dijkstra_report_rank(failure));
+        sorted.sort_by_key(|failure| report_rank(failure, &DIJKSTRA_UTXO_CHECK_ORDER));
         assert_eq!(sorted, told);
     }
 
@@ -4586,13 +4554,21 @@ mod tests {
     }
 
     /// A transaction that fails many rules at once is refused with the failures in the order of
-    /// Conway's rules: LEDGER's own, then UTXO's (the collateral group straight after the fee
-    /// and before the bad inputs), then UTXOW's own with the last check first, then MEMPOOL's.
-    /// The expected order is read from the Haskell rules, not captured from a node.
+    /// Conway's rules, as cardano-node 12.0.1 has it: MEMPOOL's for unelected voters, LEDGER's own,
+    /// UTXOW's, then UTXO's (the collateral group straight after the fee and before the bad
+    /// inputs). Our text for a failure without a form goes last. The expected order is read from
+    /// the Haskell rules, not captured from a node.
     #[test]
     fn a_conway_refusal_lists_its_failures_in_cardano_nodes_order() {
         let hash = |b: u8| hex::encode([b; 28]);
         let expected = [
+            (
+                TxValidationError::ConwayMempoolFailure {
+                    text: "Unelected committee members are not allowed to cast votes: []"
+                        .to_string(),
+                },
+                (7, None, None),
+            ),
             (
                 TxValidationError::TreasuryValueMismatch {
                     supplied: 1,
@@ -4613,6 +4589,31 @@ mod tests {
                 },
                 (4, None, None),
             ),
+            (
+                TxValidationError::NativeScriptFailed {
+                    script_hashes: vec![hash(4)],
+                },
+                (1, Some(4), None),
+            ),
+            (
+                TxValidationError::ExtraneousScriptWitnessesUTXOW {
+                    script_hashes: vec![hash(3)],
+                },
+                (1, Some(9), None),
+            ),
+            (
+                TxValidationError::ExtraRedeemersUTXOW {
+                    purposes: vec![(0, 0)],
+                },
+                (1, Some(15), None),
+            ),
+            (
+                TxValidationError::MissingVKeyWitnessesUTXOW {
+                    key_hashes: vec![hash(2)],
+                },
+                (1, Some(2), None),
+            ),
+            (TxValidationError::InvalidMetadataUTXOW, (1, Some(8), None)),
             (
                 TxValidationError::OutsideValidityInterval {
                     invalid_before: None,
@@ -4678,31 +4679,6 @@ mod tests {
             (
                 TxValidationError::TooManyCollateralInputs { max: 3, actual: 4 },
                 (1, Some(0), Some(18)),
-            ),
-            (TxValidationError::InvalidMetadataUTXOW, (1, Some(8), None)),
-            (
-                TxValidationError::MissingVKeyWitnessesUTXOW {
-                    key_hashes: vec![hash(2)],
-                },
-                (1, Some(2), None),
-            ),
-            (
-                TxValidationError::ExtraRedeemersUTXOW {
-                    purposes: vec![(0, 0)],
-                },
-                (1, Some(15), None),
-            ),
-            (
-                TxValidationError::ExtraneousScriptWitnessesUTXOW {
-                    script_hashes: vec![hash(3)],
-                },
-                (1, Some(9), None),
-            ),
-            (
-                TxValidationError::NativeScriptFailed {
-                    script_hashes: vec![hash(4)],
-                },
-                (1, Some(4), None),
             ),
             (
                 TxValidationError::ConwayMempoolFailure {

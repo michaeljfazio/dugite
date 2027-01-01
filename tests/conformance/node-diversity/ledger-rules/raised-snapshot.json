@@ -961,8 +961,8 @@
     "ConwayUtxowFailure/NotAllowedSupplementalDatums [1, 12] -> NotAllowedSupplementalDatums"
   ],
   "00322": [
-    "ConwayUtxowFailure/MissingRedeemers [1, 10] -> MissingRedeemers",
-    "ConwayUtxowFailure/ExtraRedeemers [1, 15] -> ExtraRedeemers"
+    "ConwayUtxowFailure/ExtraRedeemers [1, 15] -> ExtraRedeemers",
+    "ConwayUtxowFailure/MissingRedeemers [1, 10] -> MissingRedeemers"
   ],
   "00323": [
     "ConwayUtxowFailure/UnspendableUTxONoDatumHash [1, 14] -> UnspendableUTxONoDatumHash"
