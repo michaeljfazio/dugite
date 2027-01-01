@@ -1072,6 +1072,11 @@ pub enum TxValidationError {
     // condition this variant represented can no longer arise; deleting the
     // variant makes that structural rather than merely undertested.
     NoInputs,
+    /// `OutsideForecast` (Conway UTXO tag 17, where it never happens; Dijkstra 16): the end of the
+    /// validity interval.
+    OutsideForecast {
+        slot: u64,
+    },
     /// Haskell `BadInputsUTxO (NonEmptySet TxIn)`: ONE failure holding every
     /// missing input of `spend ∪ collateral ∪ reference` as `"<txid hex>#<ix>"`.
     /// The encoder sorts and deduplicates, so wire order never depends on the

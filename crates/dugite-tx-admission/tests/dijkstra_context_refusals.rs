@@ -52,6 +52,26 @@ fn a_context_error_is_told_as_cardano_node_tells_it() {
     }
 }
 
+/// The end of the interval is a slot whose time is not known: `OutsideForecast` (UTXO tag 16,
+/// cardano-ledger 12.0.1 `Dijkstra/Rules/Utxo.hs` L364) is told before the scripts' own failure
+/// (tag 0), whichever our ledger finds first.
+#[test]
+fn an_end_past_the_forecast_is_told_before_the_collection_error() {
+    let (tx, _) = refused("v3 direct deposits");
+    let slot = 5_179_691;
+    let past = K::TimeTranslationPastHorizon {
+        slot,
+        horizon: slot,
+    };
+    let errors = [VE::Phase2ContextError(past), VE::OutsideForecast { slot }];
+    let reply = reply(&tx, errors.into());
+    let forecast = "82018201820082101a004f092b";
+    let collected = "820182018200820082018182";
+    let list = reply.strip_prefix("81820782").unwrap();
+    let after = list.strip_prefix(forecast).expect("OutsideForecast");
+    assert!(after.starts_with(collected), "{reply}");
+}
+
 /// Several failures: their order, and the pair of integrity hashes, the declared one first, with the
 /// bytes that the other one is the hash of.
 #[test]

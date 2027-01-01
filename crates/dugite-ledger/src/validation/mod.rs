@@ -1356,6 +1356,16 @@ pub enum ValidationError {
     /// Rejects whatever `is_valid` says, exactly like [`Self::Phase2CollectError`].
     #[error("Phase-2 collection error (UtxosFailure CollectErrors): {0}")]
     Phase2ContextError(dugite_uplc::phase_two::ContextError),
+    /// Dijkstra's `OutsideForecast`: this level of the transaction has redeemers itself, and the end
+    /// of its own validity interval is a slot whose time is not known yet. Neither the redeemers nor
+    /// the interval of another level count (`Dijkstra/Rules/Utxo.hs` L309-322 and L364,
+    /// `SubUtxo.hs` L239, cardano-ledger 12.0.1).
+    ///
+    /// Alonzo's rule, which Conway has as well, extends the last epoch known without end and so
+    /// never fails (`unsafeLinearExtendEpochInfo`, `Alonzo/Rules/Utxo.hs` L368-386). Dijkstra's has
+    /// no extension.
+    #[error("OutsideForecast: the time of slot {slot}, the end of the validity interval, is not known yet")]
+    OutsideForecast { slot: u64 },
     /// The typed `CollectErrors [NoCostModel lang]`: AT MOST ONE entry, for the
     /// first failing purpose in ledger purpose order, when that purpose has a
     /// redeemer and its language has no cost model in the protocol parameters
@@ -3061,6 +3071,7 @@ impl ValidationError {
             | Self::Phase2ByronTxOutInContext(..)
             | Self::Phase2ContextError(..)
             | Self::Phase2NoCostModel { .. }
+            | Self::OutsideForecast { .. }
             | Self::Phase2EvalPanic(..)
             | Self::MissingSpendRedeemer { .. }
             | Self::MissingRedeemer { .. }
@@ -5952,6 +5963,14 @@ fn validate_transaction_with_pools_impl(
                     }
                 }
             }
+        }
+    }
+
+    // Only now: they are failures of phase 1, and ones that leave the scripts to be collected, so
+    // those of a sub-transaction are not raised with the rest of its own.
+    if tx.era >= dugite_primitives::era::Era::Dijkstra && !is_sub {
+        if let Some(horizon) = slot_config.and_then(|slots| slots.safe_zone_horizon_slot) {
+            errors.extend(dijkstra::outside_forecast(tx, horizon));
         }
     }
 

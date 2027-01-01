@@ -353,6 +353,7 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
     use dugite_ledger::ValidationError;
     match error {
         ValidationError::NoInputs => "NoInputs".to_string(),
+        ValidationError::OutsideForecast { .. } => "OutsideForecast".to_string(),
         ValidationError::BadInputsUTxO(_) => "BadInputsUTxO".to_string(),
         ValidationError::ValueNotConserved { .. } => "ValueNotConserved".to_string(),
         ValidationError::FeeTooSmall { .. } => "FeeTooSmall".to_string(),

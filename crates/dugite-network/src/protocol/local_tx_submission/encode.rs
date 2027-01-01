@@ -284,6 +284,11 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
 
+        // `Sum OutsideForecast 17 !> To a` (cardano-ledger 12.0.1 `Conway/Rules/Utxo.hs` L344).
+        TxValidationError::OutsideForecast { slot } => encode_utxo_failure(enc, 17, |enc| {
+            enc.u64(*slot).expect("infallible");
+        }),
+
         // Tag 2: OutsideValidityIntervalUTxO — [validity_interval, current_slot]
         // (`Conway/Rules/Utxo.hs` L328; the interval is `array(2)` of two `StrictMaybe`s,
         // `Allegra/Scripts.hs` L155-159, cardano-ledger 8af7a3a915).
