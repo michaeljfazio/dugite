@@ -49,6 +49,10 @@ tokio::task_local! {
 /// large ledger), so it is rare. What the replay computes does not depend on it.
 const REPLAY_SNAPSHOT_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// The longest startup replay, in blocks, that keeps the address index and the stake
+/// as it goes ([`Node::replay_keeps_index`]). A usual start replays a few thousand.
+const REPLAY_WITH_INDEX: u64 = 50_000;
+
 /// The snapshots the startup replay saves on its way ([`REPLAY_SNAPSHOT_EVERY`]).
 struct ReplaySnapshots {
     every: std::time::Duration,
@@ -1559,6 +1563,23 @@ impl Node {
         self.replay_from_lsm(db_tip, shutdown_rx).await
     }
 
+    /// Whether the replay up to `db_tip` keeps the address index, the count of the
+    /// UTxO set and the stake up to date block by block, as the node does at the tip.
+    ///
+    /// `Node::new` has read the whole UTxO set: the index and the count are made from
+    /// it, and a stake that is not that of its outputs ends the start. So nothing in
+    /// them is left to correct, and the next start compares the stake again. A long
+    /// replay, above all one from genesis, goes without the index, which costs more
+    /// memory and time than reading the set once more at the end.
+    ///
+    /// Nor does a set in memory keep it: its index has a list for each address, which
+    /// every output spent is searched for in. Reading that set again costs little.
+    pub(super) async fn replay_keeps_index(&self, db_tip: &dugite_primitives::block::Tip) -> bool {
+        let ls = self.ledger_state.read().await;
+        let blocks = db_tip.block_number.0.saturating_sub(ls.tip.block_number.0);
+        ls.utxo.utxo_set.has_store() && ls.tip.point != Point::Origin && blocks <= REPLAY_WITH_INDEX
+    }
+
     /// Fast replay: read blocks sequentially from chunk files.
     ///
     /// Runs in a blocking thread since chunk file I/O and ledger application
@@ -1597,15 +1618,9 @@ impl Node {
         let bel = self.byron_epoch_length;
         let metrics = self.metrics.clone();
 
-        let chaindb_tip_slot = self
-            .chain_db
-            .read()
-            .await
-            .get_tip()
-            .point
-            .slot()
-            .map(|s| s.0)
-            .unwrap_or(0);
+        let chaindb_tip = self.chain_db.read().await.get_tip();
+        let chaindb_tip_slot = chaindb_tip.point.slot().map(|s| s.0).unwrap_or(0);
+        let keeps_index = self.replay_keeps_index(&chaindb_tip).await;
         #[cfg(test)]
         let step = REPLAY_STEP_FOR_TEST.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
@@ -1625,13 +1640,9 @@ impl Node {
                 (start_at, ls.tip.point.slot().map(|s| s.0).unwrap_or(0))
             };
 
-            // Disable address index and full stake rebuild during replay.
-            // Address index is never queried during replay, and the O(n)
-            // retain per remove is expensive. Both are rebuilt at the end.
-            // Incremental stake tracking is correct during sequential replay.
             {
                 let mut ls = ledger_state.blocking_write();
-                ls.utxo.utxo_set.set_indexing_enabled(false);
+                ls.utxo.utxo_set.set_indexing_enabled(keeps_index);
             }
 
             let mut stored_before = crate::mithril::StoredBefore::default();
@@ -1822,6 +1833,11 @@ impl Node {
                 if counts.applied == 0 {
                     return (result, counts);
                 }
+            } else if keeps_index {
+                // Index, count and stake followed every block, as they do at the tip.
+                let mut ls = ledger_state.blocking_write();
+                ls.recompute_snapshot_pool_stakes();
+                metrics.record_progress();
             } else {
                 // Re-enable address indexing and rebuild the index
                 let mut ls = ledger_state.blocking_write();
@@ -1943,6 +1959,7 @@ impl Node {
         shutdown_rx: watch::Receiver<bool>,
     ) -> bool {
         let start = std::time::Instant::now();
+        let keeps_index = self.replay_keeps_index(&db_tip).await;
         let mut replayed = 0u64;
         let mut last_log = std::time::Instant::now();
 
@@ -1957,7 +1974,7 @@ impl Node {
         // ImmutableDB and VolatileDB and so works correctly at all times.
         let (start_slot, end_slot, goes_on) = {
             let mut ls = self.ledger_state.write().await;
-            ls.utxo.utxo_set.set_indexing_enabled(false);
+            ls.utxo.utxo_set.set_indexing_enabled(keeps_index);
             let start = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
             let end = db_tip.point.slot().map(|s| s.0).unwrap_or(0);
             let goes_on = chain_goes_on_after(&ls.tip.point, &db_tip.point);
@@ -2153,7 +2170,9 @@ impl Node {
                             {
                                 let mut ls = self.ledger_state.write().await;
                                 tokio::task::block_in_place(|| {
-                                    ls.rebuild_stake_distribution();
+                                    if !keeps_index {
+                                        ls.rebuild_stake_distribution();
+                                    }
                                     ls.recompute_snapshot_pool_stakes();
                                 });
                                 self.header_shadow.publish_recomputed(&ls);
@@ -2464,12 +2483,16 @@ impl Node {
         {
             let mut ls = self.ledger_state.write().await;
             ls.utxo.utxo_set.set_indexing_enabled(true);
-            // Rebuild stake distribution from the full UTxO set to correct any
-            // residual state from the pre-replay snapshot. After this single
-            // rebuild, incremental tracking is accurate. With the volatile
-            // window kept, it was done at the window's anchor instead: doing
-            // it again here would change the tip state without a delta.
-            if keep_volatile_window {
+            // A long replay went without the index, so it is rebuilt here, and the
+            // stake with it. With the volatile window kept, the stake was rebuilt at
+            // the window's anchor instead: doing it again here would change the tip
+            // state without a delta.
+            if keeps_index {
+                if !keep_volatile_window {
+                    ls.recompute_snapshot_pool_stakes();
+                    self.header_shadow.publish_recomputed(&ls);
+                }
+            } else if keep_volatile_window {
                 ls.utxo.utxo_set.rebuild_address_index();
             } else {
                 ls.rebuild_address_index_and_stake();

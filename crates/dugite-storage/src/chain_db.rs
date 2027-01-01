@@ -623,7 +623,9 @@ impl ChainDB {
         let immutable_dir = db_path.join("immutable");
         std::fs::create_dir_all(&immutable_dir)?;
 
+        let mut steps = crate::progress::Steps::begin();
         let finals = Finals::open(db_path, chunk_size)?;
+        steps.done("open of the list of final blocks");
         let immutable = ImmutableDB::open_for_writing_checked(
             &immutable_dir,
             config,
@@ -632,6 +634,7 @@ impl ChainDB {
             body_check,
             Some(&|point| finals.holds(point)),
         )?;
+        steps.done("open of the ImmutableDB");
 
         let immutable_tip = if immutable.total_blocks() > 0 {
             Some((
@@ -671,6 +674,7 @@ impl ChainDB {
             path: volatile_dir.display().to_string(),
             source,
         })?;
+        steps.done("open of the VolatileDB");
         let stop = immutable.stop_state();
         volatile.share_stop(stop.clone());
 

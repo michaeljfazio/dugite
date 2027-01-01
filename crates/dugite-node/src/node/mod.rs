@@ -2598,6 +2598,7 @@ impl Node {
         );
         // First of all: what is there may be the blocks of one chain, or a part of them, and the
         // ledger of another.
+        let mut steps = dugite_storage::progress::Steps::begin();
         crate::mithril::refuse_unfinished_import(&args.database_path)?;
         let is_our_network = dugite_storage::chain_db::check_network(
             &args.database_path,
@@ -2605,6 +2606,7 @@ impl Node {
             &genesis_start,
             chunk_size,
         )?;
+        steps.done("check of the network of the database");
         // Before the open for this too, and long before a snapshot is set aside or the UTxO
         // store is wiped for a replay whose first block the ledger would refuse.
         start_era::check_stored_chain(
@@ -2614,6 +2616,7 @@ impl Node {
             shelley_genesis_hash,
             shelley_transition_epoch,
         )?;
+        steps.done("check of the eras of the stored chain");
         let mut opened_chain_db = ChainDB::open_with_genesis(
             &args.database_path,
             &args.storage_config.immutable,
@@ -2622,7 +2625,7 @@ impl Node {
             &genesis_start,
             stored_body_bound_to_header,
         )?;
-        dugite_storage::progress::mark();
+        steps.done("open of the block database, in all,");
 
         // LoE/GDD master switch (LowLevelGenesisOptions.EnableLoEAndGDD,
         // default true). Genesis mode normally runs LoE (Limit on Eagerness)
@@ -3090,6 +3093,7 @@ impl Node {
             dugite_storage::UtxoBackend::Lsm
         );
         let store_dir = args.database_path.join("utxo-store");
+        steps.done("genesis files and imported ledger state");
         // Without this list a start would begin at genesis and wipe the store.
         if let Err(e) = start_point::list_ledger_snapshots(&args.database_path) {
             let e = dugite_ledger::state::UnreadableStoreSnapshot::new(&args.database_path, &e);
@@ -3324,6 +3328,7 @@ impl Node {
             );
         };
         let ledger_halt = watch::channel(None).0;
+        steps.done("search for the snapshot to start from");
         let mut started: Option<LedgerState> = None;
         let mut not_loaded_for = |c: &start_point::Candidate, reason: &'static str, damage| {
             passed_over.push(start_point::PassedOver {
@@ -3429,6 +3434,7 @@ impl Node {
             start_point::settle_damaged(&args.database_path, &passed_over, Some(start_slot))
                 .map_err(|e| Self::unreadable_store_snapshot_error(&e, true))?;
         }
+        steps.done("load of the ledger snapshot");
         let started_from = started
             .as_ref()
             .and_then(|state| state.tip.point.slot())
@@ -3718,7 +3724,7 @@ impl Node {
                     _ => {}
                 }
             }
-            dugite_storage::progress::mark();
+            steps.done("open of the UTxO store");
             match opened {
                 Ok(mut store) => {
                     // Before anything uses it: attaching, restoring and
@@ -3744,7 +3750,7 @@ impl Node {
                     // stake rebuild below, the replay).
                     dugite_storage::progress::mark();
                     stake_rebuilt = attach_utxo_store_at_open(&mut ledger, store)?;
-                    dugite_storage::progress::mark();
+                    steps.done("read of the UTxO set");
                 }
                 Err(e) => {
                     // An LSM-mode ledger snapshot carries no UTxOs: they are
@@ -3842,7 +3848,7 @@ impl Node {
                 "Snapshot state before recompute",
             );
             ledger.recompute_snapshot_pool_stakes();
-            dugite_storage::progress::mark();
+            steps.done("pool stakes of the epoch snapshots");
         }
 
         if let Some(store) = &endorser_blocks {

@@ -1231,9 +1231,13 @@ where
 /// whose slots lie between `chunk_first_slot(i-1)` and `start_after_slot`.
 ///
 /// When `start_after_slot == 0` (full replay from genesis) or the chunk list is
-/// empty, returns 0 without probing. A `None` result from `chunk_first_slot`
-/// (missing / corrupt) is treated as "include this and earlier chunks" to
-/// avoid silently dropping blocks.
+/// empty, returns 0 without probing.
+///
+/// A chunk without a first slot (`None`: empty, missing, corrupt) says nothing about
+/// where the target is, so the next chunk that has one answers for it. An epoch or
+/// more without blocks leaves empty chunks, and taking one for a chunk after the
+/// target began the replay far too early. With none up to the end of the range, the
+/// search goes on before it, so that no block is left out.
 fn find_replay_start_chunk_idx<F>(
     chunk_numbers: &[u64],
     start_after_slot: u64,
@@ -1250,8 +1254,18 @@ where
     let mut hi = chunk_numbers.len();
     while lo < hi {
         let mid = (lo + hi) / 2;
-        match chunk_first_slot(chunk_numbers[mid])? {
-            Some(slot) if slot <= start_after_slot => lo = mid + 1,
+        let mut probe = mid;
+        let slot = loop {
+            if probe == hi {
+                break None;
+            }
+            match chunk_first_slot(chunk_numbers[probe])? {
+                None => probe += 1,
+                slot => break slot,
+            }
+        };
+        match slot {
+            Some(slot) if slot <= start_after_slot => lo = probe + 1,
             _ => hi = mid,
         }
     }
@@ -2345,8 +2359,25 @@ mod tests {
             Ok(if chunk_num == 3 { Some(300) } else { None })
         };
         let idx = find_replay_start_chunk_idx(&chunk_nums, 100, lookup).unwrap();
-        // All None responses push hi down; lo never advances → lo=0; step back → 0.
+        // Chunk 3 is the first known one, and after the target: from the start.
         assert_eq!(idx, 0);
+    }
+
+    /// Against a walk over all chunks: whichever chunks are empty, the search gives the
+    /// last chunk that begins at or before the target, and so leaves no block out.
+    #[test]
+    fn the_search_for_the_first_chunk_passes_empty_chunks() {
+        let numbers: Vec<u64> = (0..9).collect();
+        for empty in 0u32..1 << 9 {
+            let first = |n: u64| (empty & (1 << n) == 0).then_some(n * 100);
+            for target in (50..1000).step_by(50) {
+                let want = numbers
+                    .iter()
+                    .rposition(|&n| first(n).is_some_and(|s| s <= target));
+                let got = find_replay_start_chunk_idx(&numbers, target, |n| Ok(first(n))).unwrap();
+                assert_eq!(got, want.unwrap_or(0), "empty {empty:b}, target {target}");
+            }
+        }
     }
 
     #[test]
