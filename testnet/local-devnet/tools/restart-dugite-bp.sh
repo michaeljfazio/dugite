@@ -37,6 +37,8 @@ fi
 rm -f "$LD_DUGITE_BP_SOCK" "$LD_STATE/dugite-bp.pid"
 
 log_info "Relaunching dugite-bp (port $LD_DUGITE_BP_PORT, metrics $LD_DUGITE_BP_METRICS_PORT)"
+DBP_VOTE_ARGS=()
+[ ! -f "$LD_KEYS/pool1/bls.skey" ] || DBP_VOTE_ARGS=(--shelley-bls-key "$LD_KEYS/pool1/bls.skey")
 caffeinate_if_macos "$DUGITE_BIN" run \
     --config        "$LD_CONFIG/dugite-bp.config.json" \
     --topology      "$LD_CONFIG/dugite-bp.topology.json" \
@@ -50,6 +52,7 @@ caffeinate_if_macos "$DUGITE_BIN" run \
     --shelley-kes-key                 "$LD_KEYS/pool1/kes.skey" \
     --shelley-vrf-key                 "$LD_KEYS/pool1/vrf.skey" \
     --shelley-operational-certificate "$LD_KEYS/pool1/opcert.cert" \
+    "${DBP_VOTE_ARGS[@]+"${DBP_VOTE_ARGS[@]}"}" \
     >> "$LD_LOGS/dugite-bp.log" 2>&1 &
 
 write_node_pidfile "$LD_STATE/dugite-bp.db" "$LD_STATE/dugite-bp.pid" \

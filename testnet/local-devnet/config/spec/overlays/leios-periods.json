@@ -1,0 +1,6 @@
+{
+  "_comment": "Dijkstra genesis overlay for endorser-round.sh: periods in milliseconds. Those of preview (1000, 4000, 7000) let a block certify 12 s or more after the block before it, which a devnet block rarely is.",
+  "leiosAnnouncementPeriodLength": 1000,
+  "leiosVotePeriodLength": 2000,
+  "leiosDiffusionPeriodLength": 1000
+}

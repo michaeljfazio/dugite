@@ -3,7 +3,11 @@
 # fresh devnet, one after the other, without anything to type in between.
 #
 #   ./core-rounds.sh                 1 1p 2 3
+#                                    inside Dijkstra: 1 1p 2 endorser 3
 #   ./core-rounds.sh 1 3             only these, in this order; 3 always has to be the last
+#
+# `endorser` is endorser-round.sh: endorser blocks and certificates of both sides. It is no round
+# of the skill, and only Dijkstra has it.
 #
 # LD_START_PV (setup.sh) chooses the protocol version: 11 by default, 12 for rounds inside
 # Dijkstra, which also need DUGITE_BIN / DUGITE_CLI built with protocol version 12.
@@ -14,6 +18,7 @@
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+. ./lib/metrics.sh
 require_oracle
 export DUGITE_BIN DUGITE_CLI="${DUGITE_CLI:-$LD_REPO_ROOT/target/release/dugite-cli}"
 
@@ -134,6 +139,7 @@ round_1() {
     step rpc             ./rpc/run.sh "$EVD"
     # Before chaos: a restarted node starts its counters again.
     step metric-audit    "$SK/metric-audit.sh" --verbose
+    step forge-checks    forge_checks_on_time "$LD_DUGITE_BP_METRICS_PORT"
     step chaos           ./chaos/run.sh "$EVD"
     step soak            soak_watched 120
     step verify          ./verify.sh "$EVD"
@@ -154,7 +160,6 @@ round_1p() {
 # Treasury and reserves, as integers, at one moment on both nodes.
 pots_equal() {
     local i d_t d_r h h_t h_r
-    . ./lib/metrics.sh
     for i in 1 2 3 4 5; do
         d_t=$(metric_counter "$LD_DUGITE_BP_METRICS_PORT" dugite_treasury_lovelace)
         d_r=$(metric_counter "$LD_DUGITE_BP_METRICS_PORT" dugite_reserves_lovelace)
@@ -190,6 +195,8 @@ payments_ok() {
     [ "$paid" -ge 20 ] && [ "$others" -eq 0 ]
 }
 
+# 600-slot epochs and 1800 s: with 400 the window in which the parameter update is only
+# "potential" is too short for the futurePParams sampler (epoch-long.json explains it).
 round_2() {
     local payments gov fpp rsp epoch
     export LD_EPOCH_LENGTH=600
@@ -208,6 +215,7 @@ round_2() {
     epoch=$(cardano-cli query tip --testnet-magic "$LD_MAGIC" --socket-path "$LD_DUGITE_BP_SOCK" | jq -r '.epoch // 0')
     step epoch-2-reached test "$epoch" -ge 2
     step pots            pots_equal
+    step forge-checks    forge_checks_on_time "$LD_DUGITE_BP_METRICS_PORT"
     step verify          ./verify.sh "$EVD"
     step analyze         analyze
     end_round
@@ -233,9 +241,20 @@ round_3() {
     end_round
 }
 
-[ $# -gt 0 ] || set -- 1 1p 2 3
+# It makes its own devnet and evidence directory.
+round_endorser() {
+    log_info "=== round endorser"
+    ./endorser-round.sh || { FAILED=$((FAILED + 1)); log_error "endorser: exit 1"; }
+}
+
+if [ $# -eq 0 ]; then
+    set -- 1 1p 2 3
+    [ "${LD_START_PV:-11}" != 12 ] || set -- 1 1p 2 endorser 3
+fi
 for r in "$@"; do
-    case "$r" in 1|1p|2|3) ;; *) die "unknown round '$r' (1, 1p, 2 or 3)" ;; esac
+    case "$r" in 1|1p|2|3) ;;
+        endorser) [ "${LD_START_PV:-11}" = 12 ] || die "the endorser round needs LD_START_PV=12" ;;
+        *) die "unknown round '$r' (1, 1p, 2, 3 or endorser)" ;; esac
 done
 for r in "$@"; do "round_$r"; done
 if [ "$FAILED" -eq 0 ]; then log_info "core rounds: all steps passed"; else log_error "core rounds: $FAILED step(s) failed"; exit 1; fi
