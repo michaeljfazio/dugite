@@ -205,8 +205,15 @@ async fn each_part_of_an_endorser_block_is_offered_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vote_is_judged_and_passed_on() {
-    let (h, net) = net(100).await;
-    let (header, point, announcing) = announcement(&h, 90, Announced::Payments).await;
+    // The genesis of each harness has another time, and so another schedule. The pool has to lead a
+    // slot that began 4 to 12 s ago: only then is it the time of its votes.
+    let (net, (header, point, announcing), _h) = loop {
+        let (h, net) = net(100).await;
+        let announced = announcement(&h, 88, Announced::Payments).await;
+        if announced.1.slot.0 <= 96 {
+            break (net, announced, h);
+        }
+    };
     let vote = |seat, signed: Hash32| LeiosVote {
         announcing_block: announcing,
         seat,
