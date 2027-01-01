@@ -1712,6 +1712,7 @@ pub(super) fn run_phase1_rules(
                     errors.push(ValidationError::PoolRetirementTooEarly {
                         retirement_epoch: *retirement_epoch,
                         current_epoch: epoch,
+                        max_epoch,
                     });
                 }
             }
@@ -7828,9 +7829,10 @@ mod tests {
         .err()
         .unwrap_or_default();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::PoolRetirementTooEarly { .. })),
+            errors.iter().any(
+                |e| matches!(e, ValidationError::PoolRetirementTooEarly { max_epoch, .. }
+                    if *max_epoch == 100 + params.e_max)
+            ),
             "retirement_epoch == current_epoch must produce PoolRetirementTooEarly, got {errors:?}"
         );
     }

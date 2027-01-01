@@ -1454,13 +1454,14 @@ pub fn convert_validation_error(
         VE::PoolRetirementTooEarly {
             retirement_epoch,
             current_epoch,
+            max_epoch,
         } => TxValidationError::StakePoolRetirementWrongEpochPOOL {
-            // Upstream folds "too early" and "too late" into ONE constructor
-            // carrying both bounds; the early case violates the `RelGT` bound,
-            // so `lt_expected` is reported as the retirement epoch itself.
+            // Upstream folds "too early" and "too late" into ONE constructor carrying both
+            // bounds, the current epoch and `limitEpoch`, eMax epochs later, whichever is broken
+            // (cardano-ledger 12.0.1 `Shelley/Rules/Pool.hs` L300-312).
             gt_expected: current_epoch,
             lt_supplied: retirement_epoch,
-            lt_expected: retirement_epoch,
+            lt_expected: max_epoch,
         },
         VE::WrongNetworkPool {
             expected,
@@ -3475,6 +3476,26 @@ mod tests {
         }
     }
 
+    /// The one failure for a retirement too early or too late names the current epoch and the last
+    /// one allowed (`Shelley/Rules/Pool.hs` L300-312 of cardano-ledger 12.0.1). The bytes are
+    /// those of cardano-node 12.0.1 for epoch 1199 and an eMax of 18.
+    #[test]
+    fn a_retirement_too_early_names_the_last_epoch_allowed() {
+        use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
+        let error = convert_validation_error(VE::PoolRetirementTooEarly {
+            retirement_epoch: 1199,
+            current_epoch: 1199,
+            max_epoch: 1217,
+        });
+        let reply = |era| hex::encode(encode_apply_tx_err(&error, era));
+        assert!(
+            reply(7).ends_with("8301821904af1904af821904af1904c1"),
+            "{}",
+            reply(7)
+        );
+        assert!(reply(6).ends_with("84011904af1904af1904c1"), "{}", reply(6));
+    }
+
     /// #979 acceptance criterion 4 — the PV inversion.
     ///
     /// `hardforkConwayDELEGIncorrectDepositsAndRefunds` is `pvMajor > 10`, so
@@ -3637,6 +3658,7 @@ mod tests {
             VE::PoolRetirementTooEarly {
                 retirement_epoch: 1,
                 current_epoch: 5,
+                max_epoch: 23,
             },
             VE::InvalidMetadata {
                 labels: vec![7],
