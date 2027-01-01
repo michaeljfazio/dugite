@@ -1220,6 +1220,42 @@ mod tests {
         }
     }
 
+    /// Dijkstra asks for the time of the end of the interval when there are redeemers, and Conway's
+    /// rule cannot fail. The first slot without a time is the horizon itself.
+    #[test]
+    fn the_end_of_an_interval_past_the_forecast_is_told_in_dijkstra() {
+        use dugite_primitives::era::Era;
+        use dugite_primitives::transaction::{ExUnits, PlutusData, Redeemer, RedeemerTag};
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let slots = crate::plutus::SlotConfig::preview().with_safe_zone_horizon(400);
+        let told = |era, end: Option<u64>, redeemers: usize| {
+            let mut tx = make_simple_tx(present.clone(), 9_800_000, 200_000);
+            tx.era = era;
+            tx.body.ttl = end.map(SlotNo);
+            tx.witness_set.redeemers = (0..redeemers as u32)
+                .map(|index| Redeemer {
+                    tag: RedeemerTag::Spend,
+                    index,
+                    data: PlutusData::Integer(0.into()),
+                    ex_units: ExUnits { mem: 1, steps: 1 },
+                })
+                .collect();
+            let verdict = validate_transaction(&tx, &utxo_set, &params, 100, 300, Some(&slots));
+            let errors = verdict.err().unwrap_or_default();
+            let of_the_forecast = errors.iter().filter_map(|e| match e {
+                ValidationError::OutsideForecast { slot } => Some(*slot),
+                _ => None,
+            });
+            of_the_forecast.collect::<Vec<_>>()
+        };
+        assert_eq!(told(Era::Dijkstra, Some(400), 1), [400]);
+        assert!(told(Era::Dijkstra, Some(399), 1).is_empty());
+        assert!(told(Era::Dijkstra, Some(400), 0).is_empty());
+        assert!(told(Era::Dijkstra, None, 1).is_empty());
+        assert!(told(Era::Conway, Some(400), 1).is_empty());
+    }
+
     /// The same shape with the collateral input present is not flagged for it.
     #[test]
     fn test_non_plutus_present_collateral_is_not_flagged() {

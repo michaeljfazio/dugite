@@ -11,6 +11,7 @@ use dugite_ledger::state::BlockValidationMode;
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224_tagged, blake2b_256, Hash28};
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::*;
 use world::*;
 
@@ -498,6 +499,109 @@ fn only_a_guard_of_the_top_level_needs_what_the_subs_show() {
         }
         w.sub(&[], |sub| sub.outputs.push(pointer_output(5 * ADA)));
         verdict(guarded, &mut w, want);
+    }
+}
+
+/// The first slot without a known time.
+const HORIZON: u64 = 50;
+
+/// What is told of an interval that ends past the forecast: of the top level, of the first
+/// sub-transaction, and whether the scripts cannot be given a context either.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+struct PastTheForecast {
+    top: bool,
+    sub: bool,
+    context: bool,
+}
+
+/// A level is asked for the time of its own end when it has redeemers itself
+/// (`validateOutsideForecast`, cardano-ledger 12.0.1 `Dijkstra/Rules/Utxo.hs` L309-322; for the top
+/// at L364, for a sub at `SubUtxo.hs` L239), and the context of its scripts has its own interval
+/// (`Dijkstra/TxInfo.hs` L596). Only a guard of the top level is shown every sub, and the
+/// intersection of all intervals (L842-892). That ends where one of them ends, which was
+/// translated before it, so it has no failure of its own.
+#[test]
+fn every_level_is_asked_for_the_time_of_its_own_end() {
+    const NOTHING: PastTheForecast = PastTheForecast {
+        top: false,
+        sub: false,
+        context: false,
+    };
+    const OF_TOP: PastTheForecast = PastTheForecast {
+        top: true,
+        context: true,
+        ..NOTHING
+    };
+    const OF_SUB: PastTheForecast = PastTheForecast {
+        sub: true,
+        context: true,
+        ..NOTHING
+    };
+    const CONTEXT: PastTheForecast = PastTheForecast {
+        context: true,
+        ..NOTHING
+    };
+    const BOTH: PastTheForecast = PastTheForecast {
+        top: true,
+        sub: true,
+        context: true,
+    };
+    // Who runs a script, and what is told when the end of the top level, of the sub, and of both is
+    // past the forecast.
+    let cases: [(&str, [PastTheForecast; 3]); 6] = [
+        ("nobody", [NOTHING; 3]),
+        ("the top", [OF_TOP, NOTHING, OF_TOP]),
+        ("the sub", [NOTHING, OF_SUB, OF_SUB]),
+        ("both", [OF_TOP, OF_SUB, BOTH]),
+        ("a guard", [OF_TOP, CONTEXT, OF_TOP]),
+        ("a guard and the sub", [OF_TOP, OF_SUB, BOTH]),
+    ];
+    for (who, want) in cases {
+        for near in [None, Some(SlotNo(HORIZON - 1))] {
+            let far = Some(SlotNo(HORIZON));
+            for (ends, want) in [
+                ((near, near), NOTHING),
+                ((far, near), want[0]),
+                ((near, far), want[1]),
+                ((far, far), want[2]),
+            ] {
+                let mut w = v4_world();
+                if who != "nobody" {
+                    provide(&mut w, true);
+                }
+                if ["the top", "both"].contains(&who) {
+                    mint(&mut w, true);
+                }
+                if who.starts_with("a guard") {
+                    w.body().guards = vec![Credential::Script(hash(true))];
+                    w.redeem(RedeemerTag::Guarding);
+                }
+                if ["the sub", "both", "a guard and the sub"].contains(&who) {
+                    sub_that_runs(&mut w, true, |_| {});
+                } else {
+                    w.sub(&[], |_| {});
+                }
+                w.body().ttl = ends.0;
+                w.body().sub_transactions[0].ttl = ends.1;
+                w.finish();
+                w.ledger.slot_config = w.ledger.slot_config.with_safe_zone_horizon(HORIZON);
+                w.ledger.phase2_apply_horizon = Some(HORIZON);
+                let case = format!("{who} runs, ends {ends:?}");
+                let refusal = w.mempool().err().unwrap_or_default();
+                let sub = w.tx.body.sub_transactions[0].tx_id.to_hex();
+                let in_sub = refusal.contains(&format!("{sub}: OutsideForecast: "));
+                let told = PastTheForecast {
+                    top: refusal.matches("OutsideForecast: ").count() > usize::from(in_sub),
+                    sub: in_sub,
+                    context: refusal.contains("time translation past horizon"),
+                };
+                assert_eq!(told, want, "{case}: {refusal}");
+                assert_eq!(refusal.is_empty(), want == NOTHING, "{case}: {refusal}");
+                // A block is refused as soon as one check fails.
+                let block = w.clone_of_ledger_applies(BlockValidationMode::ValidateAll);
+                assert_eq!(block.is_ok(), want == NOTHING, "{case}: {block:?}");
+            }
+        }
     }
 }
 

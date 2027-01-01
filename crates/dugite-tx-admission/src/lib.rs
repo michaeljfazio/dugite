@@ -1180,6 +1180,7 @@ pub fn convert_validation_error(
     }
     match e {
         VE::NoInputs => TxValidationError::NoInputs,
+        VE::OutsideForecast { slot } => TxValidationError::OutsideForecast { slot },
         VE::BadInputsUTxO(inputs) => TxValidationError::BadInputsUTxO {
             inputs: inputs.iter().map(|i| i.to_string()).collect(),
         },

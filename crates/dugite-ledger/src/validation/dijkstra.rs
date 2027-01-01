@@ -12,8 +12,9 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
-    PoolParams, Rational, ScriptRef, Transaction, TransactionBody,
+    PoolParams, Rational, Redeemer, ScriptRef, Transaction, TransactionBody,
 };
 use dugite_primitives::value::Lovelace;
 use num_bigint::BigInt;
@@ -351,6 +352,26 @@ fn is_the_same_pool(new: &PoolParams, old: &PoolRegistration, skip: usize) -> bo
 // ---------------------------------------------------------------------------
 // Collateral return (UTXO)
 // ---------------------------------------------------------------------------
+
+/// `validateOutsideForecast` of every level, the sub-transactions first. Each is judged by its own
+/// redeemers and its own interval, whose end is the first slot after it. `horizon` is the first
+/// slot without a known time.
+pub(super) fn outside_forecast(
+    tx: &Transaction,
+    horizon: u64,
+) -> impl Iterator<Item = ValidationError> + '_ {
+    let judge = move |redeemers: &[Redeemer], end: Option<SlotNo>| {
+        let slot = end.filter(|end| end.0 >= horizon)?.0;
+        (!redeemers.is_empty()).then_some(ValidationError::OutsideForecast { slot })
+    };
+    let of_subs = tx.body.sub_transactions.iter().filter_map(move |sub| {
+        Some(ValidationError::InSubTransaction {
+            sub_tx: sub.tx_id.to_hex(),
+            error: Box::new(judge(&sub.witness_set.redeemers, sub.ttl)?),
+        })
+    });
+    of_subs.chain(judge(&tx.witness_set.redeemers, tx.body.ttl))
+}
 
 /// `validateNoPtrInCollateralReturn` (`Rules/Utxo.hs:249-260`, L433): the collateral return names
 /// no stake by a pointer, for either tag and whether or not a script runs. Conway takes one.
