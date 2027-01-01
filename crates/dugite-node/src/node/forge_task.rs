@@ -478,7 +478,7 @@ pub(super) async fn until<T: Send + 'static>(
 
 /// The task. It ends when the node stops.
 pub(super) struct ForgeTask {
-    pub(super) forger: Forger,
+    pub(super) forger: Box<Forger>,
     pub(super) clock: watch::Receiver<SlotSignal>,
     pub(super) blocks: mpsc::Sender<ToApply>,
     pub(super) shutdown: watch::Receiver<bool>,

@@ -70,7 +70,8 @@ impl OurTip {
 /// ([`LedgerState::clone_for_mempool`]).
 #[derive(Debug)]
 pub(super) struct TipLedger {
-    pub(super) state: LedgerState,
+    /// Boxed, or every future that waits for a tip to be shown has room for a whole ledger.
+    pub(super) state: Box<LedgerState>,
     /// The predecessor of the tip. `None` if the tip is no block of the VolatileDB.
     pub(super) prev_hash: Option<Hash32>,
 }
@@ -120,7 +121,7 @@ impl Watched {
     /// `state` is the ledger at the tip of the visible chain of `db`, which stays locked
     /// meanwhile, so that the two are never seen apart. Returns the copy that is not needed any
     /// more, for the caller to drop without that lock.
-    pub(super) fn publish(&self, db: &ChainDB, state: LedgerState) -> Option<Arc<TipLedger>> {
+    pub(super) fn publish(&self, db: &ChainDB, state: Box<LedgerState>) -> Option<Arc<TipLedger>> {
         let hash = state.tip.point.hash();
         let link = hash.and_then(|hash| db.get_volatile_block_link(hash));
         let prev_hash = link.map(|(_, _, prev_hash)| prev_hash);
@@ -244,7 +245,7 @@ impl Node {
                     self.visible_chain.drop_ledgers();
                 }
                 let copy = is_needed && self.visible_chain.lacks_ledger(&tip.point);
-                let copy = copy.then(|| ledger.clone_for_mempool());
+                let copy = copy.then(|| Box::new(ledger.clone_for_mempool()));
                 (tip.point.clone(), Some(tip), copy)
             }
         };
