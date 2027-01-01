@@ -1,0 +1,4 @@
+# Expected error-class log lines of dugite in endorser-round.sh (format: lib/expect-log-errors.sh).
+#
+# Two forgers: a block that loses against one of the other side at the same height.
+TraceDidntAdoptBlock

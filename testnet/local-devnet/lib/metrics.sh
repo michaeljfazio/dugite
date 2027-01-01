@@ -17,3 +17,16 @@ metric_counter() {
     }
     echo "$v"
 }
+
+# forge_checks_on_time <port> — the delay of the leadership checks since the node started. Each
+# slot had its check, and none began later than a second (one slot) after its slot.
+forge_checks_on_time() {
+    local m all late missed
+    m=$(curl -s --max-time 10 "http://127.0.0.1:$1/metrics" | grep -E '^dugite_(forge_(check_delay|slots_missed)|query_state_build)')
+    printf '%s\n' "$m" | grep -v '_bucket'
+    all=$(awk '$1 == "dugite_forge_check_delay_ms_count" { print $2 }' <<< "$m")
+    late=$(awk -v n="${all:-0}" '$1 == "dugite_forge_check_delay_ms_bucket{le=\"1000\"}" { print n - $2 }' <<< "$m")
+    missed=$(awk '$1 == "dugite_forge_slots_missed_total" { print $2 }' <<< "$m")
+    echo "leadership checks: ${all:-unread}, more than 1 s late: ${late:-unread}, slots without one: ${missed:-unread}"
+    [ "${all:-0}" -gt 0 ] && [ "$late" = 0 ] && [ "$missed" = 0 ]
+}

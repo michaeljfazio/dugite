@@ -1,0 +1,5 @@
+{
+  "_comment": "Shelley spec overlay for endorser-round.sh. A block certifies the endorser block of the block before it, which needs a gap of some slots between the two (leios-periods.json), so leaders are rarer than in the default devnet. The ranking block is small enough for the load of the round to overflow it into endorser blocks.",
+  "activeSlotsCoeff": 0.2,
+  "protocolParams": { "maxBlockBodySize": 16384 }
+}

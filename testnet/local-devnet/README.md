@@ -106,6 +106,25 @@ joined by SIGHUP. Run it at k and at k+1:
 It runs `setup.sh` itself. Exit 0 pass, 1 fail, 3 nothing measured. Logs go to
 `evidence-archive/fork-depth/`.
 
+`--key-deposit` takes the fork across the epoch boundary that enacts a new `keyDeposit`
+(depth 30 unless given). Each fork registers one stake credential with the new deposit and
+deregisters one that paid the old deposit. After the switch every dugite node has to have the
+deposits, the refunds and the whole ledger state of cardano-node. It takes about 25 minutes.
+
+## Endorser-block round (`endorser-round.sh`)
+
+Inside Dijkstra, with dugite-bp and cardano-bp both making blocks and both voting:
+
+```bash
+DUGITE_BIN=... DUGITE_CLI=... ./endorser-round.sh   # about 25 minutes
+```
+
+The binaries have to be built with protocol version 12. Each side has to announce endorser
+blocks, and each side's blocks have to certify endorser blocks of its own and of the other side.
+No pool has enough stake for a certificate alone, so each one has votes of both nodes. The ledger
+state and the whole UTxO set of dugite and cardano-node have to be the same. Without the round's
+settings in `setup.sh` (`LD_VOTING_POOLS`, `LD_DIJKSTRA_SPEC_EXTRA`) no genesis pool can vote.
+
 ## Simultaneous-open round (`simultaneous-open-round.sh`)
 
 dugite and cardano-node 12.0.1 open one TCP connection to each other at the same

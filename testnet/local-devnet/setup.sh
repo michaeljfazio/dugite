@@ -410,6 +410,40 @@ else
        > "$LD_GENESIS/shelley-genesis.patched.json"
     mv "$LD_GENESIS/shelley-genesis.patched.json" "$LD_GENESIS/shelley-genesis.json"
 fi
+# ---- Voting pools (endorser-round.sh) ----
+#
+# Both genesis pools get a BLS key, so both have seats in the Leios committee and
+# the nodes can vote on and certify endorser blocks. cardano-cli 12 writes no
+# `blsKey` into the pools of the genesis; a registration certificate has the
+# public key (192 bytes) and the proof of possession (96 bytes) that belong there.
+rm -f "$LD_GENESIS/.voting-pools"
+if [ "${LD_VOTING_POOLS:-0}" = "1" ]; then
+    [ "$LD_START_PV" = 12 ] && [ -f "$LD_GENESIS/.two-forgers" ] \
+        || die "LD_VOTING_POOLS=1 needs LD_START_PV=12 and LD_TWO_FORGERS=1"
+    for n in 1 2; do
+        _pk="$LD_GENESIS/pools-keys/pool$n"
+        cardano-cli dijkstra node key-gen-BLS \
+            --verification-key-file "$_pk/bls.vkey" --signing-key-file "$_pk/bls.skey"
+        cardano-cli dijkstra stake-pool registration-certificate \
+            --cold-verification-key-file "$_pk/cold.vkey" --vrf-verification-key-file "$_pk/vrf.vkey" \
+            --bls-signing-key-file "$_pk/bls.skey" --pool-pledge 0 --pool-cost 340000000 --pool-margin 0.05 \
+            --pool-reward-account-verification-key-file "$_pk/staking-reward.vkey" \
+            --pool-owner-stake-verification-key-file "$_pk/staking-reward.vkey" \
+            --testnet-magic "$LD_MAGIC" --out-file "$_pk/bls-registration.cert"
+        # 58c0: the 192 bytes of the key; 5860 behind them: the 96 bytes of the proof.
+        _bls="$(jq -r .cborHex "$_pk/bls-registration.cert")"; _bls="${_bls#*58c0}"
+        [ "${_bls:384:4}" = 5860 ] || die "no BLS key and proof in pool $n's registration certificate"
+        _pool_id=$POOL1_HEX; [ "$n" = 1 ] || _pool_id=$POOL2_HEX
+        jq --arg p "$_pool_id" --arg k "${_bls:0:384}" --arg s "${_bls:388:192}" '
+            if .staking.pools[$p] then .staking.pools[$p].blsKey = {blsPubKey: $k, blsPossessionProof: $s}
+            else error("no such pool") end' \
+            "$LD_GENESIS/shelley-genesis.json" > "$LD_GENESIS/shelley-genesis.patched.json" \
+            || die "pool $n is not in the genesis"
+        mv "$LD_GENESIS/shelley-genesis.patched.json" "$LD_GENESIS/shelley-genesis.json"
+    done
+    touch "$LD_GENESIS/.voting-pools"
+    log_info "VOTING POOLS: both genesis pools have a BLS key"
+fi
 log_info "stake-pool delegation counts: $(jq -c '
     .staking.stake | to_entries | group_by(.value) | map({pool: .[0].value, n: length})
 ' "$LD_GENESIS/shelley-genesis.json")"
@@ -493,6 +527,7 @@ for n in 1 2; do
     cp "$src/kes.skey"      "$dst/kes.skey"
     cp "$src/kes.vkey"      "$dst/kes.vkey"
     cp "$src/opcert.cert"   "$dst/opcert.cert"
+    if [ -f "$LD_GENESIS/.voting-pools" ]; then cp "$src/bls.skey" "$dst/bls.skey"; fi
     # pool.id — the bech32 pool id, consumed by 09-cli-parity's pool-scoped
     # queries (pool-state, stake-snapshot, stake-pool-default-vote,
     # leadership-schedule).
@@ -551,6 +586,11 @@ CONWAY_HASH="$(cardano-cli hash genesis-file --genesis "$LD_GENESIS/conway-genes
 # The file every public network has. cardano-node 12.0 and dugite require one; an earlier
 # cardano-node does not open it while ExperimentalHardForksEnabled is false.
 cp "$SCRIPT_DIR/../../config/preview/dijkstra-genesis.json" "$LD_GENESIS/dijkstra-genesis.json"
+if [ -n "${LD_DIJKSTRA_SPEC_EXTRA:-}" ]; then
+    spec_overlay LD_DIJKSTRA_SPEC_EXTRA "$LD_GENESIS/dijkstra-genesis.json" \
+        <(echo '{}') "$LD_GENESIS/dijkstra-genesis.extra.json"
+    mv "$LD_GENESIS/dijkstra-genesis.extra.json" "$LD_GENESIS/dijkstra-genesis.json"
+fi
 DIJKSTRA_HASH="$(cardano-cli hash genesis-file --genesis "$LD_GENESIS/dijkstra-genesis.json")"
 
 cat > "$LD_CONFIG/genesis-hashes.env" <<EOF
