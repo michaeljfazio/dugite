@@ -144,6 +144,44 @@ pub const DECODE_REJECT_VECTORS: &[DecodeRejectVector] = &[
     },
 ];
 
+/// The same of the vectors of cardano-node 12.0.1, which `manifest.toml` does not pin yet: when it
+/// does, they take the place of [`DECODE_REJECT_VECTORS`]. The sources cited there are the same in
+/// cardano-ledger 12.0.1 for Conway. The metadata text is refused in Dijkstra as well.
+pub const DECODE_REJECT_VECTORS_12_0_1: &[DecodeRejectVector] = &[
+    DecodeRejectVector {
+        id: "LEDGER/test_1355",
+        corpus_tag: CORPUS_12_0_1,
+        sig_sha256: "31945f0b013c3e5fd99293d1fc2429a8504e92cf2f5fc79932e93e83aee459e8",
+        rule: HaskellRule::Rejected,
+        error: DECODE_REJECT_PV13_ERROR,
+    },
+    DecodeRejectVector {
+        id: "LEDGER/test_1359",
+        corpus_tag: CORPUS_12_0_1,
+        sig_sha256: "23aaafc6426e9fbc0b4b7bf0a3acfdfe200d962eda867f32c97a5c61b31404f1",
+        rule: HaskellRule::Rejected,
+        error: DECODE_REJECT_PV13_ERROR,
+    },
+    // Conway and Dijkstra: a text of more than 64 bytes as metadata.
+    DecodeRejectVector {
+        id: "LEDGER/test_5679",
+        corpus_tag: CORPUS_12_0_1,
+        sig_sha256: "145501ab6c460fd4a6a734f2be03b693aa61a7bc91038cac5f2cf89e27330ff4",
+        rule: HaskellRule::Accepted,
+        error: DECODE_REJECT_METADATUM_TEXT_ERROR,
+    },
+    DecodeRejectVector {
+        id: "LEDGER/test_19576",
+        corpus_tag: CORPUS_12_0_1,
+        sig_sha256: "d8966beffeadd51897d2239a4058e97c6dde93aeab1a361187e6de6a5a07f241",
+        rule: HaskellRule::Accepted,
+        error: DECODE_REJECT_METADATUM_TEXT_ERROR,
+    },
+];
+
+/// The release tag of the vectors of cardano-node 12.0.1.
+pub const CORPUS_12_0_1: &str = "conformance-corpus-v20261231-203432";
+
 const DECODE_REJECT_PV13_ERROR: &str =
     "CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12";
 
@@ -177,7 +215,12 @@ impl DecodeRejectVector {
 /// result is the one the pinned rule verdict, signal digest and error text produce.
 /// `Err` names what differs.
 pub fn decode_reject_check(id: &str, tag: &str, observed: &str) -> Result<(), String> {
-    let Some(v) = DECODE_REJECT_VECTORS.iter().find(|v| v.id == id) else {
+    let listed = if tag == CORPUS_12_0_1 {
+        DECODE_REJECT_VECTORS_12_0_1
+    } else {
+        DECODE_REJECT_VECTORS
+    };
+    let Some(v) = listed.iter().find(|v| v.id == id) else {
         return Err(format!(
             "the transaction does not decode and the vector is not one of the \
              DECODE_REJECT_VECTORS: {observed}"
