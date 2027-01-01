@@ -15,20 +15,22 @@ outside the selected line (`require_oracle` in `lib/common.sh`):
 
 | `LD_ORACLE` | cardano-node | cardano-cli | binaries when `CARDANO_*_BIN` unset | rendered `MinNodeVersion` |
 |---|---|---|---|---|
-| `11.2.2` (default) | 11.2.x, >= 11.2.2 | 11.7.x | `$HOME/.local/opt/cardano-node-11.2.2/bin/` | 11.2.2 |
+| `12.0.1` (default) | 12.0.x, >= 12.0.1 | 12.0.x | `$HOME/.cache/dugite-oracle/cardano-node-12.0.1/bin/` | 12.0.1 |
+| `11.2.2` (opt-in) | 11.2.x, >= 11.2.2 | 11.7.x | `$HOME/.local/opt/cardano-node-11.2.2/bin/` | 11.2.2 |
 | `11.0.1` (opt-in) | >= 11.0.1, < 11.2 | >= 11.0.0, < 11.7 | `cardano-node` / `cardano-cli` on `$PATH` | 11.0.1 |
 
-cardano-node 11.2.2 is the default oracle (owner decision, 2026-12-02). The
-11.0.1 line stays available and is used only when selected explicitly:
+The 11.x lines stay available and are used only when selected explicitly:
 
 ```bash
-export LD_ORACLE=11.0.1      # optional: CARDANO_NODE_BIN / CARDANO_CLI_BIN
+export LD_ORACLE=11.2.2      # optional: CARDANO_NODE_BIN / CARDANO_CLI_BIN
 ./setup.sh && ./run.sh
 ```
 
 Each line caps both binaries, so a node or cli from the other line is refused
-whichever way round it is mixed in. cardano-cli 11.7.0.0 is the cli shipped in
-the cardano-node 11.2.2 release.
+whichever way round it is mixed in. That is necessary: cardano-node 12.0.1 refuses
+node-to-client versions up to 22, and cardano-cli 11.x cannot read several of its
+replies. cardano-cli 12.0.0.0 is the cli shipped in the cardano-node 12.0.1 release,
+11.7.0.0 the one of 11.2.2.
 
 The chosen pair is symlinked into `.oracle-bin/<line>-<checksum>/` (gitignored),
 one directory per line and binary pair, which `lib/common.sh` puts first on
@@ -59,11 +61,30 @@ places are read by cardano-node 11.2.2. An `extraConfig` entry of `{}` (nothing
 injected) is accepted as empty. With cardano-cli 11.0 there is no
 `extraConfig` and the step only checks the counts.
 
-Against the 11.2.2 oracle, the devnet's stake snapshots and first rewards
-diverge from dugite: ouroboros-consensus 5.4 seeds the genesis stake snapshots
-on an epoch-0 hard-fork trigger (`seedInitialStakeSnapshots`) and dugite does
-not, so cardano-node pays rewards one epoch earlier (#1435). Until dugite
-matches it, `09-cli-parity` and `rewards-round.sh` fail on the default line.
+## Protocol version and era
+
+`LD_START_PV` gives the genesis its protocol version: 11 (default, what mainnet runs),
+10, or 12 for a devnet that is in Dijkstra from its first block:
+
+```bash
+LD_START_PV=12 DUGITE_BIN=... DUGITE_CLI=... ./core-rounds.sh
+```
+
+dugite follows a chain only up to `HIGHEST_PROTOCOL_VERSION`
+(`crates/dugite-serialization/src/supported.rs`), so 12 needs binaries built with 12
+there. `DUGITE_BIN` and `DUGITE_CLI` name binaries outside `target/release/`.
+
+The scripts write `cardano-cli conway ...`. In Dijkstra, `cardano-cli` on `$PATH` is
+`lib/cardano-cli-era.sh`, which turns that into `cardano-cli dijkstra ...`. In a shell
+that sourced `lib/common.sh` before `setup.sh`, source it again after it.
+
+## Rounds
+
+`./core-rounds.sh` runs the rounds 1, 1p, 2 and 3 of the devnet-validate skill, each on
+a fresh devnet, and lists every command with its exit code in `evidence/round*/steps.csv`.
+
+`./hardfork-round.sh` enacts the hard fork 10 to 11 by governance; `--from 11` the one
+from 11 to 12, Conway to Dijkstra.
 
 See the published documentation page for setup, usage, and verification:
 <https://michaeljfazio.github.io/dugite/running/local-testnet.html>
@@ -87,7 +108,7 @@ It runs `setup.sh` itself. Exit 0 pass, 1 fail, 3 nothing measured. Logs go to
 
 ## Simultaneous-open round (`simultaneous-open-round.sh`)
 
-dugite and cardano-node 11.2.4 open one TCP connection to each other at the same
+dugite and cardano-node 12.0.1 open one TCP connection to each other at the same
 time, and must agree on it. macOS only; no root and no packet filter:
 
 ```sh
@@ -105,7 +126,7 @@ go to `evidence-archive/simultaneous-open/`.
 
 ## Producer without peers (`gsm-alone-round.sh`)
 
-dugite and cardano-node 11.2.4 each forge in Genesis mode without a reachable peer,
+dugite and cardano-node 12.0.1 each forge in Genesis mode without a reachable peer,
 and must do the same: once from an empty database, and once after a restart with the
 caught-up marker present and a tip older than 20 minutes.
 
@@ -121,15 +142,13 @@ with the pinned binaries of the Genesis round, and uses its own ports (3121 to 3
 
 ## Genesis round (`run-genesis.sh`)
 
-This round runs one oracle only, the cardano-node 11.2.4 release copy in
-`LD_GENESIS_ORACLE_DIR` (default `$HOME/.cache/dugite-oracle/cardano-node-11.2.4`,
-with `SHA256-ALL.txt` and `bin/`). The script pins the manifest's SHA-256. The pinned hash is that of the macOS arm64
-(Apple silicon) copy. Set
-the devnet up with the same binaries:
+This round runs one oracle only, the cardano-node 12.0.1 release copy in
+`LD_GENESIS_ORACLE_DIR` (default `$HOME/.cache/dugite-oracle/cardano-node-12.0.1`,
+macOS arm64). `lib/oracle-12.0.1.sha256` holds the SHA-256 of its binaries and dylibs;
+the script checks them first.
 
 ```bash
-D=$HOME/.cache/dugite-oracle/cardano-node-11.2.4
-CARDANO_NODE_BIN=$D/bin/cardano-node CARDANO_CLI_BIN=$D/bin/cardano-cli ./setup.sh
+./setup.sh
 ./run-genesis.sh
 ```
 
