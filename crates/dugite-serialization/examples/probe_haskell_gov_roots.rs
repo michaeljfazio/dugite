@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let raw = &hs.new_epoch_state.gov_state.proposals_raw;
     println!("proposals_raw: {} bytes", raw.len());
 
-    let p = dugite_serialization::haskell_snapshot::decode_proposals_with_roots(raw)?;
+    let p = dugite_serialization::haskell_snapshot::decode_proposals_with_roots(raw, hs.era)?;
     println!("active proposals: {}", p.actions.len());
     let show =
         |n: &str, r: &Option<dugite_serialization::haskell_snapshot::HaskellGovActionId>| match r {

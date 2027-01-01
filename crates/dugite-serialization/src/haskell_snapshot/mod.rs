@@ -339,7 +339,7 @@ fn decode_ledger_telescope(
     off += n;
 
     // [1] NewEpochState
-    let (epoch, new_epoch_state, extra, n) = decode_new_epoch_state(&data[off..])?;
+    let (epoch, new_epoch_state, extra, n) = decode_new_epoch_state(&data[off..], era)?;
     off += n;
 
     // [2] ShelleyTransition: `shelleyAfterVoting :: Word32` (`Shelley/Ledger/Ledger.hs`
@@ -429,8 +429,9 @@ fn decode_shelley_tip(data: &[u8]) -> Result<(SlotNo, u64, Hash32, usize), Seria
 /// Decode `NewEpochState = array(7) [...]` and return `(epoch, HaskellNewEpochState, consumed)`.
 fn decode_new_epoch_state(
     data: &[u8],
+    era: Era,
 ) -> Result<(EpochNo, HaskellNewEpochState, ExtraEpochFields, usize), SerializationError> {
-    let core = decode_new_epoch_state_core(data, false)?;
+    let core = decode_new_epoch_state_core(data, era, false)?;
     Ok((core.epoch, core.state, core.extra, core.length))
 }
 
@@ -456,6 +457,7 @@ struct DecodedEpochState {
 /// tells them apart: a map there, the epoch here.
 fn decode_new_epoch_state_core(
     data: &[u8],
+    era: Era,
     inline_utxo: bool,
 ) -> Result<DecodedEpochState, SerializationError> {
     let mut off = 0;
@@ -513,7 +515,7 @@ fn decode_new_epoch_state_core(
     off += n;
 
     // [3][1] LedgerState = array(2|3) [CertState, UTxOState, lastEbAnnouncement?]
-    let (ls, skipped_utxo_entries, n) = decode_ledger_state_core(&data[off..], inline_utxo)?;
+    let (ls, skipped_utxo_entries, n) = decode_ledger_state_core(&data[off..], era, inline_utxo)?;
     off += n;
     let HaskellBareLedgerState {
         cert_state,
@@ -594,6 +596,7 @@ fn decode_new_epoch_state_core(
 /// is the number of UTxO entries that were skipped.
 fn decode_ledger_state_core(
     data: &[u8],
+    era: Era,
     inline_utxo: bool,
 ) -> Result<(HaskellBareLedgerState, u64, usize), SerializationError> {
     let mut off = 0;
@@ -648,7 +651,7 @@ fn decode_ledger_state_core(
     off += n;
 
     // [3] GovState (ConwayGovState)
-    let (gov_state, n) = decode_govstate(&data[off..])?;
+    let (gov_state, n) = decode_govstate(&data[off..], era)?;
     off += n;
 
     // [4] instantStake: map(credential → coin)
@@ -779,8 +782,11 @@ fn decode_inline_utxo(data: &[u8]) -> Result<(Vec<HaskellUtxoEntry>, usize), Ser
 /// Decode a bare `LedgerState` (no HFC telescope, no `ExtLedgerState` wrapper)
 /// carrying its UTxO inline, as dumped by the cardano-ledger ImpSpec harness for
 /// the LEDGER rule. Requires the input to be consumed exactly.
-pub fn decode_bare_ledger_state(data: &[u8]) -> Result<HaskellBareLedgerState, SerializationError> {
-    let (ls, _, n) = decode_ledger_state_core(data, true)?;
+pub fn decode_bare_ledger_state(
+    data: &[u8],
+    era: Era,
+) -> Result<HaskellBareLedgerState, SerializationError> {
+    let (ls, _, n) = decode_ledger_state_core(data, era, true)?;
     if n != data.len() {
         return Err(SerializationError::CborDecode(format!(
             "bare LedgerState: {} trailing byte(s)",
@@ -798,13 +804,14 @@ pub fn decode_bare_ledger_state(data: &[u8]) -> Result<HaskellBareLedgerState, S
 /// payload; only the UTxO handling differs (see [`decode_new_epoch_state_core`]).
 pub fn decode_bare_new_epoch_state(
     data: &[u8],
+    era: Era,
 ) -> Result<(HaskellNewEpochState, Vec<HaskellUtxoEntry>), SerializationError> {
     let DecodedEpochState {
         state: nes,
         utxo,
         length: n,
         ..
-    } = decode_new_epoch_state_core(data, true)?;
+    } = decode_new_epoch_state_core(data, era, true)?;
     if n != data.len() {
         return Err(SerializationError::CborDecode(format!(
             "bare NewEpochState: {} trailing byte(s)",

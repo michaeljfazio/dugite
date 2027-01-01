@@ -131,7 +131,7 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
     let layout = asset_layout(kind, bytes)?;
     match kind {
         RuleKind::NewEpoch => {
-            let (nes, entries) = decode_bare_new_epoch_state(bytes)
+            let (nes, entries) = decode_bare_new_epoch_state(bytes, era)
                 .map_err(|e| format!("NewEpochState decode: {e}"))?;
             Ok(ImpState {
                 kind,
@@ -143,8 +143,8 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
             })
         }
         RuleKind::Ledger => {
-            let ls =
-                decode_bare_ledger_state(bytes).map_err(|e| format!("LedgerState decode: {e}"))?;
+            let ls = decode_bare_ledger_state(bytes, era)
+                .map_err(|e| format!("LedgerState decode: {e}"))?;
             let env = decode_ledger_env(&vec.env_cbor)?;
             // The environment's protocol parameters are the ones in force for this
             // transition; they must be the ones the state carries, or the replay

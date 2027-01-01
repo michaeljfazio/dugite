@@ -24797,7 +24797,11 @@ pub(super) mod gov_import {
         let data = include_bytes!(
             "../../../dugite-serialization/test_fixtures/preview_govstate_e1259.cbor"
         );
-        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(
+            data,
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
         let pulser = gov.drep_pulsing.as_ref().unwrap();
         let expired: Vec<GovActionId> = pulser
             .rs_expired
@@ -24856,7 +24860,11 @@ pub(super) mod gov_import {
         let data = include_bytes!(
             "../../../dugite-serialization/test_fixtures/preview_govstate_e1259.cbor"
         );
-        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(
+            data,
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
         let wire = gov.drep_pulsing.as_ref().unwrap().ps_pool_distr.clone();
         assert!(wire.len() > 1, "the fixture's pulser carries pools");
         // The imported state holds a proposal whose return account is registered and
@@ -25397,7 +25405,11 @@ pub(super) mod gov_import {
         let data = include_bytes!(
             "../../../dugite-serialization/test_fixtures/preview_govstate_e1259_node_bytes.cbor"
         );
-        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(
+            data,
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
         let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
             gov.cur_pparams.clone(),
             gov.prev_pparams.clone(),
@@ -25731,8 +25743,11 @@ mod gov_import_forest {
             gas_cbor(0xA1, None, 4321, 5, 11),
             gas_cbor(0xB2, None, 9999, 5, 11),
         ]);
-        let decoded =
-            dugite_serialization::haskell_snapshot::decode_proposals_with_roots(&raw).unwrap();
+        let decoded = dugite_serialization::haskell_snapshot::decode_proposals_with_roots(
+            &raw,
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
         hs.new_epoch_state.gov_state.proposals_raw = raw;
         let mut pulser = pulser_enacting_param_change(4321);
         pulser.ps_proposals = decoded.actions.clone();
@@ -25788,6 +25803,30 @@ mod gov_import_forest {
         assert_eq!(mark.pool_stake[&pool], Lovelace(STAKE));
     }
 
+    /// The import reads the proposals as those of the era the state is of.
+    #[test]
+    fn a_dijkstra_state_with_a_hard_fork_proposal_to_13_is_imported() {
+        let mut wire = gas_cbor(0xA1, None, 4321, 5, 11);
+        let update = [0x84, 0x00, 0xf6, 0xa1, 0x00, 0x19, 0x10, 0xe1, 0xf6];
+        let at = wire
+            .windows(update.len())
+            .position(|w| w == update)
+            .expect("the action");
+        wire.splice(at..at + update.len(), [0x83, 0x01, 0xf6, 0x82, 0x0d, 0x00]);
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.proposals_raw = proposals_cbor(&[wire]);
+        let import = |hs: &_| {
+            LedgerState::try_from_haskell_snapshot(
+                hs,
+                dugite_primitives::network::NetworkId::Testnet,
+            )
+        };
+        assert!(import(&hs).is_err(), "Conway's last hard fork is to 12");
+        hs.era = Era::Dijkstra;
+        let state = import(&hs).expect("a Dijkstra state");
+        assert_eq!(live_ids(&state), ["a1"]);
+    }
+
     #[test]
     fn the_enacted_actions_siblings_leave_with_the_boundary_and_are_refunded() {
         let mut hs = base_hs();
@@ -25796,8 +25835,11 @@ mod gov_import_forest {
             gas_cbor(0xA1, None, 4321, 5, 11),
             gas_cbor(0xB2, None, 9999, 5, 11),
         ]);
-        let decoded =
-            dugite_serialization::haskell_snapshot::decode_proposals_with_roots(&raw).unwrap();
+        let decoded = dugite_serialization::haskell_snapshot::decode_proposals_with_roots(
+            &raw,
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
         hs.new_epoch_state.gov_state.proposals_raw = raw;
         let mut p = pulser_enacting_param_change(4321);
         p.ps_proposals = decoded.actions.clone();
@@ -25826,8 +25868,11 @@ mod gov_import_forest {
             gas_cbor(0xC2, Some(0xC1), 2222, 6, 12),
             gas_cbor(0xC3, Some(0xC2), 3333, 6, 12),
         ]);
-        let decoded =
-            dugite_serialization::haskell_snapshot::decode_proposals_with_roots(&raw).unwrap();
+        let decoded = dugite_serialization::haskell_snapshot::decode_proposals_with_roots(
+            &raw,
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
         hs.new_epoch_state.gov_state.proposals_raw = raw;
         let mut p = pulser_enacting_param_change(4321);
         p.ps_proposals = decoded.actions.clone();

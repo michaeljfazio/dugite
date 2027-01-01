@@ -35,6 +35,7 @@ use minicbor::data::Type;
 
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash28;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
@@ -59,8 +60,12 @@ use super::types::{
 ///
 /// `HaskellGovState::cur_pparams` and `::prev_pparams` are fully decoded
 /// from positions [3] and [4] of the array.  Positions [0], [1], and [6] are
-/// preserved verbatim as raw CBOR byte vectors.
-pub fn decode_govstate(data: &[u8]) -> Result<(HaskellGovState, usize), SerializationError> {
+/// preserved verbatim as raw CBOR byte vectors. `era` is that of the state: it is the grammar
+/// of the governance actions in it.
+pub fn decode_govstate(
+    data: &[u8],
+    era: Era,
+) -> Result<(HaskellGovState, usize), SerializationError> {
     let mut off = 0;
 
     // ── outer array(7) header ───────────────────────────────────────────────
@@ -117,7 +122,7 @@ pub fn decode_govstate(data: &[u8]) -> Result<(HaskellGovState, usize), Serializ
     // or that leaves bytes unread, is a defect in this decoder or a corrupt
     // snapshot: either way the import must fail, not carry on without the
     // pulser (a node that does would ratify nothing at its first boundary).
-    let (drep_pulsing, consumed) = decode_drep_pulsing_state(&data[drep_start..])
+    let (drep_pulsing, consumed) = decode_drep_pulsing_state(&data[drep_start..], era)
         .map_err(|e| SerializationError::CborDecode(format!("cgsDRepPulsingState: {e}")))?;
     if consumed != drep_size {
         return Err(SerializationError::CborDecode(format!(
@@ -420,7 +425,10 @@ pub struct HaskellProposals {
 /// below Haskell's — depressing `totalActiveStake`, every pool's `appPerf`, and
 /// ultimately every reward until an exact-drain withdrawal failed and chain
 /// advance halted permanently.
-pub fn decode_proposals_with_roots(data: &[u8]) -> Result<HaskellProposals, SerializationError> {
+pub fn decode_proposals_with_roots(
+    data: &[u8],
+    era: Era,
+) -> Result<HaskellProposals, SerializationError> {
     let mut r = Reader::new(data);
 
     // ── Outer `array(2) [roots, omap]` wrapper ──────────────────────────
@@ -465,7 +473,7 @@ pub fn decode_proposals_with_roots(data: &[u8]) -> Result<HaskellProposals, Seri
     // `for_each_array_item` helper transparently handles both.
     let mut actions: Vec<HaskellGovActionState> = Vec::new();
     r.for_each_array_item(|r| {
-        actions.push(decode_gov_action_state(r)?);
+        actions.push(decode_gov_action_state(r, era)?);
         Ok(())
     })?;
     Ok(HaskellProposals { roots, actions })
@@ -512,6 +520,7 @@ fn decode_strict_maybe_gov_action_id(
 
 fn decode_gov_action_state(
     r: &mut crate::decode::reader::Reader<'_>,
+    era: Era,
 ) -> Result<HaskellGovActionState, SerializationError> {
     let arr_len = r.read_array_header()?;
     if arr_len != Some(7) {
@@ -533,15 +542,12 @@ fn decode_gov_action_state(
     let pool_votes = decode_pool_vote_map(r)?;
 
     // [4] gasProposalProcedure — array(4) [deposit, return_addr, gov_action, anchor]
-    // Mirrors the tx-body encoding; reuse the existing decoder. This module
-    // decodes `ConwayGovState` specifically (see the module doc comment), so
-    // the embedded `protocol_param_update`'s valid key set (issue #1013) is
-    // Conway's (0-11, 16-33) — a Haskell-dumped fixture legitimately using a
-    // Dijkstra-only key (34+) here would mean the fixture is not actually a
-    // ConwayGovState, which should surface as a decode error, not be silently
-    // widened to accept it.
-    let procedure =
-        crate::decode::era_conway::read_proposal_procedure(r, dugite_primitives::Era::Conway)?;
+    // Mirrors the tx-body encoding; reuse the existing decoder. What an action may hold depends
+    // on the era of the state: `HardForkInitiation` is read with `decodeProtVer @era`
+    // (cardano-ledger 12.0.1 `Conway/Governance/Procedures.hs` L967), which takes a major up to
+    // the one after the era's last (`BaseTypes.hs` L254-264), and a parameter update with the
+    // keys of `eraPParams @era` (`Core/PParams.hs`).
+    let procedure = crate::decode::era_conway::read_proposal_procedure(r, era)?;
 
     // [5] gasProposedIn — uint
     let proposed_in = EpochNo(r.read_uint()?);
@@ -735,6 +741,7 @@ pub fn decode_committee(data: &[u8]) -> Result<(HaskellCommittee, usize), Serial
 /// consumed.
 pub fn decode_drep_pulsing_state(
     data: &[u8],
+    era: Era,
 ) -> Result<(HaskellDRepPulsingState, usize), SerializationError> {
     let mut off = 0;
     let (len, n) = decode_array_len(&data[off..])?;
@@ -753,7 +760,7 @@ pub fn decode_drep_pulsing_state(
             "PulsingSnapshot: expected array(4), got array({len})"
         )));
     }
-    let (ps_proposals, n) = decode_gov_action_state_seq(&data[off..])?;
+    let (ps_proposals, n) = decode_gov_action_state_seq(&data[off..], era)?;
     off += n;
 
     let mut ps_drep_distr = Vec::new();
@@ -802,7 +809,7 @@ pub fn decode_drep_pulsing_state(
     }
     let (rs_enact_state, n) = decode_enact_state(&data[off..])?;
     off += n;
-    let (rs_enacted, n) = decode_gov_action_state_seq(&data[off..])?;
+    let (rs_enacted, n) = decode_gov_action_state_seq(&data[off..], era)?;
     off += n;
 
     // rsExpired :: Set GovActionId — `encodeSet`: tag 258 at PV >= 9, then a
@@ -847,10 +854,11 @@ pub fn decode_drep_pulsing_state(
 /// A `Seq`/`StrictSeq` of `GovActionState`, definite or indefinite.
 fn decode_gov_action_state_seq(
     data: &[u8],
+    era: Era,
 ) -> Result<(Vec<HaskellGovActionState>, usize), SerializationError> {
     decode_seq(data, |d| {
         let mut r = crate::decode::reader::Reader::new(d);
-        let gas = decode_gov_action_state(&mut r)?;
+        let gas = decode_gov_action_state(&mut r, era)?;
         Ok((gas, r.position()))
     })
 }
@@ -1201,7 +1209,7 @@ mod proposals_roots_tests {
             ],
             &[0x80], // empty omap
         );
-        let p = decode_proposals_with_roots(&cbor).expect("decode");
+        let p = decode_proposals_with_roots(&cbor, Era::Conway).expect("decode");
         assert!(p.actions.is_empty(), "omap was empty");
 
         let got = |o: &Option<HaskellGovActionId>| {
@@ -1229,7 +1237,7 @@ mod proposals_roots_tests {
     #[test]
     fn govrelation_roots_handle_snothing_per_position() {
         let cbor = proposals_cbor([None, None, Some((0xab, 7)), None], &[0x80]);
-        let p = decode_proposals_with_roots(&cbor).expect("decode");
+        let p = decode_proposals_with_roots(&cbor, Era::Conway).expect("decode");
         assert_eq!(p.roots.pparam_update, None);
         assert_eq!(p.roots.hard_fork, None);
         assert_eq!(
@@ -1253,7 +1261,8 @@ mod proposals_roots_tests {
         cbor.extend_from_slice(&SNOTHING);
         cbor.extend_from_slice(&SNOTHING);
         cbor.push(0x80);
-        let err = decode_proposals_with_roots(&cbor).expect_err("must reject array(2)");
+        let err =
+            decode_proposals_with_roots(&cbor, Era::Conway).expect_err("must reject array(2)");
         let msg = err.to_string();
         assert!(
             msg.contains("grPParamUpdate") && msg.contains("StrictMaybe"),
@@ -1265,9 +1274,50 @@ mod proposals_roots_tests {
     /// chain that has never enacted anything (e.g. a fresh devnet).
     #[test]
     fn all_snothing_roots_decode_to_an_empty_proposals_set() {
-        let p = decode_proposals_with_roots(&proposals_cbor([None; 4], &[0x80])).expect("decode");
+        let p = decode_proposals_with_roots(&proposals_cbor([None; 4], &[0x80]), Era::Conway)
+            .expect("decode");
         assert!(p.actions.is_empty());
         assert_eq!(p.roots, HaskellGovRoots::default());
+    }
+
+    /// A `GovActionState` without votes whose action is the item `action`.
+    fn action_state(action: &[u8]) -> Vec<u8> {
+        [
+            &[0x87, 0x82, 0x58, 0x20][..],
+            &[0xa1; 32],
+            &[0x00, 0xa0, 0xa0, 0xa0, 0x84, 0x00, 0x58, 0x1d, 0xe0],
+            &[0x77; 28],
+            action,
+            &[0x82, 0x61, b'u', 0x58, 0x20],
+            &[0; 32],
+            &[0x05, 0x0b],
+        ]
+        .concat()
+    }
+
+    /// A Dijkstra state holds what the Dijkstra ledger lets a transaction propose: a hard fork to
+    /// 13 (`decodeProtVer @era`, `BaseTypes.hs` L254-264) and the parameters 34 to 56. Both
+    /// places an action is in are read with the era of the state.
+    #[test]
+    fn the_actions_of_a_state_are_read_as_those_of_its_era() {
+        let hard_fork = |major| vec![0x83, 0x01, 0xf6, 0x82, major, 0x00];
+        let parameter = |key| vec![0x84, 0x00, 0xf6, 0xa1, 0x18, key, 0xf6, 0xf6];
+        for (action, conway, dijkstra) in [
+            (hard_fork(12), true, true),
+            (hard_fork(13), false, true),
+            (hard_fork(14), false, false),
+            (parameter(38), false, true),
+            (parameter(57), false, false),
+        ] {
+            let list = [&[0x81][..], &action_state(&action)].concat();
+            let proposals = proposals_cbor([None; 4], &list);
+            for (era, accepted) in [(Era::Conway, conway), (Era::Dijkstra, dijkstra)] {
+                let read = decode_proposals_with_roots(&proposals, era);
+                assert_eq!(read.is_ok(), accepted, "{era:?} {action:x?}: {read:?}");
+                let read = decode_gov_action_state_seq(&list, era);
+                assert_eq!(read.is_ok(), accepted, "{era:?} {action:x?}: {read:?}");
+            }
+        }
     }
 
     /// A Constitution whose guardrail script is the item `script`.
