@@ -28,3 +28,32 @@ pub fn idle() -> Option<Duration> {
     let since_base = BASE.get()?.elapsed();
     Some(since_base.saturating_sub(Duration::from_millis(last)))
 }
+
+/// A step that takes this long is logged, see [`Steps`].
+const LONG_STEP: Duration = Duration::from_secs(1);
+
+/// Logs every step of a start that took a second or more, so that a slow start says
+/// where its time went.
+#[derive(Debug)]
+pub struct Steps {
+    since: Instant,
+}
+
+impl Steps {
+    /// The first step begins now.
+    pub fn begin() -> Self {
+        Self {
+            since: Instant::now(),
+        }
+    }
+
+    /// The step that began with the last call, or with [`Self::begin`], is done.
+    pub fn done(&mut self, step: &'static str) {
+        mark();
+        let took = self.since.elapsed();
+        if took >= LONG_STEP {
+            tracing::info!(took_ms = took.as_millis() as u64, "Start: {step} done");
+        }
+        self.since = Instant::now();
+    }
+}

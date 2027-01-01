@@ -64,13 +64,28 @@ fn spend_into(
     fee: u64,
     datum: OutputDatum,
 ) -> Transaction {
+    let mut output = out(sk, coin - fee);
+    output.datum = datum;
+    spend_to(sk, input, fee, output)
+}
+
+/// A transaction that spends `input` into `output` alone.
+fn spend_to(
+    sk: &PaymentSigningKey,
+    input: TransactionInput,
+    fee: u64,
+    output: TransactionOutput,
+) -> Transaction {
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
     tx.era = Era::Conway;
     tx.body.inputs = vec![input];
-    let mut output = out(sk, coin - fee);
-    output.datum = datum;
     tx.body.outputs = vec![output];
     tx.body.fee = Lovelace(fee);
+    signed(sk, tx)
+}
+
+/// `tx` with the hash of its body and the signature of `sk`.
+fn signed(sk: &PaymentSigningKey, mut tx: Transaction) -> Transaction {
     let raw = dugite_serialization::encode_transaction_body(&tx.body);
     tx.hash = blake2b_256(&raw);
     tx.raw_body_cbor = Some(raw);
@@ -101,6 +116,16 @@ pub(super) async fn deliver_tx(
     block_no: u64,
     tx: Transaction,
 ) -> (u64, Hash32) {
+    deliver_txs(h, tip, block_no, vec![tx]).await
+}
+
+/// As [`deliver_tx`], with all of `txs` in the block.
+async fn deliver_txs(
+    h: &mut Harness,
+    tip: (u64, Hash32),
+    block_no: u64,
+    txs: Vec<Transaction>,
+) -> (u64, Hash32) {
     let nonce = h
         .node
         .ledger_state
@@ -125,7 +150,7 @@ pub(super) async fn deliver_tx(
             super::era_tag_tests::wire_block_no(block_no),
             tip.1,
             &nonce,
-            vec![tx.clone()],
+            txs.clone(),
         )
         .expect("forge");
         let block = h.decode(&cbor).expect("decodes");
@@ -3188,6 +3213,199 @@ async fn a_start_reads_the_utxo_set_once() {
     assert_eq!(ls.utxo.utxo_set.store().unwrap().full_scans(), 1);
     ls.rebuild_stake_distribution();
     assert!(ls.certs.stake_distribution.stake_map == kept);
+}
+
+/// An output of [`key`] whose stake goes to `stake`.
+fn staked_by(stake: u8, coin: u64) -> TransactionOutput {
+    let mut output = out(&key(), coin);
+    output.address = Address::Base(dugite_primitives::address::BaseAddress {
+        network: NetworkId::Testnet,
+        payment: Credential::VerificationKey(key().verification_key().hash()),
+        stake: Credential::VerificationKey(dugite_primitives::hash::Hash28::from_bytes(
+            [stake; 28],
+        )),
+    });
+    output
+}
+
+/// A transaction with a script that fails, as it says: it takes `collateral` and makes
+/// `back` of it, and neither spends `input` nor makes `output`.
+fn failed(
+    input: TransactionInput,
+    output: TransactionOutput,
+    collateral: TransactionInput,
+    back: TransactionOutput,
+) -> Transaction {
+    use dugite_primitives::transaction::{ExUnits, PlutusData, Redeemer, RedeemerTag};
+    let lam = |body| dugite_uplc::term::Term::Lam(std::rc::Rc::new(body));
+    let script = dugite_uplc::Program {
+        version: dugite_uplc::Program::version_triple(1, 0, 0),
+        term: lam(lam(dugite_uplc::term::Term::Error)),
+    }
+    .to_cbor()
+    .expect("encodes");
+    let policy = dugite_primitives::hash::blake2b_224_tagged(1, &script);
+    let name = dugite_primitives::value::AssetName(b"T".to_vec());
+
+    let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+    tx.era = Era::Conway;
+    tx.is_valid = false;
+    tx.body.fee = Lovelace(400_000);
+    tx.body.inputs = vec![input];
+    tx.body.outputs = vec![output];
+    let token = std::collections::BTreeMap::from([(name.clone(), 1)]);
+    tx.body.outputs[0].value.multi_asset.insert(policy, token);
+    tx.body
+        .mint
+        .insert(policy, std::collections::BTreeMap::from([(name, 1)]));
+    tx.body.collateral = vec![collateral];
+    tx.body.collateral_return = Some(back);
+    tx.witness_set.plutus_v1_scripts = vec![script];
+    tx.witness_set.redeemers = vec![Redeemer {
+        tag: RedeemerTag::Mint,
+        index: 0,
+        data: PlutusData::Integer(0.into()),
+        ex_units: ExUnits {
+            mem: 100_000,
+            steps: 50_000_000,
+        },
+    }];
+    tx.body.script_data_hash = Some(dugite_serialization::compute_script_data_hash(
+        &tx.witness_set.redeemers,
+        &[],
+        &plutus_v1_costs(),
+        true,
+        false,
+        false,
+        None,
+        None,
+        true,
+    ));
+    signed(&key(), tx)
+}
+
+fn plutus_v1_costs() -> dugite_primitives::transaction::CostModels {
+    dugite_primitives::transaction::CostModels {
+        plutus_v1: Some(vec![100; 166]),
+        ..Default::default()
+    }
+}
+
+/// The replay of a start keeps the address index, the count and the stake by itself: they
+/// are those of the outputs, and the set was read only when the store was opened. The
+/// replayed blocks move stake from one credential to another and back, through the chunk
+/// files as well as through the VolatileDB. In each half one block has an output that is
+/// made and spent in it, and a transaction that fails and gets a part of its collateral back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_with_a_replay_reads_the_utxo_set_once() {
+    let (mut h, mut tip, mut number) = node_with_an_immutable_block(lsm()).await;
+    let mut input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x46; 32]),
+        index: 0,
+    };
+    let mut coin = 50_000_000;
+    let mut pledge = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x47; 32]),
+        index: 0,
+    };
+    let mut pledged = 20_000_000;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let output = staked_by(1, coin);
+        ls.utxo.utxo_set.insert(input.clone(), output);
+        let output = staked_by(4, pledged);
+        ls.utxo.utxo_set.insert(pledge.clone(), output);
+        ls.epochs.protocol_params.cost_models = plutus_v1_costs();
+        ls.rebuild_stake_distribution();
+    }
+    h.node.save_ledger_snapshot().await;
+    let saved = h.ledger_tip_point().await;
+    for (block, stake) in [2, 1, 2, 3, 1, 3].into_iter().enumerate() {
+        number += 1;
+        let mut txs = vec![];
+        // The first is in the chunk files, the last in the VolatileDB.
+        if block == 0 || block == 5 {
+            pledged -= 1_000_000;
+            let back = staked_by(if block == 0 { 5 } else { 6 }, pledged);
+            let tx = failed(input.clone(), staked_by(7, coin - 400_000), pledge, back);
+            pledge = TransactionInput {
+                transaction_id: tx.hash,
+                index: 1,
+            };
+            coin -= 400_000;
+            let passing = spend_to(&key(), input, 400_000, staked_by(8, coin));
+            input = TransactionInput {
+                transaction_id: passing.hash,
+                index: 0,
+            };
+            txs.extend([tx, passing]);
+        }
+        coin -= 400_000;
+        let tx = spend_to(&key(), input, 400_000, staked_by(stake, coin));
+        input = TransactionInput {
+            transaction_id: tx.hash,
+            index: 0,
+        };
+        txs.push(tx);
+        tip = deliver_txs(&mut h, tip, number, txs).await;
+        h.node.run_background_maintenance().await;
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.persist().expect("persist ImmutableDB");
+        db.sync_volatile_wal().expect("sync VolatileDB WAL");
+        let immutable = db.get_immutable_tip_point().expect("blocks");
+        assert!(immutable.slot() > saved.slot(), "control: chunk files too");
+        assert!(
+            immutable.slot() < Some(SlotNo(tip.0)),
+            "control: and volatile"
+        );
+    }
+    let image = tempfile::tempdir().expect("tempdir");
+    copy_image(h.dir.path(), image.path());
+
+    let mut node = build_node(image.path(), lsm());
+    assert_eq!(node.ledger_state.read().await.tip.point, saved);
+    let (_stop, stopped) = watch::channel(false);
+    node.replay_ledger_from_storage(stopped).await;
+
+    let mut ls = node.ledger_state.write().await;
+    assert_eq!(ls.tip.point, Point::Specific(SlotNo(tip.0), tip.1));
+    let set = &ls.utxo.utxo_set;
+    assert_eq!(set.store().unwrap().full_scans(), 1);
+    let at = |set: &dugite_ledger::utxo::UtxoSet| {
+        let found = |stake| set.utxos_at_address(&staked_by(stake, 1).address).len();
+        let found = [1, 2, 3, 4, 5, 6, 7, 8].map(found);
+        (set.len(), set.address_index_size(), found)
+    };
+    let kept = at(set);
+    assert_eq!(kept.2, [0, 0, 1, 0, 0, 1, 0, 0]);
+    // A credential that has lost all its stake may be left with none.
+    let with_stake = |ls: &dugite_ledger::LedgerState| {
+        let mut stake = ls.certs.stake_distribution.stake_map.clone();
+        stake.retain(|_, coin| coin.0 > 0);
+        (stake, ls.epochs.ptr_stake.clone())
+    };
+    let stake = with_stake(&ls);
+    ls.rebuild_address_index_and_stake();
+    assert_eq!(at(&ls.utxo.utxo_set), kept);
+    assert!(with_stake(&ls) == stake);
+    drop(ls);
+    assert_eq!(sorted_utxo(&node).await, sorted_utxo(&h.node).await);
+}
+
+/// A short replay keeps the index of a store. The index of a set in memory has a list for each
+/// address, in which a spent output is searched for: that one is made at the end.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_store_keeps_its_index_in_a_short_replay() {
+    let mut in_memory = lsm();
+    in_memory.utxo.backend = dugite_storage::UtxoBackend::InMemory;
+    for (storage, keeps) in [(lsm(), true), (in_memory, false)] {
+        let (h, _, _) = node_with_an_immutable_block(storage).await;
+        let tip = h.node.ledger_state.read().await.tip.clone();
+        assert!(tip.point != Point::Origin);
+        assert_eq!(h.node.replay_keeps_index(&tip).await, keeps);
+    }
 }
 
 /// The ledger snapshots and the store's snapshots in `db`, with what is in them. (A start

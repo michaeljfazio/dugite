@@ -186,7 +186,13 @@ async fn a_store_that_cannot_be_read_ends_the_startup_with_the_reason() {
     let mut node = build_node(c.image.path(), c.storage.clone());
     empty_the_run_files(&c.image.path().join("db").join("utxo-store").join("active"));
     node.stop_run_after_replay_for_test = true;
-    let e = node.run().await.expect_err("the node must stop");
+    let spent = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x45; 32]),
+        index: 0,
+    };
+    let read = super::chunk_replay_start_tests::reads(&node, spent);
+    let ran = super::sync::REPLAY_STEP_FOR_TEST.scope(read, node.run());
+    let e = ran.await.expect_err("the node must stop");
     let e = e.to_string();
     let reason = "halted during startup replay: UTxO store ";
     assert!(e.starts_with(reason), "{e}");
