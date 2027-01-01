@@ -45,7 +45,6 @@ use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::Transaction;
-use dugite_storage::EndorserBlocks;
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tracing::{debug, error, info};
 
@@ -55,7 +54,7 @@ use super::forge_check::{BuiltOn, Elected, ForgeContext, ForgeMode, LeadershipCh
 use super::forge_clock::SlotSignal;
 use super::forge_snapshot::{forge_snapshots, horizon_at, select_time, Room, SELECT_FOR};
 use super::forging_control::{ForgingControl, ForgingSession};
-use super::leios::own::OwnEndorserBlock;
+use super::leios::own::{Endorsed, OwnEndorserBlock};
 use super::leios::LeiosNet;
 use super::pool_sync::PoolSync;
 use super::visible_chain::TipLedger;
@@ -204,7 +203,7 @@ impl Forger {
         is_tip: bool,
         limit: Limit<'_>,
         certified: Option<&EndorsedState>,
-    ) -> Option<Chosen> {
+    ) -> Option<Chosen<Endorsed>> {
         let mut base = match certified {
             Some(after) => LedgerView::endorsed(on.state(), after)?,
             None => on.view()?,
@@ -303,10 +302,9 @@ impl Forger {
     /// block that `tip` announces, if a header may certify it at `slot`, if we have made its
     /// certificate of the votes, if we have all of it, and if it applies to our ledger.
     ///
-    /// The certificate does not wait for the ledger: if the slot begins first, the block has the
-    /// certificate and nothing else (`TraceEndorserBlockCutShort`). The applying ends on its own
-    /// then. cardano-node reads the endorser block before it looks at the time; here a slow disk
-    /// is no reason to be late either.
+    /// The certificate waits neither for the disk nor for the ledger: if the slot begins first, the
+    /// block has the certificate and nothing else (`TraceEndorserBlockCutShort`). The reading and
+    /// the applying end on their own then.
     async fn certify(
         &self,
         tip: &Arc<TipLedger>,
@@ -324,10 +322,7 @@ impl Forger {
                  certify",
             );
         };
-        // The store can be writing for a while, and if it does not answer in time, nobody knows
-        // whether we could use a block with this certificate ourselves.
-        let store = Arc::clone(&net.store);
-        if until(is_over, move || store.is_complete(point)).await != Some(true) {
+        if !net.store.is_complete_and_volatile(point) {
             no_endorser_block();
             return None;
         }
@@ -411,9 +406,7 @@ impl Forger {
                 block: transactions,
                 endorser_block,
             } = chosen;
-            // Of 12 MB of transactions: not in the slot itself.
-            let endorser_block =
-                tokio::task::block_in_place(|| OwnEndorserBlock::of(&endorser_block));
+            let endorser_block = OwnEndorserBlock::made_of(endorser_block);
             debug!(
                 target: "forge",
                 slot = slot.0,

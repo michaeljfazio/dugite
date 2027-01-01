@@ -27,13 +27,13 @@ const LATE_GRACE: TimeDelta = TimeDelta::seconds(60);
 
 /// `leiosVoteWindow`: from when to when votes on an endorser block are passed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Window {
+pub(in crate::node) struct Window {
     pub(super) from: DateTime<Utc>,
     until: DateTime<Utc>,
 }
 
 impl Window {
-    pub(super) fn of(onset: DateTime<Utc>, limits: &EndorserBlockLimits) -> Self {
+    pub(in crate::node) fn of(onset: DateTime<Utc>, limits: &EndorserBlockLimits) -> Self {
         let ms = |ms: u64| TimeDelta::milliseconds(ms.try_into().unwrap_or(i64::MAX / 8));
         let from = onset + ms(limits.announcement_period_ms) * 3;
         let until = from + ms(limits.vote_period_ms) + ms(limits.diffusion_period_ms);
@@ -182,7 +182,7 @@ impl Votes {
 }
 
 /// A vote that an honest peer can have sent, but for its signature.
-pub(super) struct Admitted {
+pub(in crate::node) struct Admitted {
     pub vote: LeiosVote,
     pub slot: SlotNo,
     pub window: Window,
@@ -202,7 +202,7 @@ pub(in crate::node) enum AddedVote {
 impl LeiosNet {
     /// Passes a vote on if it is new and valid, and makes the certificate if it is the one that
     /// was missing. That one is invalid is the fault of the peer that sent it.
-    pub(super) async fn add_vote(self: &Arc<Self>, admitted: Admitted) -> AddedVote {
+    pub(in crate::node) async fn add_vote(self: &Arc<Self>, admitted: Admitted) -> AddedVote {
         let Admitted {
             vote,
             slot,

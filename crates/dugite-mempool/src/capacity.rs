@@ -140,27 +140,36 @@ impl EndorserBlockMeasure {
 }
 
 /// The transactions that the forger takes: those of the block, and those after them that go into
-/// the endorser block that it announces.
-#[derive(Debug, Default)]
-pub struct Chosen {
+/// the endorser block that it announces, each as the forger wants it there.
+#[derive(Debug)]
+pub struct Chosen<E> {
     pub block: Vec<Transaction>,
-    pub endorser_block: Vec<Transaction>,
+    pub endorser_block: Vec<E>,
+}
+
+impl<E> Default for Chosen<E> {
+    fn default() -> Self {
+        Self {
+            block: Vec::new(),
+            endorser_block: Vec::new(),
+        }
+    }
 }
 
 /// Fills a block and then an endorser block, as `snapshotPartitionWithInitialPayload` cuts the
 /// mempool (ouroboros-consensus 12.0.1 `Mempool/Impl/Common.hs`): the first transaction that does
 /// not fit the block is the first of the endorser block, whatever comes after it, and the first
 /// one that does not fit there is the last one looked at.
-pub(crate) struct Filling {
+pub(crate) struct Filling<E> {
     block: TxMeasure,
     endorser_block: Option<EndorserBlockMeasure>,
     in_block: TxMeasure,
     in_endorser_block: EndorserBlockMeasure,
     block_is_full: bool,
-    pub(crate) chosen: Chosen,
+    pub(crate) chosen: Chosen<E>,
 }
 
-impl Filling {
+impl<E> Filling<E> {
     pub(crate) fn new(block: TxMeasure, endorser_block: Option<EndorserBlockMeasure>) -> Self {
         Self {
             block,
@@ -177,7 +186,12 @@ impl Filling {
     }
 
     /// `false` if it fits neither.
-    pub(crate) fn take(&mut self, tx: &Transaction, measure: TxMeasure) -> bool {
+    pub(crate) fn take(
+        &mut self,
+        tx: &Transaction,
+        measure: TxMeasure,
+        endorse: impl FnOnce(&Transaction) -> E,
+    ) -> bool {
         if !self.block_is_full {
             let with = self.in_block.plus(measure);
             if with.fits_within(&self.block) {
@@ -213,7 +227,7 @@ impl Filling {
             return false;
         }
         self.in_endorser_block = with;
-        self.chosen.endorser_block.push(tx.clone());
+        self.chosen.endorser_block.push(endorse(tx));
         true
     }
 }
@@ -500,7 +514,9 @@ mod tests {
         let tx = Transaction::empty_with_hash(dugite_primitives::hash::Hash32::ZERO);
         let fill = |block, endorser_block, measures: &[TxMeasure]| {
             let mut filling = Filling::new(block, endorser_block);
-            let taken = measures.iter().take_while(|m| filling.take(&tx, **m));
+            let taken = measures
+                .iter()
+                .take_while(|m| filling.take(&tx, **m, Transaction::clone));
             let taken = taken.count();
             assert_eq!(taken, filling.len());
             let Chosen {

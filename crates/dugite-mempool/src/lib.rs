@@ -2188,7 +2188,8 @@ impl Mempool {
     /// the caller has the ledger state to measure them in; the running total is bounded by
     /// `block` like every other dimension of the block (#1889).
     ///
-    /// What does not fit the block goes into the endorser block, if it has one.
+    /// What does not fit the block goes into the endorser block, if it has one, as `endorse` makes
+    /// it. That is done for each tx as it is taken, so the work is over when `is_over` ends it.
     ///
     /// `accept` also decides about the txs that need an output of one it refused. Until the pool
     /// is synced with a block it has the txs of that block, and with them refused the output can
@@ -2196,14 +2197,15 @@ impl Mempool {
     /// nothing but the ledger state).
     ///
     /// No candidate is judged once `is_over`: the block takes what was accepted by then.
-    pub fn choose_for_block(
+    pub fn choose_for_block<E>(
         &self,
         max_count: usize,
         block: TxMeasure,
         endorser_block: Option<EndorserBlockMeasure>,
         is_over: &dyn Fn() -> bool,
         mut accept: impl FnMut(&Arc<Transaction>) -> Option<u64>,
-    ) -> Chosen {
+        endorse: impl Fn(&Transaction) -> E,
+    ) -> Chosen<E> {
         // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
         let order: Vec<TransactionHash> = {
             let order = self.order.read();
@@ -2244,7 +2246,7 @@ impl Mempool {
                     ref_scripts_bytes,
                 };
                 // A strict prefix: nothing after a transaction that does not fit is looked at.
-                if !filling.take(&entry.tx, measure) {
+                if !filling.take(&entry.tx, measure, &endorse) {
                     break;
                 }
             }
@@ -2282,7 +2284,7 @@ impl Mempool {
             ex_steps: max_block_ex_steps,
             ref_scripts_bytes: max_block_ref_scripts,
         };
-        self.choose_for_block(max_count, block, None, is_over, accept)
+        self.choose_for_block(max_count, block, None, is_over, accept, |_| ())
             .block
     }
 

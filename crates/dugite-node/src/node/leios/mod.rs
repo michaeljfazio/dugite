@@ -18,7 +18,7 @@ pub(super) mod fetching;
 pub(super) mod notified;
 pub(super) mod own;
 pub(super) mod serving;
-mod votes;
+pub(super) mod votes;
 pub(super) mod voting;
 
 use std::collections::{HashMap, HashSet};
