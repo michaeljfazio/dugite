@@ -17,7 +17,7 @@
   "LastKnownBlockVersion-Major": 10,
   "LastKnownBlockVersion-Minor": 0,
   "LastKnownBlockVersion-Alt": 0,
-  "MinNodeVersion": "11.2.2",
+  "MinNodeVersion": "12.0.1",
   "TestShelleyHardForkAtEpoch": 0,
   "TestAllegraHardForkAtEpoch": 0,
   "TestMaryHardForkAtEpoch": 0,

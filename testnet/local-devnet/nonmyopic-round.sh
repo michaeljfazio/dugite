@@ -24,17 +24,17 @@
 # About 55 minutes with the 400-slot epochs.
 #
 # Usage: ./nonmyopic-round.sh          (stops a running devnet and sets up a new one)
-#        LD_GENESIS_ORACLE_DIR=...     another copy of cardano-node 11.2.4
+#        LD_GENESIS_ORACLE_DIR=...     another copy of cardano-node 12.0.1
 #
 # Exit 0: all replies the same. 1: a reply differs. 2: not measured, which is not a pass.
 set +e
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 
 export LD_SHELLEY_SPEC_EXTRA="$PWD/config/spec/overlays/nopt-2.json"
-. ./lib/oracle-11.2.4.sh
+. ./lib/oracle-pinned.sh
 . ./lib/common.sh
 set +e
-(require_pinned_11_2_4) || exit 2
+(require_pinned_oracle) || exit 2
 require_oracle
 
 step() { echo; echo "########## $* ##########"; date -u +%H:%M:%SZ; }

@@ -41,11 +41,11 @@ the soak ends).
 
 ## Prerequisites
 
-- The Haskell oracle: by default cardano-node 11.2.2 with cardano-cli 11.7.0.0,
-  read from `$HOME/.local/opt/cardano-node-11.2.2/bin/` unless
+- The Haskell oracle: by default cardano-node 12.0.1 with cardano-cli 12.0.0.0,
+  read from `$HOME/.cache/dugite-oracle/cardano-node-12.0.1/bin/` unless
   `CARDANO_NODE_BIN` / `CARDANO_CLI_BIN` name other binaries. The cardano-node
-  11.0.1 / cardano-cli 11.0.0 line stays available with `LD_ORACLE=11.0.1`
-  (binaries from `$PATH`). See `testnet/local-devnet/README.md`
+  11.2.2 and 11.0.1 lines stay available with `LD_ORACLE=11.2.2` and
+  `LD_ORACLE=11.0.1`. See `testnet/local-devnet/README.md`
 - `target/release/dugite-node` built (`cargo build --release` from the repo root)
 - `jq` for JSON manipulation
 - ~2 GB of free disk for the soak
