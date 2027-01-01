@@ -128,7 +128,7 @@ pub enum QueryResult {
         /// Go snapshot (two epochs ago)
         snap_go: Box<SnapshotStakeData>,
         /// Snapshot fee (lovelace unclaimed at last epoch boundary)
-        snap_fee: u64,
+        snap_fee: i128,
         /// `UTxOState.utxosGovState` — the real `ConwayGovState`, shared with
         /// `GetGovState` (tag 24) via `gov_state_snapshot()` (#1027).
         gov: Box<GovStateSnapshot>,
@@ -171,7 +171,7 @@ pub enum QueryResult {
         /// Go snapshot (two epochs ago)
         snap_go: Box<SnapshotStakeData>,
         /// Snapshot fee (lovelace unclaimed at last epoch boundary)
-        snap_fee: u64,
+        snap_fee: i128,
         /// See [`QueryResult::DebugEpochState::gov`].
         gov: Box<GovStateSnapshot>,
         /// See [`QueryResult::DebugEpochState::retiring`].
@@ -274,7 +274,7 @@ pub enum QueryResult {
     /// would make every filtered answer report σ = 1.
     PoolDistr2 {
         pools: Vec<PoolDistrEntry>,
-        total_active_stake: u64,
+        total_active_stake: u128,
     },
     /// GetStakeDistribution2 (tag 37) — `poolsByTotalStakeFraction`.
     ///
@@ -286,7 +286,7 @@ pub enum QueryResult {
     /// `ssTotalActiveStake`.
     StakeDistribution2 {
         pools: Vec<StakePoolSnapshot>,
-        total_active_stake: u64,
+        total_active_stake: u128,
     },
     /// GetMaxMajorProtocolVersion (tag 38): plain integer
     MaxMajorProtocolVersion(u32),
@@ -456,9 +456,9 @@ pub struct EraBound {
 #[derive(Debug, Clone, Default)]
 pub struct StakeSnapshotsResult {
     pub pools: Vec<PoolStakeSnapshotEntry>,
-    pub total_mark_stake: u64,
-    pub total_set_stake: u64,
-    pub total_go_stake: u64,
+    pub total_mark_stake: u128,
+    pub total_set_stake: u128,
+    pub total_go_stake: u128,
 }
 
 /// Per-pool stake across mark/set/go snapshots
@@ -593,7 +593,7 @@ pub struct PulsingPoolRewardInfo {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PulsingRewardUpdateSnapshot {
-    pub fees: u64,
+    pub fees: i128,
     pub rew_prot_ver: (u64, u64),
     /// `rewNonMyopic` — `esNonMyopic` as it stood when the pulser started.
     pub rew_non_myopic: NonMyopicSnapshot,
@@ -680,8 +680,8 @@ impl CompletedRewardUpdateSnapshot {
     /// The wire `deltaF` for a frozen fee pot: Haskell's in-memory
     /// `deltaF = invert (toDeltaCoin feesSS)` passed through
     /// `EncCBOR RewardUpdate`'s `invert df`, i.e. `+feesSS`.
-    pub fn wire_delta_fee(fees_ss: u64) -> i128 {
-        i128::from(fees_ss)
+    pub fn wire_delta_fee(fees_ss: i128) -> i128 {
+        fees_ss
     }
 }
 
@@ -719,7 +719,7 @@ pub struct PoolSnapshotEntry {
     /// must be reduced by their gcd: a live pool at 60% of 27001412116144820 encodes
     /// as 4050148044961077/6750353029036205, not as the unreduced pair.
     pub ratio_num: u64,
-    pub ratio_den: u64,
+    pub ratio_den: u128,
     /// `selfDelegatedOwners` — pool owners that delegate to this very pool.
     pub self_delegated_owners: Vec<Vec<u8>>,
     /// `selfDelegatedOwnersStake` — their combined stake.
@@ -1099,11 +1099,11 @@ pub struct LedgerStateDetail {
     /// `utxosInstantStake` — `(credential_type, credential_hash, lovelace)`.
     pub instant_stake: Vec<(u8, [u8; 28], u64)>,
     /// `utxosDeposited`.
-    pub deposited: u64,
+    pub deposited: i128,
     /// `utxosFees`.
-    pub fees: u64,
+    pub fees: i128,
     /// `utxosDonation`.
-    pub donation: u64,
+    pub donation: i128,
     /// `vsNumDormantEpochs`.
     pub num_dormant_epochs: u64,
     /// `DState.dsFutureGenDelegs`.
@@ -1673,7 +1673,7 @@ pub struct NodeStateSnapshot {
     pub pool_distr: Vec<PoolDistrEntry>,
     /// `pdTotalActiveStake` — the `set` snapshot's own `ssTotalActiveStake`,
     /// and the denominator of every `individualPoolStake` above.
-    pub pool_distr_total_active_stake: u64,
+    pub pool_distr_total_active_stake: u128,
     /// The pools of the same distribution that have a usable relay, as the governor's
     /// ledger peers are (`crate::ledger_peers::ledger_pools`). For `GetLedgerPeerSnapshot`.
     pub ledger_pools: Vec<LedgerPool>,
@@ -1753,7 +1753,7 @@ pub struct NodeStateSnapshot {
     /// Full per-credential go snapshot
     pub snap_go: SnapshotStakeData,
     /// Snapshot fee (unclaimed lovelace at last epoch boundary)
-    pub snap_fee: u64,
+    pub snap_fee: i128,
     /// Per-pool block counts for the current epoch (pool_id → count)
     pub epoch_blocks_by_pool: Vec<(Vec<u8>, u64)>,
     /// Per-pool blocks made in the PREVIOUS epoch (`nesBprev`, rendered by
@@ -1839,7 +1839,7 @@ pub struct NodeStateSnapshot {
     /// Lab nonce (32 bytes, derived from latest VRF output) for DebugChainDepState
     pub lab_nonce: Vec<u8>,
     /// `ssTotalActiveStake` of the live stake (`currentSnapshot`), for `GetStakeDistribution2`
-    pub total_active_stake: u64,
+    pub total_active_stake: u128,
     /// Per-stake-address reward accounts total for DebugEpochState
     pub total_rewards: u64,
     /// Number of active stake delegations for DebugEpochState

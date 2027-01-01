@@ -5653,7 +5653,7 @@ impl Node {
         if let Some(pool_id) = self.forging.pool_id().await {
             let ls = self.ledger_state.read().await;
             if let Some(ref set_snap) = ls.epochs.snapshots.set {
-                let total_stake: u64 = set_snap.pool_stake.values().map(|s| s.0).sum();
+                let total_stake = set_snap.total_active_stake();
                 let pool_stake = set_snap.pool_stake.get(&pool_id).map(|s| s.0).unwrap_or(0);
                 let relative_stake = if total_stake > 0 {
                     pool_stake as f64 / total_stake as f64

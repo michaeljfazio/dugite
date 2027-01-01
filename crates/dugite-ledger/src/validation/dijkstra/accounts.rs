@@ -7,7 +7,6 @@
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::network::NetworkId;
 use dugite_primitives::transaction::{AccountBalanceInterval, Certificate};
-use dugite_primitives::value::Lovelace;
 
 use super::{dijkstra_account_key, hex_encode, Accounts, Withdrawals};
 use crate::validation::ValidationError;
@@ -136,7 +135,8 @@ pub(crate) fn apply_direct_deposits(
             let account = hex_encode(address);
             return Err(format!("DirectDepositAccountsMissing: {account}"));
         };
-        *balance = Lovelace(balance.0.saturating_add(amount.0));
+        // `addCompactCoin`, a sum of `Word64`s.
+        *balance = balance.wrapping_add(*amount);
     }
     Ok(())
 }

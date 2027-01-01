@@ -218,6 +218,21 @@ pub fn circulation(max_lovelace_supply: u64, reserves: u64) -> i64 {
     )
 }
 
+/// `rPot = ssFee <> deltaR1` (`PulsingReward.hs`).
+///
+/// The fees of an epoch may be negative ([`dugite_primitives::value::Pot`]), and the sum is an
+/// `Integer` upstream. A negative sum needs transactions that were applied unjudged and returned
+/// more collateral than the whole expansion.
+///
+/// A panic here is no rule. cardano-node goes on with a sum beyond `Word64` or below 0, and fails
+/// at the boundary if a registered account has a negative reward (`compactCoinOrError`). Without
+/// one it goes on then too: where no pool with blocks is in the `go` snapshot, where all are below
+/// their pledge, or where their accounts are not registered.
+pub(crate) fn reward_pot(delta_r1: u64, fees: i128) -> u64 {
+    u64::try_from(i128::from(delta_r1) + fees)
+        .expect("the reward pot of the epoch is no amount that can be paid")
+}
+
 /// Compute [`MonetaryStep`] from the inputs `startStep` freezes.
 ///
 /// `d >= 4/5` is tested in exact rational form (`5*d_num >= 4*d_den`), matching
@@ -230,7 +245,7 @@ pub fn start_step_monetary(
     d: (u64, u64),
     active_slot_coeff: (u64, u64),
     reserves: u64,
-    epoch_fees: u64,
+    epoch_fees: i128,
     blocks_made: u64,
     slots_per_epoch: u64,
     max_lovelace_supply: u64,
@@ -264,7 +279,7 @@ pub fn start_step_monetary(
         )
     };
 
-    let r_pot = expansion + epoch_fees;
+    let r_pot = reward_pot(expansion, epoch_fees);
     let delta_t1 = Rat::from_i128(tau.0 as i128, tau.1.max(1) as i128)
         .mul(&Rat::from_i128(r_pot as i128, 1))
         .floor_u64();
@@ -915,7 +930,7 @@ mod tests {
 
     fn sample_snapshot() -> RewardSnapShot {
         RewardSnapShot {
-            fees: Lovelace(1_000),
+            fees: dugite_primitives::value::Pot(1_000),
             protocol_version: (10, 0),
             non_myopic: super::super::non_myopic::NonMyopic::default(),
             delta_r1: Lovelace(3_000_000_000_000),
@@ -1095,7 +1110,7 @@ pub struct FreeVars {
 /// value that becomes `rewardPotNM` (#1067).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RewardSnapShot {
-    pub fees: Lovelace,
+    pub fees: dugite_primitives::value::Pot,
     /// `rewProtocolVersion` — `(major, minor)`, matching the wire's `array(2)`.
     pub protocol_version: (u64, u64),
     /// `rewNonMyopic`, the record before this epoch's update; in a finished update the one

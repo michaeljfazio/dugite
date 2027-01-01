@@ -672,7 +672,10 @@ fn test_fee_accumulation() {
         .apply_block(&block, BlockValidationMode::ApplyOnly)
         .unwrap();
 
-    assert_eq!(state.utxo.epoch_fees, Lovelace(200_000));
+    assert_eq!(
+        state.utxo.epoch_fees,
+        dugite_primitives::value::Pot(200_000)
+    );
 }
 
 #[test]
@@ -730,7 +733,7 @@ fn test_reward_calculation() {
 
     // Pool produced blocks proportional to its stake
     // expected_blocks = epoch_length * active_slot_coeff = 432000 * 0.05 = 21600
-    state.utxo.epoch_fees = Lovelace(500_000_000_000); // 500k ADA fees
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(500_000_000_000); // 500k ADA fees
     Arc::make_mut(&mut state.consensus.epoch_blocks_by_pool).insert(pool_id, 21600);
     state.consensus.epoch_block_count = 21600;
 
@@ -816,8 +819,8 @@ fn test_reward_calculation_no_blocks_no_rewards() {
     state.process_epoch_transition(EpochNo(3));
 
     // No blocks produced but some fees collected
-    state.utxo.epoch_fees = Lovelace(100_000_000); // Some fees from prior blocks
-                                                   // epoch_blocks_by_pool is empty — no pool produced blocks
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(100_000_000); // Some fees from prior blocks
+                                                                        // epoch_blocks_by_pool is empty — no pool produced blocks
     state.consensus.epoch_block_count = 0;
 
     // Epoch 3->4: computes rewards (deferred via RUPD)
@@ -896,7 +899,7 @@ fn test_expected_blocks_zero_clamped_to_one() {
     state.process_epoch_transition(EpochNo(3));
 
     // Simulate 1 block produced and some fees — should NOT panic
-    state.utxo.epoch_fees = Lovelace(500_000_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(500_000_000_000);
     Arc::make_mut(&mut state.consensus.epoch_blocks_by_pool).insert(pool_id, 1);
     state.consensus.epoch_block_count = 1;
 
@@ -986,7 +989,7 @@ fn test_reward_pledge_not_met_zero_rewards() {
     state.process_epoch_transition(EpochNo(3));
 
     // expected_blocks = 432000 * 0.05 = 21600
-    state.utxo.epoch_fees = Lovelace(500_000_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(500_000_000_000);
     Arc::make_mut(&mut state.consensus.epoch_blocks_by_pool).insert(pool_id, 21600);
     state.consensus.epoch_block_count = 21600;
     // Epoch 3->4: computes rewards (deferred via RUPD)
@@ -1060,7 +1063,7 @@ fn test_reward_operator_gets_registered_reward_account() {
     state.process_epoch_transition(EpochNo(3));
 
     // expected_blocks = 432000 * 0.05 = 21600
-    state.utxo.epoch_fees = Lovelace(500_000_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(500_000_000_000);
     Arc::make_mut(&mut state.consensus.epoch_blocks_by_pool).insert(pool_id, 21600);
     state.consensus.epoch_block_count = 21600;
     // Epoch 3->4: computes rewards (deferred via RUPD)
@@ -1133,7 +1136,7 @@ fn test_epoch_fee_reset_on_transition() {
     let mut state = LedgerState::new(params);
     state.epoch_length = 100;
 
-    state.utxo.epoch_fees = Lovelace(1_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(1_000_000);
     state.consensus.epoch_block_count = 10;
 
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
@@ -1142,7 +1145,7 @@ fn test_epoch_fee_reset_on_transition() {
 
     state.process_epoch_transition(EpochNo(1));
 
-    assert_eq!(state.utxo.epoch_fees, Lovelace(0));
+    assert_eq!(state.utxo.epoch_fees, dugite_primitives::value::Pot(0));
     assert_eq!(state.consensus.epoch_block_count, 0);
     assert!(state.consensus.epoch_blocks_by_pool.is_empty());
 }
@@ -4269,6 +4272,7 @@ fn test_utxo_stake_distribution_tracking() {
         .utxo
         .utxo_set
         .insert(genesis_input.clone(), genesis_output);
+    state.rebuild_stake_distribution();
 
     // Create a transaction that spends the genesis UTxO and creates new outputs
     let tx = Transaction {
@@ -5722,7 +5726,10 @@ fn test_invalid_tx_uses_collateral_for_fees_not_declared_fee() {
         .unwrap();
 
     // Fee should be the collateral amount (5 ADA), NOT the declared fee (0.2 ADA)
-    assert_eq!(state.utxo.epoch_fees, Lovelace(5_000_000));
+    assert_eq!(
+        state.utxo.epoch_fees,
+        dugite_primitives::value::Pot(5_000_000)
+    );
 }
 
 #[test]
@@ -5822,7 +5829,10 @@ fn test_invalid_tx_collateral_with_return() {
         .unwrap();
 
     // Fee should be 10M - 7M = 3M (collateral forfeited), NOT 500_000 (declared fee)
-    assert_eq!(state.utxo.epoch_fees, Lovelace(3_000_000));
+    assert_eq!(
+        state.utxo.epoch_fees,
+        dugite_primitives::value::Pot(3_000_000)
+    );
 }
 
 #[test]
@@ -5910,7 +5920,10 @@ fn test_invalid_tx_total_collateral_field() {
         .unwrap();
 
     // Fee should be the explicit total_collateral value
-    assert_eq!(state.utxo.epoch_fees, Lovelace(2_500_000));
+    assert_eq!(
+        state.utxo.epoch_fees,
+        dugite_primitives::value::Pot(2_500_000)
+    );
 }
 
 #[test]
@@ -7218,7 +7231,7 @@ fn test_reward_expansion_no_i128_overflow() {
     let mut state = LedgerState::new(params);
     state.epochs.reserves = Lovelace(MAX_LOVELACE_SUPPLY);
     state.consensus.epoch_block_count = 21600;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.epoch_length = 432000;
 
     // Set up minimal structures for calculate_and_distribute_rewards
@@ -7228,13 +7241,14 @@ fn test_reward_expansion_no_i128_overflow() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
 
@@ -7271,7 +7285,7 @@ fn test_reward_expansion_large_rho_numerator() {
     let mut state = LedgerState::new(params);
     state.epochs.reserves = Lovelace(MAX_LOVELACE_SUPPLY);
     state.consensus.epoch_block_count = 21600;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.epoch_length = 432000;
 
     let go_snapshot = StakeSnapshot {
@@ -7280,13 +7294,14 @@ fn test_reward_expansion_large_rho_numerator() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
 
@@ -7328,7 +7343,7 @@ fn test_treasury_cut_no_overflow() {
     let mut state = LedgerState::new(params);
     state.epochs.reserves = Lovelace(MAX_LOVELACE_SUPPLY);
     state.consensus.epoch_block_count = 21600;
-    state.utxo.epoch_fees = Lovelace(1_000_000_000_000); // 1M ADA in fees
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(1_000_000_000_000); // 1M ADA in fees
     state.epoch_length = 432000;
 
     let go_snapshot = StakeSnapshot {
@@ -7337,13 +7352,14 @@ fn test_treasury_cut_no_overflow() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
 
@@ -7688,7 +7704,7 @@ fn make_reward_test_state(
 #[test]
 fn test_reward_zero_reserves_no_expansion() {
     let mut state = make_reward_test_state(0, 3, 1000, 2, 10);
-    state.utxo.epoch_fees = Lovelace(1_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(1_000_000);
     let reserves_before = state.epochs.reserves.0;
     let treasury_before = state.epochs.treasury.0;
 
@@ -7707,13 +7723,14 @@ fn test_reward_zero_reserves_no_expansion() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
@@ -7734,7 +7751,7 @@ fn test_reward_zero_reserves_no_expansion() {
 #[test]
 fn test_reward_rho_zero_no_expansion() {
     let mut state = make_reward_test_state(10_000_000_000_000_000, 0, 1, 2, 10);
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     let reserves_before = state.epochs.reserves.0;
 
     let snapshot = StakeSnapshot {
@@ -7743,13 +7760,14 @@ fn test_reward_rho_zero_no_expansion() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
@@ -7764,7 +7782,7 @@ fn test_reward_rho_zero_no_expansion() {
 #[test]
 fn test_reward_tau_zero_no_treasury_cut() {
     let mut state = make_reward_test_state(10_000_000_000_000_000, 3, 1000, 0, 1);
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     let treasury_before = state.epochs.treasury.0;
 
     let snapshot = StakeSnapshot {
@@ -7773,13 +7791,14 @@ fn test_reward_tau_zero_no_treasury_cut() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
@@ -7799,7 +7818,7 @@ fn test_reward_tau_zero_no_treasury_cut() {
 #[test]
 fn test_reward_tau_one_all_to_treasury() {
     let mut state = make_reward_test_state(10_000_000_000_000_000, 3, 1000, 1, 1);
-    state.utxo.epoch_fees = Lovelace(100_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(100_000_000);
     let reserves_before = state.epochs.reserves.0;
     let treasury_before = state.epochs.treasury.0;
 
@@ -7809,13 +7828,14 @@ fn test_reward_tau_one_all_to_treasury() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
@@ -7840,7 +7860,7 @@ fn test_reward_tau_one_all_to_treasury() {
 fn test_reward_reserves_decrease_treasury_increase() {
     let initial_reserves = 13_000_000_000_000_000u64; // 13B ADA in reserves
     let mut state = make_reward_test_state(initial_reserves, 3, 1000, 2, 10);
-    state.utxo.epoch_fees = Lovelace(50_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(50_000_000);
     let reserves_before = state.epochs.reserves.0;
     let treasury_before = state.epochs.treasury.0;
 
@@ -7850,13 +7870,14 @@ fn test_reward_reserves_decrease_treasury_increase() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
@@ -7894,7 +7915,7 @@ fn test_reward_max_reserves_no_overflow() {
     // Test with maximum reserves (close to max supply)
     let max_reserves = MAX_LOVELACE_SUPPLY; // 45B ADA
     let mut state = make_reward_test_state(max_reserves, 3, 1000, 2, 10);
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
 
     let snapshot = StakeSnapshot {
         epoch: EpochNo(1),
@@ -7902,13 +7923,14 @@ fn test_reward_max_reserves_no_overflow() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
 
@@ -7927,7 +7949,7 @@ fn test_reward_treasury_tax_correct_amount() {
     // Verify that tau correctly deducts from expansion before distributing
     let initial_reserves = 10_000_000_000_000_000u64;
     let mut state = make_reward_test_state(initial_reserves, 3, 1000, 2, 10);
-    state.utxo.epoch_fees = Lovelace(100_000_000); // 100 ADA fees
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(100_000_000); // 100 ADA fees
     let treasury_before = state.epochs.treasury.0;
 
     let snapshot = StakeSnapshot {
@@ -7936,13 +7958,14 @@ fn test_reward_treasury_tax_correct_amount() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
@@ -8424,7 +8447,7 @@ fn test_all_dreps_abstain() {
         denominator: 2,
     };
     assert!(
-        !check_threshold(drep_yes, drep_total, &threshold),
+        !check_threshold(drep_yes, drep_total.into(), &threshold),
         "With total=0, threshold check should fail"
     );
 }
@@ -8535,7 +8558,7 @@ fn test_mix_yes_no_abstain_votes() {
         denominator: 100,
     };
     assert!(
-        check_threshold(drep_yes, drep_total, &threshold_67),
+        check_threshold(drep_yes, drep_total.into(), &threshold_67),
         "300/400 = 75% should meet 67% threshold"
     );
 
@@ -8545,7 +8568,7 @@ fn test_mix_yes_no_abstain_votes() {
         denominator: 100,
     };
     assert!(
-        !check_threshold(drep_yes, drep_total, &threshold_80),
+        !check_threshold(drep_yes, drep_total.into(), &threshold_80),
         "300/400 = 75% should not meet 80% threshold"
     );
 }
@@ -8916,7 +8939,7 @@ fn test_epoch_transition_resets_accumulators() {
     state.epoch_length = 100;
     state.epoch = EpochNo(0);
 
-    state.utxo.epoch_fees = Lovelace(1_000_000);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(1_000_000);
     state.consensus.epoch_block_count = 42;
     Arc::make_mut(&mut state.consensus.epoch_blocks_by_pool)
         .insert(Hash28::from_bytes([1; 28]), 10);
@@ -8927,7 +8950,7 @@ fn test_epoch_transition_resets_accumulators() {
 
     state.process_epoch_transition(EpochNo(1));
 
-    assert_eq!(state.utxo.epoch_fees, Lovelace(0));
+    assert_eq!(state.utxo.epoch_fees, dugite_primitives::value::Pot(0));
     assert_eq!(state.consensus.epoch_block_count, 0);
     assert!(state.consensus.epoch_blocks_by_pool.is_empty());
 }
@@ -9055,13 +9078,14 @@ pub(super) fn governance_test_state() -> LedgerState {
         pool_stake,
         pool_params: Arc::clone(&state.certs.pool_params),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -10721,13 +10745,14 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         pool_stake: set_pool_stake,
         pool_params: std::sync::Arc::new(std::collections::HashMap::new()),
         stake_distribution: std::sync::Arc::new(std::collections::HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
     // `mark` snapshot has DIFFERENT values — the test verifies we read
@@ -10740,13 +10765,14 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         pool_stake: mark_pool_stake,
         pool_params: std::sync::Arc::new(std::collections::HashMap::new()),
         stake_distribution: std::sync::Arc::new(std::collections::HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -10790,13 +10816,14 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         pool_stake: set_pool_stake,
         pool_params: std::sync::Arc::new(std::collections::HashMap::new()),
         stake_distribution: std::sync::Arc::new(std::collections::HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
     // `mark` snapshot — the value that becomes `nesPd` for epoch 11
@@ -10809,13 +10836,14 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         pool_stake: mark_pool_stake,
         pool_params: std::sync::Arc::new(std::collections::HashMap::new()),
         stake_distribution: std::sync::Arc::new(std::collections::HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -11738,13 +11766,14 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         pool_stake: mark_pool_stake,
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -11757,13 +11786,14 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         pool_stake: set_pool_stake,
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -11790,13 +11820,14 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         pool_stake: std::collections::HashMap::new(), // no pool_id entry
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -11809,13 +11840,14 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         pool_stake: set_pool_stake,
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -12857,13 +12889,14 @@ fn synthesize_pool_stake_snapshot(
         pool_stake,
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(stake_distribution),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     }
 }
@@ -14543,13 +14576,14 @@ fn test_reward_cross_validation_epoch_1239() {
         pool_stake: HashMap::new(),
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(FEES_1239),
+        epoch_fees: dugite_primitives::value::Pot::from(Lovelace(FEES_1239)),
         epoch_block_count: ACTUAL_BLOCKS,
         epoch_blocks_by_pool: Arc::new(blocks_by_pool),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
 
@@ -15702,7 +15736,7 @@ fn test_treasury_accumulates_at_correct_rate_no_double_counting() {
 
     for epoch_idx in 1..=9u32 {
         // Simulate fee accumulation for the epoch that just ended
-        state.utxo.epoch_fees = Lovelace(per_epoch_fees);
+        state.utxo.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(per_epoch_fees));
         state.consensus.epoch_block_count = actual_blocks_per_epoch;
 
         // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
@@ -15803,7 +15837,7 @@ fn test_treasury_value_snap_plus_rupd_no_double_count() {
     // path, each boundary applies its RUPD in-place and leaves pending = None.
     let mut treasury_history = vec![state.epochs.treasury.0];
     for epoch_idx in 1..=6u32 {
-        state.utxo.epoch_fees = Lovelace(per_epoch_fees);
+        state.utxo.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(per_epoch_fees));
         state.consensus.epoch_block_count = actual_blocks_per_epoch;
         // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
         state.epochs.rupd_pulser_started = true;
@@ -15842,7 +15876,7 @@ fn test_treasury_value_snap_plus_rupd_no_double_count() {
 
     // Advance one more epoch — should add one RUPD worth, not two.
     let treasury_before = state.epochs.treasury.0;
-    state.utxo.epoch_fees = Lovelace(per_epoch_fees);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(per_epoch_fees));
     state.consensus.epoch_block_count = actual_blocks_per_epoch;
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -15969,7 +16003,8 @@ fn test_treasury_donation_accumulates_correctly() {
 
     // Mid-epoch: donation is buffered, treasury is unchanged.
     assert_eq!(
-        state.utxo.pending_donations.0, donation_amount,
+        state.utxo.pending_donations.0,
+        i128::from(donation_amount),
         "Donation should sit in pending_donations mid-epoch"
     );
     assert_eq!(
@@ -16169,7 +16204,7 @@ fn test_epoch_fees_not_double_counted_through_snapshot_chain() {
     // prev_d=1.0 → d >= 0.8 → eta=1 → full expansion.
     // epoch0_fees are captured in ss_fee at SNAP rotation AFTER the RUPD, so they
     // do NOT contribute to this RUPD (ss_fee was 0 from genesis).
-    state.utxo.epoch_fees = Lovelace(epoch0_fees);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(epoch0_fees));
     state.consensus.epoch_block_count = actual_blocks;
     let mut blocks_by_pool = HashMap::new();
     blocks_by_pool.insert(Hash28::from_bytes([0x01; 28]), actual_blocks);
@@ -16191,7 +16226,7 @@ fn test_epoch_fees_not_double_counted_through_snapshot_chain() {
     // Boundary 1→2: no new fees.
     // RUPD fires using bprev=epoch0's blocks (2578), ss_fee=epoch0_fees (captured at 0→1 SNAP).
     // This is the FIRST and ONLY time epoch0_fees contribute to treasury.
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_block_count = 0;
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16229,7 +16264,7 @@ fn test_epoch_fees_not_double_counted_through_snapshot_chain() {
     // After rotation: go=mark1, set=mark2 (fees=0, blocks=0).
     // RUPD fires using set=mark2: effective_blocks=0 → expansion=0 → delta=0.
     // epoch0_fees must NOT appear again here.
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_block_count = 0;
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16249,7 +16284,7 @@ fn test_epoch_fees_not_double_counted_through_snapshot_chain() {
     );
 
     // Boundary 3→4: set=mark3 (fees=0, blocks=0) → also delta=0.
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_block_count = 0;
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16261,7 +16296,7 @@ fn test_epoch_fees_not_double_counted_through_snapshot_chain() {
     );
 
     // Boundary 4→5: set=mark4 (fees=0, blocks=0) → also delta=0.
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_block_count = 0;
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16343,7 +16378,7 @@ fn test_rupd_fires_at_first_epoch_canonical_treasury() {
     // sum(epoch_blocks_by_pool) for actual_blocks (not epoch_block_count).
     let epoch0_blocks = 4320u64;
     state.consensus.epoch_block_count = epoch0_blocks;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     let mut blocks_by_pool = HashMap::new();
     blocks_by_pool.insert(Hash28::from_bytes([0x01; 28]), epoch0_blocks);
     state.consensus.epoch_blocks_by_pool = Arc::new(blocks_by_pool);
@@ -16382,7 +16417,7 @@ fn test_rupd_fires_at_first_epoch_canonical_treasury() {
     // Boundary 1→2: expansion1 = floor(0.003 * r0); tc1 = floor(0.2 * expansion1).
     let _ = expansion0;
     state.consensus.epoch_block_count = 0;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
     state.process_epoch_transition(EpochNo(2));
@@ -16458,7 +16493,7 @@ fn test_rupd_compounding_treasury_over_three_epochs() {
     // Epoch 0→1: initial RUPD fires (GO=empty, bprev=empty, ss_fee=0).
     // prev_d=1.0 → d >= 0.8 → eta=1 → full expansion.
     state.consensus.epoch_block_count = full_blocks;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_blocks_by_pool = make_blocks(full_blocks);
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16479,7 +16514,7 @@ fn test_rupd_compounding_treasury_over_three_epochs() {
 
     // Epoch 1→2.
     state.consensus.epoch_block_count = full_blocks;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_blocks_by_pool = make_blocks(full_blocks);
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16493,7 +16528,7 @@ fn test_rupd_compounding_treasury_over_three_epochs() {
 
     // Epoch 2→3.
     state.consensus.epoch_block_count = full_blocks;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_blocks_by_pool = make_blocks(full_blocks);
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16507,7 +16542,7 @@ fn test_rupd_compounding_treasury_over_three_epochs() {
 
     // Epoch 3→4.
     state.consensus.epoch_block_count = full_blocks;
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     state.consensus.epoch_blocks_by_pool = make_blocks(full_blocks);
     // #1072: assert-a-RUPD-applies tests must declare the pulser precondition.
     state.epochs.rupd_pulser_started = true;
@@ -16664,10 +16699,12 @@ fn test_treasury_donation_buffered_until_epoch_boundary() {
         state.epochs.treasury.0, state.utxo.pending_donations.0
     );
     assert_eq!(
-        state.utxo.pending_donations.0, donation_amount,
+        state.utxo.pending_donations.0,
+        i128::from(donation_amount),
         "pending_donations must equal the donated amount after block application. \
          pending_donations={}, expected={}",
-        state.utxo.pending_donations.0, donation_amount
+        state.utxo.pending_donations.0,
+        donation_amount
     );
 
     // --- Cross the epoch boundary (slot 200 → epoch 1) ---
@@ -16726,7 +16763,7 @@ fn test_treasury_donation_accumulates_across_transactions() {
 
     assert_eq!(
         state.utxo.pending_donations.0,
-        donation_a + donation_b,
+        i128::from(donation_a + donation_b),
         "pending_donations must equal the sum of all donations. \
          pending_donations={}, expected={}",
         state.utxo.pending_donations.0,
@@ -17553,13 +17590,14 @@ fn finalize_genesis_state_no_op_on_mithril_restored_state() {
         },
         pool_params: Arc::new(HashMap::new()),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     };
     state.epochs.snapshots.set = Some(sentinel_snap);
@@ -18438,12 +18476,18 @@ fn test_clone_without_utxos_preserves_security_param() {
 #[test]
 fn test_clone_without_utxos_preserves_scalar_fees() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-    state.utxo.epoch_fees = Lovelace(5_000_000);
-    state.utxo.pending_donations = Lovelace(100);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(5_000_000);
+    state.utxo.pending_donations = dugite_primitives::value::Pot(100);
 
     let cloned = state.clone_without_utxos();
-    assert_eq!(cloned.utxo.epoch_fees, Lovelace(5_000_000));
-    assert_eq!(cloned.utxo.pending_donations, Lovelace(100));
+    assert_eq!(
+        cloned.utxo.epoch_fees,
+        dugite_primitives::value::Pot(5_000_000)
+    );
+    assert_eq!(
+        cloned.utxo.pending_donations,
+        dugite_primitives::value::Pot(100)
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -18988,7 +19032,7 @@ fn rewards_after_an_import_use_the_owners_of_the_snapshot() {
             assert_eq!(snap.pool_params[&p.id].owners, p.owners_then, "{name}");
         }
         // Reserves are 0, so the pot is the fees less the treasury's fifth.
-        let update = state.calculate_rewards_full(snap, &blocks, Lovelace(12_500_000 * ADA));
+        let update = state.calculate_rewards_full(snap, &blocks, Lovelace(12_500_000 * ADA).into());
         assert_eq!(update.rewards, want, "{name}");
         assert_eq!(update.delta_treasury, 2_500_000 * ADA, "{name}");
     }
@@ -19079,6 +19123,50 @@ fn an_import_whose_owners_stake_does_not_add_up_is_refused() {
                 && e.contains("hold 5000000 lovelace, but the file says 5000001"),
             "{e}"
         );
+    }
+}
+
+/// A pool has its delegators in the file (`spsDelegators`) and each account its pool. Where they
+/// differ, the chain has certified an invalid endorser block, and the import is refused.
+#[test]
+fn an_import_whose_pools_list_other_delegators_is_refused() {
+    use dugite_serialization::haskell_snapshot::types::HaskellAccountState;
+    let [id, other] = [0xa1, 0xa2].map(|byte| Hash28::from_bytes([byte; 28]));
+    let member = |byte| (0u8, Hash28::from_bytes([byte; 28]));
+    let import = |listed: Option<Vec<u8>>, delegating: &[(u8, Hash28)]| {
+        let mut hs = state_with_pools(&[ImportedPool {
+            id,
+            account: 0xb1,
+            pledge: ADA,
+            stake: vec![],
+            owners_then: vec![],
+            owners_now: Some(vec![]),
+        }]);
+        let state = &mut hs.new_epoch_state.cert_state;
+        for (byte, pool) in delegating {
+            let account = HaskellAccountState {
+                balance: 0,
+                deposit: 2 * ADA,
+                pool_delegation: Some(*pool),
+                drep_delegation: None,
+            };
+            state.dstate.accounts.insert(member(*byte), account);
+        }
+        let pool = state.pstate.stake_pools.get_mut(&id).unwrap();
+        pool.delegators = listed.map(|all| all.into_iter().map(member).collect());
+        LedgerState::try_from_haskell_snapshot(&hs, NetworkId::Testnet).map(|_| ())
+    };
+    import(Some(vec![1, 2]), &[(1, id), (2, id)]).unwrap();
+    // The layout of nine fields, older than that of cardano-node 11.0.1, has no delegators.
+    import(None, &[(1, id)]).unwrap();
+    for (listed, delegating) in [
+        (vec![1, 2], &[(1, id)][..]),
+        (vec![1], &[(1, id), (2, id)]),
+        (vec![1], &[(1, other)]),
+        (vec![], &[(1, other)]),
+    ] {
+        let e = import(Some(listed), delegating).unwrap_err();
+        assert!(e.contains("delegate"), "{e}");
     }
 }
 
@@ -20244,20 +20332,21 @@ fn over_120_credentials_keeps_the_rupd_fold_pulsing_across_the_window() {
         pool_stake,
         pool_params: Arc::new(pool_params),
         stake_distribution: Arc::new(stake_distribution),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
     let mut bprev: HashMap<Hash28, u64> = HashMap::new();
     bprev.insert(h28(POOL), 100);
     state.epochs.snapshots.bprev_blocks_by_pool = Arc::new(bprev);
-    state.epochs.snapshots.ss_fee = Lovelace(0);
+    state.epochs.snapshots.ss_fee = dugite_primitives::value::Pot(0);
     state.epochs.reserves = Lovelace(10_000_000_000_000_000);
     state.epochs.prev_protocol_params = params;
     state.epochs.prev_d = rat(0, 1);
@@ -20456,13 +20545,14 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
         pool_stake,
         pool_params: Arc::new(pool_params),
         stake_distribution: Arc::new(stake_distribution),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -20470,7 +20560,7 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
     let mut bprev: HashMap<Hash28, u64> = HashMap::new();
     bprev.insert(h28(POOL), 50);
     state.epochs.snapshots.bprev_blocks_by_pool = Arc::new(bprev);
-    state.epochs.snapshots.ss_fee = Lovelace(0);
+    state.epochs.snapshots.ss_fee = dugite_primitives::value::Pot(0);
 
     state.epochs.reserves = Lovelace(10_000_000_000_000_000);
     state.epochs.prev_protocol_params = params;
@@ -23639,13 +23729,14 @@ fn likelihood_uses_a_negative_circulation_when_reserves_exceed_the_supply() {
             },
         )])),
         stake_distribution: Arc::new(HashMap::new()),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
 
@@ -24484,13 +24575,14 @@ fn signed_circulation_boundary(
         pool_stake,
         pool_params: Arc::new(pool_params),
         stake_distribution: Arc::new(stake_distribution),
-        epoch_fees: Lovelace(0),
+        epoch_fees: dugite_primitives::value::Pot(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
         pool_num_delegators: Default::default(),
         pool_self_delegated_owners: Default::default(),
         leios_committee_size: 0,
         leios_max_key_age: 0,
+        unusual: None,
         committee: Default::default(),
     });
     // The pool minted every block of the previous epoch: 50 = floor((1-d) *
@@ -24498,7 +24590,7 @@ fn signed_circulation_boundary(
     let mut bprev: HashMap<Hash28, u64> = HashMap::new();
     bprev.insert(h28(SC_POOL), 50);
     state.epochs.snapshots.bprev_blocks_by_pool = Arc::new(bprev);
-    state.epochs.snapshots.ss_fee = Lovelace(0);
+    state.epochs.snapshots.ss_fee = dugite_primitives::value::Pot(0);
 
     state.epochs.reserves = Lovelace(reserves);
     state.epochs.treasury = Lovelace(1_000_000_000_000_000);
@@ -24904,7 +24996,10 @@ pub(super) mod gov_import {
         let mut want = wire.clone();
         want.sort();
         assert_eq!(got, want);
-        assert_eq!(frozen.total, wire.iter().map(|(_, s)| s).sum::<u64>());
+        assert_eq!(
+            frozen.total,
+            wire.iter().map(|(_, s)| u128::from(*s)).sum::<u128>()
+        );
     }
 
     /// The imported total keeps the 1 lovelace `nonZeroOr 1` seeds it with when the
@@ -25798,7 +25893,7 @@ mod gov_import_forest {
         assert_eq!(distr(&imported).0, Some(777));
         assert_eq!(live_ids(&after), ["a1", "b2"]);
         let voting = STAKE + 2 * 100_000_000;
-        assert_eq!(distr(&after), (Some(voting), voting));
+        assert_eq!(distr(&after), (Some(voting), voting.into()));
         let mark = after.epochs.snapshots.mark.as_ref().unwrap();
         assert_eq!(mark.pool_stake[&pool], Lovelace(STAKE));
     }

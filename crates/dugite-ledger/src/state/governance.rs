@@ -400,7 +400,7 @@ impl LedgerState {
 
         // SPO denominator = totalActiveStake − abstainStake (always, for all
         // action types). This matches Haskell's `spoAcceptedRatio` formula.
-        let spo_denom = total_spo_stake.saturating_sub(spo_abstain);
+        let spo_denom = u128::from(total_spo_stake.saturating_sub(spo_abstain));
 
         // Helper closure for CC approval checks using snapshot committee data
         let cc_met_fn = |aid: &GovActionId| -> bool {
@@ -471,7 +471,7 @@ impl LedgerState {
                     self.epochs.protocol_params.dvt_hard_fork.clone()
                 };
                 let spo_threshold = &self.epochs.protocol_params.pvt_hard_fork;
-                let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+                let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
                 let spo_met = check_threshold(spo_yes, spo_denom, spo_threshold);
                 let cc_met = cc_met_fn(action_id);
                 debug!(
@@ -498,7 +498,7 @@ impl LedgerState {
                     self.epochs.protocol_params.dvt_no_confidence.clone()
                 };
                 let spo_threshold = &self.epochs.protocol_params.pvt_motion_no_confidence;
-                let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+                let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
                 let spo_met = check_threshold(spo_yes, spo_denom, spo_threshold);
                 debug!(
                     action_id = %action_id.transaction_id.to_hex(),
@@ -559,7 +559,7 @@ impl LedgerState {
                         &self.epochs.protocol_params.pvt_committee_normal,
                     )
                 };
-                let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+                let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
                 let spo_met = check_threshold(spo_yes, spo_denom, spo_threshold);
                 drep_met && spo_met
             }
@@ -573,7 +573,7 @@ impl LedgerState {
                 } else {
                     self.epochs.protocol_params.dvt_constitution.clone()
                 };
-                let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+                let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
                 let cc_met = cc_met_fn(action_id);
                 drep_met && cc_met
             }
@@ -603,7 +603,7 @@ impl LedgerState {
                 } else {
                     self.epochs.protocol_params.dvt_treasury_withdrawal.clone()
                 };
-                let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+                let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
                 let cc_met = cc_met_fn(action_id);
                 drep_met && cc_met
             }
@@ -852,7 +852,7 @@ impl LedgerState {
             .get(cred_hash)
             .map(|s| s.0)
             .unwrap_or(0);
-        utxo + reward
+        utxo.wrapping_add(reward)
     }
 
     /// Build a cache of DRep voting power (Hash32 -> delegated stake) for ratification.
@@ -2044,11 +2044,7 @@ fn build_voting_stake_pool_distr(
         .collect();
     // `ssTotalActiveStake`, which is wider than the sum of `individual`: see
     // `StakeSnapshot::pool_distr`.
-    let mut total = mark
-        .iter()
-        .flat_map(|mark| mark.pool_stake.values())
-        .fold(0u64, |acc, s| acc.saturating_add(s.0))
-        .max(1);
+    let mut total = mark.map_or(0, |mark| mark.total_active_stake()).max(1);
 
     for (cred, deposit) in proposal_deposits {
         // `dpAccounts` holds registered accounts only.
@@ -2061,8 +2057,8 @@ fn build_voting_stake_pool_distr(
         let Some(stake) = individual.get_mut(pool) else {
             continue;
         };
-        *stake = stake.saturating_add(*deposit);
-        total = total.saturating_add(*deposit);
+        *stake = stake.wrapping_add(*deposit);
+        total += u128::from(*deposit);
     }
 
     VotingStakePoolDistr { individual, total }
@@ -2107,28 +2103,31 @@ fn build_pulsing_snapshot(
     let mut proposal_deposits: ImblHashMap<Hash32, u64> = ImblHashMap::new();
     for proposal in gov.governance.proposals.values() {
         let cred = crate::LedgerState::reward_account_to_hash(&proposal.procedure.return_addr);
-        *proposal_deposits.entry(cred).or_default() += proposal.procedure.deposit.0;
+        let sum = proposal_deposits.entry(cred).or_default();
+        *sum = sum.wrapping_add(proposal.procedure.deposit.0);
     }
 
+    // The sums are `Word64`s here as there.
     for (stake_cred, drep) in &gov.governance.vote_delegations {
         let stake = credential_stake_from(stake_cred, certs)
-            .saturating_add(proposal_deposits.get(stake_cred).copied().unwrap_or(0));
+            .wrapping_add(proposal_deposits.get(stake_cred).copied().unwrap_or(0));
         if let Some(hash32) = drep.credential_hash32() {
             // REGISTRATION, not activity. `computeDRepDistr`'s only predicate
             // for a `DRepCredential` is `Map.member cred regDReps`; expiry is
             // applied later, in `dRepAcceptedRatio`. Filtering here is what made
             // dugite shed DReps that cardano-node keeps.
             if gov.governance.dreps.contains_key(&hash32) {
-                *drep_distr.entry(hash32).or_default() += stake;
+                let power = drep_distr.entry(hash32).or_default();
+                *power = power.wrapping_add(stake);
             }
         } else {
             match drep {
                 DRep::NoConfidence => {
-                    drep_no_confidence += stake;
+                    drep_no_confidence = drep_no_confidence.wrapping_add(stake);
                     drep_no_confidence_delegated = true;
                 }
                 DRep::Abstain => {
-                    drep_abstain += stake;
+                    drep_abstain = drep_abstain.wrapping_add(stake);
                     drep_abstain_delegated = true;
                 }
                 _ => {}
@@ -2205,7 +2204,7 @@ fn credential_stake_from(cred_hash: &Hash32, certs: &CertSubState) -> u64 {
         .get(cred_hash)
         .map(|s| s.0)
         .unwrap_or(0);
-    utxo + reward
+    utxo.wrapping_add(reward)
 }
 
 /// Determine the default vote for a non-voting SPO.
@@ -2292,17 +2291,17 @@ fn count_votes_by_type_impl(
     for (pool_id, &stake) in &pool_distr.individual {
         match spo_votes.get(pool_id) {
             Some(Vote::Yes) => {
-                spo_yes += stake;
+                spo_yes = spo_yes.wrapping_add(stake);
             }
             Some(Vote::Abstain) => {
-                spo_abstain += stake;
+                spo_abstain = spo_abstain.wrapping_add(stake);
             }
             Some(Vote::No) => {}
             None => {
                 if is_hardfork {
                     // No vote on HardFork -> No
                 } else if bootstrap {
-                    spo_abstain += stake;
+                    spo_abstain = spo_abstain.wrapping_add(stake);
                 } else {
                     match default_spo_vote_from(
                         pool_id,
@@ -2311,10 +2310,10 @@ fn count_votes_by_type_impl(
                         vote_delegations_override,
                     ) {
                         DefaultVote::NoConfidence if is_no_confidence => {
-                            spo_yes += stake;
+                            spo_yes = spo_yes.wrapping_add(stake);
                         }
                         DefaultVote::Abstain => {
-                            spo_abstain += stake;
+                            spo_abstain = spo_abstain.wrapping_add(stake);
                         }
                         _ => {}
                     }
@@ -2328,26 +2327,26 @@ fn count_votes_by_type_impl(
     let mut drep_total_all = 0u64;
 
     for (drep_hash, &power) in drep_power_cache {
-        drep_total_all += power;
+        drep_total_all = drep_total_all.wrapping_add(power);
         match drep_votes.get(drep_hash) {
             Some(Vote::Yes) => {
-                drep_yes += power;
+                drep_yes = drep_yes.wrapping_add(power);
             }
             Some(Vote::Abstain) => {
-                drep_abstain += power;
+                drep_abstain = drep_abstain.wrapping_add(power);
             }
             Some(Vote::No) | None => {}
         }
     }
 
     if no_confidence_stake > 0 {
-        drep_total_all += no_confidence_stake;
+        drep_total_all = drep_total_all.wrapping_add(no_confidence_stake);
         if is_no_confidence {
-            drep_yes += no_confidence_stake;
+            drep_yes = drep_yes.wrapping_add(no_confidence_stake);
         }
     }
 
-    let drep_total = drep_total_all.saturating_sub(drep_abstain);
+    let drep_total = drep_total_all.wrapping_sub(drep_abstain);
 
     (drep_yes, drep_total, spo_yes, spo_abstain, cc_yes, cc_total)
 }
@@ -2393,7 +2392,7 @@ fn check_ratification_impl(
 
     // `spoAcceptedRatio` (`Conway/Rules/Ratify.hs` L211-212): the stored
     // `vspdTotalVotingStake`, less the abstentions.
-    let spo_denom = pool_distr.total.saturating_sub(spo_abstain);
+    let spo_denom = pool_distr.total.saturating_sub(spo_abstain.into());
 
     let cc_met_fn = |aid: &GovActionId| -> bool {
         check_cc_approval(
@@ -2456,7 +2455,7 @@ fn check_ratification_impl(
                 epochs.protocol_params.dvt_hard_fork.clone()
             };
             let spo_threshold = &epochs.protocol_params.pvt_hard_fork;
-            let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+            let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
             let spo_met = check_threshold(spo_yes, spo_denom, spo_threshold);
             let cc_met = cc_met_fn(action_id);
             debug!(
@@ -2483,7 +2482,7 @@ fn check_ratification_impl(
                 epochs.protocol_params.dvt_no_confidence.clone()
             };
             let spo_threshold = &epochs.protocol_params.pvt_motion_no_confidence;
-            let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+            let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
             let spo_met = check_threshold(spo_yes, spo_denom, spo_threshold);
             debug!(
                 action_id = %action_id.transaction_id.to_hex(),
@@ -2531,7 +2530,7 @@ fn check_ratification_impl(
                     &epochs.protocol_params.pvt_committee_normal,
                 )
             };
-            let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+            let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
             let spo_met = check_threshold(spo_yes, spo_denom, spo_threshold);
             drep_met && spo_met
         }
@@ -2545,7 +2544,7 @@ fn check_ratification_impl(
             } else {
                 epochs.protocol_params.dvt_constitution.clone()
             };
-            let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+            let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
             let cc_met = cc_met_fn(action_id);
             drep_met && cc_met
         }
@@ -2572,7 +2571,7 @@ fn check_ratification_impl(
             } else {
                 epochs.protocol_params.dvt_treasury_withdrawal.clone()
             };
-            let drep_met = check_threshold(drep_yes, drep_total, &drep_threshold);
+            let drep_met = check_threshold(drep_yes, drep_total.into(), &drep_threshold);
             let cc_met = cc_met_fn(action_id);
             drep_met && cc_met
         }
@@ -2638,7 +2637,8 @@ fn proposal_deposits_from_map(
     let mut deposits: HashMap<Hash32, u64> = HashMap::new();
     for proposal in proposals.values() {
         let cred = LedgerState::reward_account_to_hash(&proposal.procedure.return_addr);
-        *deposits.entry(cred).or_default() += proposal.procedure.deposit.0;
+        let sum = deposits.entry(cred).or_default();
+        *sum = sum.wrapping_add(proposal.procedure.deposit.0);
     }
     deposits
 }
@@ -2691,15 +2691,18 @@ fn build_drep_power_cache_live_from(
     let prop_deposits = proposal_deposits_from_map(&gov.governance.proposals);
     for (stake_cred, drep) in &gov.governance.vote_delegations {
         let stake = credential_stake_from(stake_cred, certs)
-            + prop_deposits.get(stake_cred).copied().unwrap_or(0);
+            .wrapping_add(prop_deposits.get(stake_cred).copied().unwrap_or(0));
         if let Some(hash32) = drep.credential_hash32() {
             if gov.governance.dreps.get(&hash32).is_some_and(|d| d.active) {
-                *cache.entry(hash32).or_default() += stake;
+                let power = cache.entry(hash32).or_default();
+                *power = power.wrapping_add(stake);
             }
         } else {
             match drep {
-                DRep::NoConfidence => no_confidence_stake += stake,
-                DRep::Abstain => abstain_stake += stake,
+                DRep::NoConfidence => {
+                    no_confidence_stake = no_confidence_stake.wrapping_add(stake);
+                }
+                DRep::Abstain => abstain_stake = abstain_stake.wrapping_add(stake),
                 _ => {}
             }
         }
@@ -2757,8 +2760,9 @@ pub(crate) fn enact_gov_action_impl(
                     continue;
                 }
                 let key = LedgerState::reward_account_to_hash(reward_addr);
-                if certs.reward_accounts.contains_key(&key) {
-                    *certs.reward_accounts.entry(key).or_insert(Lovelace(0)) += *amount;
+                if let Some(balance) = certs.reward_accounts.get_mut(&key) {
+                    // `addToBalanceAccounts`, which adds `Word64`s.
+                    *balance = balance.wrapping_add(*amount);
                     disbursed = disbursed.saturating_add(amount.0);
                 } else {
                     debug!(
@@ -3161,8 +3165,9 @@ fn refund_proposal_deposit(
         return;
     }
     let key = LedgerState::reward_account_to_hash(return_addr);
-    if certs.reward_accounts.contains_key(&key) {
-        *certs.reward_accounts.entry(key).or_insert(Lovelace(0)) += deposit;
+    if let Some(balance) = certs.reward_accounts.get_mut(&key) {
+        // `returnProposalDeposits` (`Conway/Rules/Epoch.hs` L180-200), which adds `Word64`s.
+        *balance = balance.wrapping_add(deposit);
         debug!(
             action_id = %action_id.transaction_id.to_hex(),
             index = action_id.action_index,
@@ -3172,7 +3177,10 @@ fn refund_proposal_deposit(
             "Governance proposal deposit refunded to return account"
         );
     } else {
-        epochs.treasury += deposit;
+        epochs.treasury = epochs
+            .treasury
+            .checked_add(deposit)
+            .expect("treasury overflow on proposal deposit refund");
         debug!(
             action_id = %action_id.transaction_id.to_hex(),
             index = action_id.action_index,
@@ -4009,7 +4017,7 @@ pub(crate) fn pp_change_drep_all_groups_met(
             DRepPPGroup::Technical => &params.dvt_pp_technical_group,
             DRepPPGroup::Gov => &params.dvt_pp_gov_group,
         };
-        if !check_threshold(drep_yes, drep_total, threshold) {
+        if !check_threshold(drep_yes, drep_total.into(), threshold) {
             return false;
         }
     }
@@ -4064,7 +4072,7 @@ pub(crate) fn pp_change_spo_threshold(
     }
 }
 
-pub(crate) fn check_threshold(yes: u64, total: u64, threshold: &Rational) -> bool {
+pub(crate) fn check_threshold(yes: u64, total: u128, threshold: &Rational) -> bool {
     // A zero threshold always passes (e.g., DRep thresholds during Conway bootstrap)
     if threshold.is_zero() {
         return true;
@@ -4199,7 +4207,7 @@ pub(crate) fn check_cc_approval(
     }
 
     // Exact comparison: yes_count / total_excluding_abstain >= threshold
-    let result = threshold.is_met_by(yes_count, total_excluding_abstain);
+    let result = threshold.is_met_by(yes_count, total_excluding_abstain.into());
     if !result {
         debug!(
             action = %action_id.transaction_id.to_hex(),
@@ -8263,6 +8271,45 @@ mod tests {
         );
     }
 
+    /// A balance near the end of `Word64` comes from a certified endorser block with an invalid
+    /// transaction. What enactment pays into it starts again at 0 (`addToBalanceAccounts` and
+    /// `returnProposalDeposits`, cardano-ledger 12.0.1, on `CompactForm Coin`).
+    #[test]
+    fn enactment_pays_into_an_account_modulo_word64() {
+        let mut state = gov_test_state(5, 0);
+        state.epochs.treasury = Lovelace(100);
+        let address = vec![0xe0u8; 29];
+        let account = LedgerState::reward_account_to_hash(&address);
+        let accounts = &mut state.certs.reward_accounts;
+        accounts.insert(account, Lovelace(u64::MAX - 9));
+
+        state.enact_gov_action(&GovAction::TreasuryWithdrawals {
+            withdrawals: BTreeMap::from([(address.clone(), Lovelace(30))]),
+            policy_hash: None,
+        });
+        assert_eq!(state.epochs.treasury, Lovelace(70));
+        let balance = state.certs.reward_accounts.get_mut(&account).unwrap();
+        assert_eq!(*balance, Lovelace(20));
+        *balance = Lovelace(u64::MAX - 9);
+
+        state.process_proposal(
+            &Hash32::from_bytes([82u8; 32]),
+            0,
+            &ProposalProcedure {
+                deposit: Lovelace(15),
+                return_addr: address,
+                gov_action: GovAction::InfoAction,
+                anchor: make_anchor(),
+            },
+        );
+        let id = make_action_id(82, 0);
+        let proposal = state.gov.governance.proposals[&id].clone();
+        let (epochs, certs) = (&mut state.epochs, &mut state.certs);
+        refund_proposal_deposit(&id, &proposal, epochs, certs, "test");
+        assert_eq!(state.certs.reward_accounts[&account], Lovelace(5));
+        assert_eq!(state.epochs.treasury, Lovelace(70));
+    }
+
     /// Regression: withdrawals to UNREGISTERED reward accounts must be
     /// silently dropped (lovelace stays in treasury). Previously the
     /// implementation used `.entry().or_insert()`, which silently created
@@ -9165,13 +9212,14 @@ mod tests {
             pool_stake: mark_pool_stake,
             pool_params: Arc::clone(&state.certs.pool_params),
             stake_distribution: Arc::new(std::collections::HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 
@@ -9183,13 +9231,14 @@ mod tests {
             pool_stake: set_pool_stake,
             pool_params: Arc::clone(&state.certs.pool_params),
             stake_distribution: Arc::new(std::collections::HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 
@@ -9221,13 +9270,14 @@ mod tests {
             pool_stake: mark_stake,
             pool_params: Arc::clone(&state.certs.pool_params),
             stake_distribution: Arc::new(std::collections::HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 
@@ -9240,13 +9290,14 @@ mod tests {
             pool_stake: set_stake,
             pool_params: Arc::clone(&state.certs.pool_params),
             stake_distribution: Arc::new(std::collections::HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 
@@ -9328,13 +9379,14 @@ mod tests {
             pool_stake: mark_pool_stake,
             pool_params: Arc::clone(&state.certs.pool_params),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 
@@ -9435,13 +9487,14 @@ mod tests {
             pool_stake: mark_pool_stake,
             pool_params: Arc::clone(&state.certs.pool_params),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 

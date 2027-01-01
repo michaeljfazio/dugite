@@ -1042,7 +1042,7 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
 
     let stop_slot = args.stop_slot.unwrap_or(u64::MAX);
     let mut last_epoch = u64::MAX;
-    let mut epoch_fees: u64 = 0;
+    let mut epoch_fees: i128 = 0;
     let mut blocks_applied = 0u64;
     let mut epochs_written = 0u64;
     // Becomes the next dumped epoch's `rupdApplied`. Starts Null so the first
@@ -1634,16 +1634,6 @@ fn conway_pparams_json(
     json
 }
 
-/// Greatest common divisor (Euclidean algorithm).
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
-}
-
 /// `DUGITE_DUMP_DIGEST=1`: credential-scale collections are written as digests.
 fn dump_digest_mode() -> bool {
     std::env::var("DUGITE_DUMP_DIGEST").as_deref() == Ok("1")
@@ -1937,7 +1927,7 @@ fn serialize_stake_snapshot(
 fn build_epoch_snapshot(
     ledger: &dugite_ledger::LedgerState,
     epoch: u64,
-    _driver_epoch_fees: u64,
+    _driver_epoch_fees: i128,
     max_lovelace_supply: u64,
     // The PREVIOUS epoch's `rupdNext`, verbatim. Upstream does not recompute
     // an "applied" reward update: `buildSnapshotJson` returns
@@ -1975,12 +1965,12 @@ fn build_epoch_snapshot(
     let total_stake = max_lovelace_supply.saturating_sub(ledger.epochs.reserves.0);
 
     // Active stake from the "go" snapshot (used for reward distribution).
-    let active_stake: u64 = ledger
+    let active_stake = ledger
         .epochs
         .snapshots
         .go
         .as_ref()
-        .map(|s| s.pool_stake.values().map(|v| v.0).sum())
+        .map(|s| s.total_active_stake())
         .unwrap_or(0);
 
     // Pool distribution from the "set" snapshot with extended cstreamer fields.
@@ -1989,7 +1979,7 @@ fn build_epoch_snapshot(
         .snapshots
         .set
         .as_ref()
-        .map(|s| s.pool_stake.values().map(|v| v.0).sum::<u64>())
+        .map(|s| s.total_active_stake())
         .unwrap_or(0);
 
     // Emitted in POOL-ID ORDER. `pool_stake` is a hash map, so iterating it
@@ -2023,8 +2013,8 @@ fn build_epoch_snapshot(
                     let (num, den) = if lv == 0 {
                         (0, 1) // Zero stake: 0/1
                     } else if total_active_stake > 0 {
-                        let g = gcd(lv, total_active_stake);
-                        (lv / g, total_active_stake / g)
+                        let (num, den) = node::n2c_query::reduced(lv, total_active_stake);
+                        (num, u64::try_from(den).unwrap_or(u64::MAX))
                     } else {
                         (0, 1)
                     };
@@ -2626,7 +2616,7 @@ fn build_epoch_snapshot(
         "reserves": ledger.epochs.reserves.0,
         "treasury": ledger.epochs.treasury.0,
         "totalStake": total_stake,
-        "activeStake": active_stake,
+        "activeStake": u64::try_from(active_stake).unwrap_or(u64::MAX),
         "totalPools": pool_distribution.len(),
         "poolDistribution": pool_distribution,
         "snapshotEraName": format!("{}", ledger.era),

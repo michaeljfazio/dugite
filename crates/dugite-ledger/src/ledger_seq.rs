@@ -156,6 +156,8 @@ pub struct LedgerDelta {
     pub vrf_key_hashes_snapshot: Option<imbl::HashMap<Hash32, u64>>,
     /// `CertSubState::bls_key_hashes` after the block, for the same reason.
     pub bls_key_hashes_snapshot: Option<imbl::HashSet<Hash32>>,
+    /// `CertSubState::unusual` after the block.
+    pub unusual_certs_snapshot: Option<crate::state::substates::UnusualCerts>,
 
     /// Post-block snapshot of pool-related cert state (`pool_params`,
     /// `future_pool_params`, `pending_retirements`, `pool_deposits`).
@@ -382,6 +384,7 @@ impl LedgerDelta {
             stake_key_deposits_snapshot: None,
             vrf_key_hashes_snapshot: None,
             bls_key_hashes_snapshot: None,
+            unusual_certs_snapshot: None,
             pool_params_snapshot: None,
             future_pool_params_snapshot: None,
             pending_retirements_snapshot: None,
@@ -664,13 +667,13 @@ pub struct BlockFieldsDelta {
     /// Updated lab_nonce (= prev_hash of this block).
     pub lab_nonce: Hash32,
     /// epoch_fees running total after this block.
-    pub epoch_fees: Lovelace,
+    pub epoch_fees: dugite_primitives::value::Pot,
     /// `utxo.pending_donations` running total after this block (Conway
     /// treasury donations, accumulated per-tx, flushed at the epoch
     /// boundary). Was NOT actually part of the delta prior to #782 despite
     /// a doc comment on `rollback_via_seq` claiming otherwise — a fork
     /// rollback across a donation-bearing block silently regressed it.
-    pub pending_donations: Lovelace,
+    pub pending_donations: dugite_primitives::value::Pot,
     /// `LedgerState.era` after this block. Omitted from the delta model
     /// entirely prior to #782: a rollback across an era boundary (e.g.
     /// Babbage→Conway) regressed `era`, causing the next block applied to
@@ -734,8 +737,8 @@ impl Default for BlockFieldsDelta {
             evolving_nonce: Hash32::ZERO,
             candidate_nonce: Hash32::ZERO,
             lab_nonce: Hash32::ZERO,
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
             era: Era::Byron,
             pending_avvm_return: 0,
             era_start: None,
@@ -1398,6 +1401,20 @@ pub fn apply_delta_to_state(state: &mut LedgerState, delta: &LedgerDelta) {
     if let Some(bls) = &delta.bls_key_hashes_snapshot {
         state.certs.bls_key_hashes = bls.clone();
     }
+    if let Some(unusual) = &delta.unusual_certs_snapshot {
+        if delta.epoch_transition.is_none() {
+            // The outputs of the delta have brought their own stake.
+            let before = state.certs.unusual.stake_beside_outputs.clone();
+            let held = &mut state.certs.stake_distribution;
+            for (credential, coin) in &unusual.stake_beside_outputs {
+                held.add_stake(*credential, *coin);
+            }
+            for (credential, coin) in &before {
+                held.sub_stake(credential, *coin);
+            }
+        }
+        state.certs.unusual = unusual.clone();
+    }
     // Pool state snapshots: pool_params (Arc clone = O(1)), and the small
     // plain-HashMap pool fields that change on pool cert blocks.
     if let Some(pp) = &delta.pool_params_snapshot {
@@ -1537,11 +1554,14 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
     // divergence (e.g. the exactly-5-ADA-per-credential preprod ep57 short on
     // pool1n84mel6, which then cascades to the ep181 WithdrawalAmountMismatch).
     //
-    // `inserts` are newly-created outputs (ADD stake, mirrors Phase 5 of
+    // `inserts` are newly-created outputs (ADD stake, mirrors Phase 2 of
     // `eras::common::apply_utxo_changes`); `deletes` are spent outputs (SUB
-    // stake, mirrors Phase 2). The routing (`stake_routing`) is byte-for-byte
+    // stake, mirrors Phase 3). The routing (`stake_routing`) is byte-for-byte
     // the same function the live path uses, so the keys are guaranteed
     // identical — the fix is symmetric by construction.
+    //
+    // This is what the outputs say. Where the stake became another, by the order of its changes,
+    // `unusual_certs_snapshot` has the difference.
 
     // A state of a `LedgerSeq` has no UTxO set. Collecting the outputs of the
     // blocks applied to it would grow the anchor for as long as the node runs.
@@ -1830,11 +1850,13 @@ fn apply_epoch_transition_delta(state: &mut LedgerState, et: &EpochTransitionDel
             state.certs.future_pool_params.remove(pool_id);
         }
     }
-    // Clean up pending retirements for the epoch just processed.
+    // Those of the epoch just processed are done. One for an epoch before it, which only an
+    // invalid transaction of a certified endorser block can announce, stays
+    // (`Dijkstra/Rules/PoolReap.hs` L95, L197).
     state
         .certs
         .pending_retirements
-        .retain(|_, ep| *ep > et.new_epoch);
+        .retain(|_, ep| *ep != et.new_epoch);
 
     // Promote future pool params.
     {
@@ -1894,7 +1916,7 @@ fn apply_epoch_transition_delta(state: &mut LedgerState, et: &EpochTransitionDel
     }
 
     // Reset per-epoch counters.
-    state.utxo.epoch_fees = Lovelace(0);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(0);
     Arc::make_mut(&mut state.consensus.epoch_blocks_by_pool).clear();
     state.consensus.epoch_block_count = 0;
 }
@@ -1968,6 +1990,7 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
                 pending_retirements: _,
                 vrf_key_hashes: _,
                 bls_key_hashes: _,
+                unusual: _,
                 reward_accounts: _,
                 stake_key_deposits: _,
                 pool_deposits: _,
@@ -2145,13 +2168,13 @@ mod tests {
         let mut delta = LedgerDelta::new(SlotNo(slot), make_hash(hash_byte), BlockNo(slot));
         delta.block_fields = BlockFieldsDelta {
             fees_collected: Lovelace(fees),
-            epoch_fees: Lovelace(fees), // Running total in this simple test
+            epoch_fees: dugite_primitives::value::Pot::from(Lovelace(fees)), // Running total in this simple test
             epoch_block_count: slot,
             evolving_nonce: make_hash(hash_byte),
             candidate_nonce: make_hash(hash_byte),
             lab_nonce: make_hash(hash_byte),
             pool_block_increment: None,
-            pending_donations: Lovelace(0),
+            pending_donations: dugite_primitives::value::Pot(0),
             era: Era::Conway,
             pending_avvm_return: 0,
             era_start: None,
@@ -2685,7 +2708,8 @@ mod tests {
         for i in 1u8..=5 {
             running_fees += 1_000_000;
             let mut delta = make_delta(i as u64, i, 1_000_000);
-            delta.block_fields.epoch_fees = Lovelace(running_fees);
+            delta.block_fields.epoch_fees =
+                dugite_primitives::value::Pot::from(Lovelace(running_fees));
             seq.push(delta);
         }
 
@@ -2702,7 +2726,7 @@ mod tests {
         for i in 1u8..=5 {
             running += 1_000_000;
             let mut delta = make_delta(i as u64, i, 1_000_000);
-            delta.block_fields.epoch_fees = Lovelace(running);
+            delta.block_fields.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(running));
             seq.push(delta);
         }
 
@@ -2752,7 +2776,7 @@ mod tests {
         for i in 1u8..=9 {
             running += 1_000_000;
             let mut delta = make_delta(i as u64, i, 1_000_000);
-            delta.block_fields.epoch_fees = Lovelace(running);
+            delta.block_fields.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(running));
             seq.push(delta);
         }
 
@@ -2793,7 +2817,7 @@ mod tests {
             let before = DELTAS_APPLIED.get();
             let state = seq.tip_state();
             worst = worst.max(DELTAS_APPLIED.get() - before);
-            assert_eq!(state.utxo.epoch_fees.0, n - 1);
+            assert_eq!(state.utxo.epoch_fees.0, i128::from(n - 1));
             seq.push(make_delta(n, n as u8, n));
         }
         assert!(worst > 0, "deltas are counted");
@@ -2811,7 +2835,7 @@ mod tests {
         let mut seq = LedgerSeq::new(make_anchor(), K, INTERVAL);
         let push = |seq: &mut LedgerSeq, n: u64| {
             let mut delta = make_delta(n, n as u8, 0);
-            delta.block_fields.epoch_fees = Lovelace(n);
+            delta.block_fields.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(n));
             seq.push(delta);
         };
         for n in 1..=200u64 {
@@ -2821,9 +2845,9 @@ mod tests {
                 let newest = seq.checkpoints.last_key_value().expect("a checkpoint").0;
                 assert!(seq.len() - 1 - newest < INTERVAL, "block {n}");
             }
-            assert_eq!(seq.tip_state().utxo.epoch_fees.0, n);
+            assert_eq!(seq.tip_state().utxo.epoch_fees.0, i128::from(n));
             let before = seq.state_before_newest().expect("near a checkpoint");
-            assert_eq!(before.utxo.epoch_fees.0, n - 1);
+            assert_eq!(before.utxo.epoch_fees.0, i128::from(n - 1));
         }
         seq.rollback(12);
         assert_eq!(seq.tip_state().utxo.epoch_fees.0, 188);
@@ -2874,7 +2898,7 @@ mod tests {
         for i in 1u8..=5 {
             running += 1_000_000;
             let mut delta = make_delta(i as u64, i, 1_000_000);
-            delta.block_fields.epoch_fees = Lovelace(running);
+            delta.block_fields.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(running));
             seq.push(delta);
         }
         assert_eq!(seq.tip_state().utxo.epoch_fees.0, 5_000_000);
@@ -2889,7 +2913,7 @@ mod tests {
         for i in 10u8..=12 {
             running += 500_000;
             let mut delta = make_delta(i as u64, i, 500_000);
-            delta.block_fields.epoch_fees = Lovelace(running);
+            delta.block_fields.epoch_fees = dugite_primitives::value::Pot::from(Lovelace(running));
             seq.push(delta);
         }
         assert_eq!(seq.len(), 6);

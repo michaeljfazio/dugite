@@ -136,8 +136,8 @@ pub fn populated_ledger_state() -> LedgerState {
         .insert((4_492_900, h28(0x0a)), (h28(0x0b), h32(0x0c)));
 
     // ── UTxO sub-state ──────────────────────────────────────────────────
-    state.utxo.epoch_fees = Lovelace(1_234_567);
-    state.utxo.pending_donations = Lovelace(7_777);
+    state.utxo.epoch_fees = dugite_primitives::value::Pot(1_234_567);
+    state.utxo.pending_donations = dugite_primitives::value::Pot(7_777);
     // One UTxO with a native reference script carrying its original bytes
     // (#1275), so the layout hash covers `TransactionOutput`, `ScriptRef` and
     // the script's bytes. An empty `utxo_set` left that layout outside the
@@ -249,6 +249,13 @@ pub fn populated_ledger_state() -> LedgerState {
     state.certs.vrf_key_hashes.insert(h32(0x73), 1);
     state.certs.bls_key_hashes.insert(h32(0x74));
     state.certs.bls_key_hashes.insert(h32(0x75));
+    for (pool, account) in [(0x76, 0x77), (0x78, 0x79)] {
+        let unusual = &mut state.certs.unusual;
+        unusual.listed.insert((h28(pool), h32(account)));
+        unusual.not_listed.insert((h28(account), h32(pool)));
+        unusual.add_stake_beside_outputs(h32(account), pool.into());
+        unusual.deposits -= 7;
+    }
     state
         .certs
         .reward_accounts
@@ -389,7 +396,7 @@ pub fn populated_ledger_state() -> LedgerState {
     // to the layout hash.
     state.epochs.rupd_snapshot = Some(crate::state::reward_pulser::PulsingRewUpdate::Complete(
         Box::new(crate::state::reward_pulser::RewardSnapShot {
-            fees: Lovelace(555_555),
+            fees: dugite_primitives::value::Pot(555_555),
             protocol_version: (10, 0),
             non_myopic: sample_non_myopic(0x34, 9_999_999),
             delta_r1: Lovelace(3_000_000_000_000),
@@ -487,7 +494,7 @@ pub fn populated_ledger_state() -> LedgerState {
             m.insert(h32(0x1a), Lovelace(250_000_000));
             m
         }),
-        epoch_fees: Lovelace(11_111),
+        epoch_fees: dugite_primitives::value::Pot(11_111),
         epoch_block_count: 30,
         epoch_blocks_by_pool: Arc::new({
             let mut m = HashMap::new();
@@ -509,12 +516,15 @@ pub fn populated_ledger_state() -> LedgerState {
         },
         leios_committee_size: 600,
         leios_max_key_age: 95,
+        unusual: Some(super::UnusualStake {
+            total_active_stake: 1_250_000_000,
+        }),
         committee: Default::default(),
     };
     state.epochs.snapshots.mark = Some(snap.clone());
     state.epochs.snapshots.set = Some(snap.clone());
     state.epochs.snapshots.go = Some(snap);
-    state.epochs.snapshots.ss_fee = Lovelace(22_222);
+    state.epochs.snapshots.ss_fee = dugite_primitives::value::Pot(22_222);
     state.epochs.snapshots.bprev_block_count = 30;
     state.epochs.snapshots.bprev_blocks_by_pool = Arc::new({
         let mut m = HashMap::new();

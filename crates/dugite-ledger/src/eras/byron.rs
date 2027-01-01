@@ -803,7 +803,7 @@ impl EraRules for ByronRules {
                 }
 
                 // Accumulate fees
-                utxo.epoch_fees.0 = utxo.epoch_fees.0.saturating_add(effect.fee.0);
+                utxo.epoch_fees += effect.fee;
             }
 
             BlockValidationMode::ApplyOnly => {
@@ -838,7 +838,7 @@ impl EraRules for ByronRules {
                 }
 
                 // Always accumulate fees (epoch accounting is independent of UTxO availability)
-                utxo.epoch_fees.0 = utxo.epoch_fees.0.saturating_add(tx.body.fee.0);
+                utxo.epoch_fees += tx.body.fee;
             }
         }
 
@@ -3450,8 +3450,8 @@ mod tests {
         UtxoSubState {
             utxo_set,
             diff_seq: DiffSeq::new(),
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
         }
     }
 
@@ -3476,6 +3476,7 @@ mod tests {
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
             bls_key_hashes: Default::default(),
+            unusual: Default::default(),
         }
     }
 
@@ -3621,7 +3622,10 @@ mod tests {
         assert!(utxo.utxo_set.lookup(&out).is_some(), "output produced");
 
         // Fees accumulated
-        assert_eq!(utxo.epoch_fees, Lovelace(fee));
+        assert_eq!(
+            utxo.epoch_fees,
+            dugite_primitives::value::Pot::from(Lovelace(fee))
+        );
     }
 
     /// Verify apply_invalid_tx returns an error for Byron.
@@ -3852,7 +3856,10 @@ mod tests {
         // No UTxO changes but fee is accumulated
         assert!(diff.inserts.is_empty());
         assert!(diff.deletes.is_empty());
-        assert_eq!(utxo.epoch_fees, Lovelace(fee));
+        assert_eq!(
+            utxo.epoch_fees,
+            dugite_primitives::value::Pot::from(Lovelace(fee))
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -357,7 +357,8 @@ impl Chain {
     fn frozen_ada(&self) -> (u64, u64, u64) {
         let d = self.frozen();
         let of = |p: &Hash28| d.individual.get(p).copied().unwrap_or(0) / ADA;
-        (of(&pool_a()), of(&pool_b()), d.total / ADA)
+        let total = u64::try_from(d.total).unwrap() / ADA;
+        (of(&pool_a()), of(&pool_b()), total)
     }
 
     fn pv_major(&self) -> u64 {
@@ -875,7 +876,7 @@ impl Chain {
     fn assert_silent_stake_counts(&self) {
         let d = self.frozen();
         assert_eq!(d.individual.get(&silent_pool()), Some(&(2_000_000 * ADA)));
-        assert_eq!(d.total, 3_000_000 * ADA);
+        assert_eq!(d.total, u128::from(3_000_000 * ADA));
     }
 }
 
@@ -965,7 +966,7 @@ fn the_silence_of_a_pool_reaped_at_the_freezing_boundary_is_a_no() {
         assert_eq!(c.body_size() == 80_000, !retires, "applied at 2->3");
         if retires {
             // The next mark has no stake for it, and pool A alone passes the action.
-            assert_eq!(c.frozen().total, 1_000_000 * ADA);
+            assert_eq!(c.frozen().total, u128::from(1_000_000 * ADA));
             assert!(c.planned(&id), "frozen at 2->3");
             c.enter(4);
             assert_eq!(c.body_size(), 80_000, "applied at 3->4");
@@ -1137,7 +1138,7 @@ fn the_total_of_a_distribution_without_stake_keeps_its_seed() {
     let d = c.frozen();
     assert_eq!(d.individual.get(&pool_a()), Some(&DEPOSIT));
     assert_eq!(d.individual.get(&pool_b()), Some(&0));
-    assert_eq!(d.total, DEPOSIT + 1);
+    assert_eq!(d.total, u128::from(DEPOSIT + 1));
     c.enter(3);
     assert_eq!(c.pv_major(), 9);
 }
@@ -1280,7 +1281,7 @@ fn deposits_do_not_leak_into_the_stake_snapshots() {
         .pool_distribution_for_slot(4 * EPOCH_LENGTH + 5, &pool_a());
     assert_eq!(
         (stake, total),
-        (2_040_000 * ADA, 4_040_000 * ADA),
+        (2_040_000 * ADA, u128::from(4_040_000 * ADA)),
         "leader election stake"
     );
 }

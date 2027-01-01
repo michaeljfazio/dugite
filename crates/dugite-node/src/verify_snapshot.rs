@@ -886,8 +886,8 @@ mod tests {
         v2.treasury = Lovelace(2);
         v1.reserves = Lovelace(10);
         v2.reserves = Lovelace(20);
-        v1.epoch_fees = Lovelace(100);
-        v2.epoch_fees = Lovelace(200);
+        v1.epoch_fees = dugite_primitives::value::Pot(100);
+        v2.epoch_fees = dugite_primitives::value::Pot(200);
         let report = diff_snapshots(&v1, &v2);
         let fields: Vec<&str> = report.diffs.iter().map(|d| d.field.as_str()).collect();
         assert!(fields.contains(&"treasury"));

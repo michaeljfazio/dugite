@@ -536,10 +536,7 @@ fn frozen_member_table(
     let addrs = epochs.rupd_addrs_rew.clone();
     let registered = move |c: &Hash32| -> bool { addrs.as_ref().is_none_or(|set| set.contains(c)) };
     let (d_num, d_den) = (prev_d.numerator as i128, prev_d.denominator.max(1) as i128);
-    let total_active_stake: u64 = go
-        .pool_stake
-        .values()
-        .fold(0u64, |acc, s| acc.saturating_add(s.0));
+    let total_active_stake = go.total_active_stake();
     let total_blocks_in_epoch: u64 = bprev.values().sum::<u64>().max(1);
     build_pool_reward_table(
         go,
@@ -713,10 +710,7 @@ pub fn pulsing_wire_view(
     let monetary = snap.monetary_step();
 
     let (d_num, d_den) = (prev_d.numerator as i128, prev_d.denominator.max(1) as i128);
-    let total_active_stake: u64 = go
-        .pool_stake
-        .values()
-        .fold(0u64, |acc, s| acc.saturating_add(s.0));
+    let total_active_stake = go.total_active_stake();
     let total_blocks_in_epoch: u64 = bprev.values().sum::<u64>().max(1);
     let registered = |c: &Hash32| addrs.contains(c);
     let table = build_pool_reward_table(
@@ -971,7 +965,7 @@ fn build_pool_reward_table(
     reward_pot: u64,
     // `totalStake` — SIGNED (`Coin` is an `Integer`; see `compute_reward_update`).
     total_stake: i128,
-    total_active_stake: u64,
+    total_active_stake: u128,
     total_blocks_in_epoch: u64,
     d_ge_4_5: bool,
     d_num: i128,
@@ -989,17 +983,21 @@ fn build_pool_reward_table(
 ) -> HashMap<Hash28, PoolRewardInfo> {
     let mut pool_reward_table: HashMap<Hash28, PoolRewardInfo> =
         HashMap::with_capacity(go.pool_stake.len());
+    // `spssSelfDelegatedOwners`: the owners that the pool lists.
+    let is_self_delegated = |pool_id: &Hash28, owner: &Hash28| match &go.unusual {
+        None => go.delegations.get(&owner.to_hash32_padded()) == Some(pool_id),
+        Some(_) => {
+            let owners = go.pool_self_delegated_owners.get(pool_id);
+            owners.is_some_and(|owners| owners.contains(owner))
+        }
+    };
     let mut owner_stake_by_pool: HashMap<Hash28, u64> = HashMap::new();
     for (pool_id, pool_reg) in go.pool_params.iter() {
         let mut owner_stake = 0u64;
         for owner in &pool_reg.owners {
-            let owner_key = owner.to_hash32_padded();
-            if go.delegations.get(&owner_key) == Some(pool_id) {
-                owner_stake += go
-                    .stake_distribution
-                    .get(&owner_key)
-                    .map(|l| l.0)
-                    .unwrap_or(0);
+            if is_self_delegated(pool_id, owner) {
+                let stake = go.stake_distribution.get(&owner.to_hash32_padded());
+                owner_stake = owner_stake.wrapping_add(stake.map_or(0, |stake| stake.0));
             }
         }
         owner_stake_by_pool.insert(*pool_id, owner_stake);
@@ -1138,6 +1136,8 @@ fn build_pool_reward_table(
         let owner_set: std::collections::HashSet<Hash32> = pool_reg
             .owners
             .iter()
+            // `notPoolOwner`. One that only delegates to the pool is a member like others.
+            .filter(|owner| go.unusual.is_none() || is_self_delegated(pool_id, owner))
             .map(|o| o.to_hash32_padded())
             .collect();
 
@@ -1209,7 +1209,7 @@ pub fn compute_reward_update(
     prev_protocol_version_major: u64,
     go_snapshot: Option<&StakeSnapshot>,
     bprev_blocks_by_pool: &HashMap<Hash28, u64>,
-    ss_fee: Lovelace,
+    ss_fee: dugite_primitives::value::Pot,
     reserves: Lovelace,
     _treasury: Lovelace,
     reward_accounts: &HashMap<Hash32, Lovelace>,
@@ -1368,7 +1368,7 @@ pub fn compute_reward_update(
         None => (expansion, None, None),
     };
 
-    let total_rewards_available = expansion + epoch_fees;
+    let total_rewards_available = super::reward_pulser::reward_pot(expansion, epoch_fees);
 
     if total_rewards_available == 0 {
         // `rPot = ssFee <> deltaR1 = 0`, so `deltaT1 = floor(tau * 0) = 0` and
@@ -1398,7 +1398,7 @@ pub fn compute_reward_update(
         // epoch_fees > treasury_cut credits reserves (delta_reserves < 0)
         // instead of saturating the credit away.
         let delta_treasury = treasury_cut;
-        let delta_reserves = treasury_cut as i128 - epoch_fees as i128;
+        let delta_reserves = i128::from(treasury_cut) - epoch_fees;
         return PendingRewardUpdate {
             delta_reserves,
             delta_treasury,
@@ -1421,7 +1421,7 @@ pub fn compute_reward_update(
         None => {
             // #796: signed delta_reserves — see the total_stake==0 branch above.
             let delta_treasury = treasury_cut;
-            let delta_reserves = treasury_cut as i128 - epoch_fees as i128;
+            let delta_reserves = i128::from(treasury_cut) - epoch_fees;
             return PendingRewardUpdate {
                 delta_reserves,
                 delta_treasury,
@@ -1498,10 +1498,7 @@ pub fn compute_reward_update(
     // resolution applied to both), so summing every `pool_stake` entry is
     // exactly `sumAllActiveStake` over `stake_distribution` — and is O(pools)
     // rather than O(credentials).
-    let total_active_stake: u64 = go
-        .pool_stake
-        .values()
-        .fold(0u64, |acc, s| acc.saturating_add(s.0));
+    let total_active_stake = go.total_active_stake();
     if total_active_stake == 0 {
         debug!(
             "No active stake: GO pools={}, GO pool_stake entries={}",
@@ -1511,7 +1508,7 @@ pub fn compute_reward_update(
         // #615b: distributed=0, undistributed=reward_pot → reserves (not treasury).
         // #796: signed delta_reserves — see the total_stake==0 branch above.
         let delta_treasury = treasury_cut;
-        let delta_reserves = treasury_cut as i128 - epoch_fees as i128;
+        let delta_reserves = i128::from(treasury_cut) - epoch_fees;
         return PendingRewardUpdate {
             delta_reserves,
             delta_treasury,
@@ -1769,7 +1766,7 @@ pub fn compute_reward_update(
     //                     = -expansion + treasury_cut + reward_pot - epoch_fees
     //                     = 0 ✓  (since expansion = treasury_cut + reward_pot - epoch_fees)
     let delta_treasury = treasury_cut;
-    let delta_reserves = treasury_cut as i128 + total_distributed - epoch_fees as i128;
+    let delta_reserves = i128::from(treasury_cut) + total_distributed - epoch_fees;
 
     debug!(
         "Rewards calculated: {} lovelace to {} accounts, \
@@ -1956,9 +1953,9 @@ impl LedgerState {
     pub(crate) fn calculate_rewards_with_fee(
         &self,
         go_snapshot: &StakeSnapshot,
-        ss_fee: Lovelace,
+        ss_fee: dugite_primitives::value::Pot,
     ) -> PendingRewardUpdate {
-        self.calculate_rewards_inner(go_snapshot, go_snapshot, ss_fee.0)
+        self.calculate_rewards_inner(go_snapshot, go_snapshot, ss_fee)
     }
 
     /// Calculate rewards matching Haskell's `startStep` exactly.
@@ -1971,9 +1968,9 @@ impl LedgerState {
         &self,
         go_snapshot: &StakeSnapshot,
         bprev_snapshot: &StakeSnapshot,
-        ss_fee: Lovelace,
+        ss_fee: dugite_primitives::value::Pot,
     ) -> PendingRewardUpdate {
-        self.calculate_rewards_inner(go_snapshot, bprev_snapshot, ss_fee.0)
+        self.calculate_rewards_inner(go_snapshot, bprev_snapshot, ss_fee)
     }
 
     /// Calculate rewards and return a PendingRewardUpdate for deferred application.
@@ -1989,7 +1986,7 @@ impl LedgerState {
     /// should use `calculate_rewards_full` which separates GO/bprev/fees.
     #[cfg(test)]
     pub(crate) fn calculate_rewards(&self, rupd_snapshot: &StakeSnapshot) -> PendingRewardUpdate {
-        self.calculate_rewards_inner(rupd_snapshot, rupd_snapshot, rupd_snapshot.epoch_fees.0)
+        self.calculate_rewards_inner(rupd_snapshot, rupd_snapshot, rupd_snapshot.epoch_fees)
     }
 
     /// Inner reward calculation — thin wrapper around [`compute_reward_update`].
@@ -2001,7 +1998,7 @@ impl LedgerState {
         &self,
         stake_snapshot: &StakeSnapshot,
         block_snapshot: &StakeSnapshot,
-        epoch_fees: u64,
+        epoch_fees: dugite_primitives::value::Pot,
     ) -> PendingRewardUpdate {
         // compute_reward_update expects &std::HashMap; convert at call site.
         let reward_accounts_std: std::collections::HashMap<_, _> = self
@@ -2016,7 +2013,7 @@ impl LedgerState {
             self.epochs.prev_protocol_version_major,
             Some(stake_snapshot),
             &block_snapshot.epoch_blocks_by_pool,
-            Lovelace(epoch_fees),
+            epoch_fees,
             self.epochs.reserves,
             self.epochs.treasury,
             &reward_accounts_std,
@@ -2043,7 +2040,7 @@ impl LedgerState {
         // Use self.utxo.epoch_fees (matching the live path which uses ss_fee from SNAP).
         // Tests set state.utxo.epoch_fees before calling this function.
         let rupd =
-            self.calculate_rewards_inner(&rupd_snapshot, &rupd_snapshot, self.utxo.epoch_fees.0);
+            self.calculate_rewards_inner(&rupd_snapshot, &rupd_snapshot, self.utxo.epoch_fees);
         // Apply immediately (legacy behavior for test compatibility)
         self.epochs.reserves.0 = apply_reserves_delta(self.epochs.reserves.0, rupd.delta_reserves);
         self.epochs.treasury.0 = self
@@ -2183,9 +2180,7 @@ pub fn forced_reward_update(state: &LedgerState) -> Option<ForcedRewardUpdate> {
         delta_r1: monetary.delta_r1,
         delta_r2: monetary.r.saturating_sub(total_distributed),
         delta_t1: monetary.delta_t1,
-        r_pot: monetary
-            .delta_r1
-            .saturating_add(state.epochs.snapshots.ss_fee.0),
+        r_pot: super::reward_pulser::reward_pot(monetary.delta_r1, state.epochs.snapshots.ss_fee.0),
         reward_pot: monetary.r,
         total_distributed,
     })
@@ -2237,7 +2232,7 @@ mod tests {
         state.epochs.prev_protocol_version_major = 6;
         state.epochs.reserves = Lovelace(13_000_000_000_000_000);
         state.epochs.treasury = Lovelace(1_000_000_000_000);
-        state.epochs.snapshots.ss_fee = Lovelace(50_000_000_000);
+        state.epochs.snapshots.ss_fee = dugite_primitives::value::Pot(50_000_000_000);
 
         // A `go` snapshot with one pool that actually minted blocks — without
         // this the fold has nothing to distribute and the test would pass
@@ -2265,13 +2260,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(pool_params),
             stake_distribution: Arc::new(stake_distribution),
-            epoch_fees: Lovelace(50_000_000_000),
+            epoch_fees: dugite_primitives::value::Pot(50_000_000_000),
             epoch_block_count: 21_000,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
         let mut bprev = HashMap::new();
@@ -2285,8 +2281,8 @@ mod tests {
         // rather than as literals — the literals depend on the fold, the
         // identities are what make the six fields a decomposition at all.
         assert_eq!(
-            r.r_pot,
-            r.delta_r1 + state.epochs.snapshots.ss_fee.0,
+            i128::from(r.r_pot),
+            i128::from(r.delta_r1) + state.epochs.snapshots.ss_fee.0,
             "rPot = deltaR1 + epochFees"
         );
         assert_eq!(
@@ -2729,7 +2725,7 @@ mod tests {
             8,       // prev_protocol_version_major (Conway)
             None,    // no GO snapshot
             &bprev_blocks_by_pool,
-            dugite_primitives::value::Lovelace(0), // ss_fee
+            dugite_primitives::value::Pot(0),      // ss_fee
             dugite_primitives::value::Lovelace(0), // reserves
             dugite_primitives::value::Lovelace(0), // treasury
             &reward_accounts,
@@ -2786,7 +2782,7 @@ mod tests {
             9,         // prev_protocol_version_major (Conway)
             None,      // no GO snapshot — irrelevant, total_stake==0 short-circuits first
             &bprev_blocks_by_pool,
-            dugite_primitives::value::Lovelace(EPOCH_FEES),
+            dugite_primitives::value::Pot(EPOCH_FEES.into()),
             dugite_primitives::value::Lovelace(RESERVES),
             dugite_primitives::value::Lovelace(0),
             &reward_accounts,
@@ -3298,13 +3294,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(pool_params),
             stake_distribution: Arc::new(stake_distribution),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -3473,7 +3470,7 @@ mod tests {
             10,
             Some(&go),
             &[(paid, 10), (unpaid, 10)].into(),
-            Lovelace(0),
+            dugite_primitives::value::Pot(0),
             Lovelace(1_000_000_000_000_000),
             Lovelace(0),
             &HashMap::new(),
@@ -3547,13 +3544,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(pool_params),
             stake_distribution: Arc::new(stake_distribution),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -3582,7 +3580,7 @@ mod tests {
             11,         // prev_protocol_version_major (pv>2: aggregation, not deleteFindMin)
             Some(&go),
             &bprev,
-            Lovelace(0), // ss_fee
+            dugite_primitives::value::Pot(0), // ss_fee
             Lovelace(1_000),
             Lovelace(0),
             &HashMap::new(),
@@ -3647,7 +3645,7 @@ mod tests {
                 pv,
                 Some(&go),
                 &bprev,
-                Lovelace(0),
+                dugite_primitives::value::Pot(0),
                 Lovelace(1_000),
                 Lovelace(0),
                 &HashMap::new(),
@@ -3727,13 +3725,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(pool_params),
             stake_distribution: Arc::new(stake_distribution),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -3763,7 +3762,7 @@ mod tests {
             ..Default::default()
         };
         state.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
-            fees: Lovelace(0),
+            fees: dugite_primitives::value::Pot(0),
             protocol_version: (11, 0),
             non_myopic: Default::default(),
             delta_r1: Lovelace(0),
@@ -3887,13 +3886,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(pool_params),
             stake_distribution: Arc::new(stake_distribution),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -3919,7 +3919,7 @@ mod tests {
             ..Default::default()
         };
         state.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
-            fees: Lovelace(0),
+            fees: dugite_primitives::value::Pot(0),
             protocol_version: (11, 0),
             non_myopic: Default::default(),
             delta_r1: Lovelace(0),
@@ -4126,7 +4126,7 @@ mod tests {
             ..Default::default()
         };
         state.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
-            fees: Lovelace(0),
+            fees: dugite_primitives::value::Pot(0),
             protocol_version: (11, 0),
             non_myopic: Default::default(),
             delta_r1: Lovelace(0),
@@ -4332,13 +4332,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(pool_params),
             stake_distribution: Arc::new(stake_distribution),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -4360,7 +4361,7 @@ mod tests {
         };
 
         let reserves = Lovelace(7_804_831_720_526_939);
-        let ss_fee = Lovelace(1_277_034_331);
+        let ss_fee = dugite_primitives::value::Pot(1_277_034_331);
 
         let rupd = super::compute_reward_update(
             &params,
@@ -4494,13 +4495,14 @@ mod tests {
                 pool_stake,
                 pool_params: Arc::new(pool_params),
                 stake_distribution: Arc::new(stake_distribution),
-                epoch_fees: Lovelace(0),
+                epoch_fees: dugite_primitives::value::Pot(0),
                 epoch_block_count: 0,
                 epoch_blocks_by_pool: Arc::new(HashMap::new()),
                 pool_num_delegators: Default::default(),
                 pool_self_delegated_owners: Default::default(),
                 leios_committee_size: 0,
                 leios_max_key_age: 0,
+                unusual: None,
                 committee: Default::default(),
             };
 
@@ -4524,7 +4526,7 @@ mod tests {
                 11,
                 Some(&go),
                 &bprev,
-                Lovelace(0),
+                dugite_primitives::value::Pot(0),
                 Lovelace(30_000_000_000_000_000),
                 Lovelace(0),
                 &HashMap::new(),
@@ -4597,13 +4599,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(pool_params),
             stake_distribution: Arc::new(stake_distribution),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
         let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -4642,7 +4645,7 @@ mod tests {
                 11,
                 Some(&go),
                 &bprev,
-                Lovelace(0),
+                dugite_primitives::value::Pot(0),
                 reserves,
                 Lovelace(0),
                 &HashMap::new(),

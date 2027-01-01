@@ -54,10 +54,11 @@ use super::epoch_steps::{self, ClosedEpoch};
 use super::{EraRules, RuleContext};
 use crate::state::governance::{
     epoch_boundary_governance_step, forest_add_proposal, genesis_root_is_valid,
-    gov_action_purpose_tag, gov_action_raw_prev_id, hardfork_proposal_cant_follow,
-    prev_action_matches_enacted_root,
+    gov_action_purpose_tag, hardfork_proposal_cant_follow, prev_action_matches_enacted_root,
 };
 use crate::state::substates::*;
+
+pub(super) use crate::state::governance::gov_action_raw_prev_id;
 use crate::state::{BlockValidationMode, DRepRegistration, LedgerError, ProposalState};
 use crate::utxo_diff::UtxoDiff;
 
@@ -823,7 +824,7 @@ impl EraRules for ConwayRules {
         }
 
         // Step 5: Reset utxosDonation to 0.
-        utxo.pending_donations = Lovelace(0);
+        utxo.pending_donations = dugite_primitives::value::Pot(0);
 
         // Steps 2 & 4: Seed initial DRep state, committee, and constitution
         // from ConwayGenesis config (matches Haskell's TranslateEra VState +
@@ -1172,7 +1173,7 @@ pub(crate) fn apply_conway_cert(
             certs.total_stake_key_deposits = certs
                 .total_stake_key_deposits
                 .saturating_sub(stored_deposit);
-            certs.delegations.remove(&key);
+            certs.set_pool_delegation(key, None);
             certs.reward_accounts.remove(&key);
             // `ConwayUnRegCert` runs `unDelegReDelegDRep stakeCred accountState
             // Nothing`, so the DRep this credential delegates to loses it from
@@ -1275,7 +1276,7 @@ pub(crate) fn apply_conway_cert(
             drep,
         } => {
             let key = credential.to_typed_hash32();
-            certs.delegations.insert(key, *pool_hash);
+            certs.set_pool_delegation(key, Some(*pool_hash));
             crate::state::governance::delegate_vote(pv_major < 10, key, drep, governance);
             debug!(
                 "Stake+vote delegated: {} -> pool {} + DRep",
@@ -1299,7 +1300,7 @@ pub(crate) fn apply_conway_cert(
             certs.total_stake_key_deposits += deposit.0;
             certs.stake_key_deposits.insert(key, deposit.0);
             // Delegate to pool.
-            certs.delegations.insert(key, *pool_hash);
+            certs.set_pool_delegation(key, Some(*pool_hash));
             debug!(
                 "RegStakeDeleg: {} -> pool {}",
                 key.to_hex(),
@@ -1325,7 +1326,7 @@ pub(crate) fn apply_conway_cert(
             // Delegate to pool + DRep. `ConwayRegDelegCert` goes through
             // `processDelegationInternal` too, with no account state
             // (`Nothing`) — the credential is being registered by this very cert.
-            certs.delegations.insert(key, *pool_hash);
+            certs.set_pool_delegation(key, Some(*pool_hash));
             crate::state::governance::delegate_vote(pv_major < 10, key, drep, governance);
             debug!(
                 "RegStakeVoteDeleg: {} -> pool {} + DRep",
@@ -1554,7 +1555,7 @@ pub(super) fn apply_after_withdrawals(
 /// Per CIP-1694, a DRep's activity timer resets whenever they cast a vote.
 /// This implements step 5 of the Conway LEDGER pipeline
 /// (updateVotingDRepExpiries).
-fn update_drep_expiries_for_tx(
+pub(super) fn update_drep_expiries_for_tx(
     tx: &Transaction,
     current_epoch: EpochNo,
     gov: &mut GovSubState,
@@ -1606,7 +1607,7 @@ fn update_drep_expiries_for_tx(
 /// GOV validates the proposal; the tx fails atomically if GOV later rejects it,
 /// so running it here is safe). Order vs `update_drep_expiries_for_tx` is
 /// immaterial: the vote-time `- num_dormant` and this `+ num_dormant` cancel.
-fn update_dormant_drep_expiry_for_tx(
+pub(super) fn update_dormant_drep_expiry_for_tx(
     tx: &Transaction,
     current_epoch: EpochNo,
     gov: &mut GovSubState,
@@ -1855,43 +1856,54 @@ fn process_governance_votes_and_proposals(
         }
     }
 
-    // GOV's `cleanupProposalVotes` (`Conway/Rules/Gov.hs` L610-626, cardano-ledger rev
-    // 95b369053fd3): after the tx's proposals are added and its votes cast, every DRep with an
-    // `UnRegDRepTxCert` in THIS tx is removed from `gasDRepVotes` of EVERY proposal, the votes this
-    // same tx just cast included:
-    //
-    //   unregisteredDReps = foldl' collectRemovals mempty gsCertificates
-    //   cleanupVoters gas = gas & gasDRepVotesL %~ (`Map.withoutKeys` unregisteredDReps)
-    //
-    // It is a per-transaction step of the GOV rule, not an epoch-boundary one, so the vote is
-    // gone before the next transaction and before any ratification reads it.
-    if !unregistered_dreps.is_empty() {
-        let voters: Vec<Voter> = unregistered_dreps
-            .into_iter()
-            .map(|c| Voter::DRep(c.clone()))
-            .collect();
-        let touched: Vec<GovActionId> = governance
-            .votes_by_action
-            .iter()
-            .filter(|(_, votes)| voters.iter().any(|v| votes.contains_key(v)))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in touched {
-            let emptied = match governance.votes_by_action.get_mut(&id) {
-                Some(votes) => {
-                    for v in &voters {
-                        votes.remove(v);
-                    }
-                    votes.is_empty()
+    remove_votes_of_deregistered_dreps(tx, gov);
+    Ok(())
+}
+
+/// GOV's `cleanupProposalVotes` (`Conway/Rules/Gov.hs` L610-626, cardano-ledger rev
+/// 95b369053fd3): after the tx's proposals are added and its votes cast, every DRep with an
+/// `UnRegDRepTxCert` in THIS tx is removed from `gasDRepVotes` of EVERY proposal, the votes this
+/// same tx just cast included:
+///
+///   unregisteredDReps = foldl' collectRemovals mempty gsCertificates
+///   cleanupVoters gas = gas & gasDRepVotesL %~ (`Map.withoutKeys` unregisteredDReps)
+///
+/// It is a per-transaction step of the GOV rule, not an epoch-boundary one, so the vote is
+/// gone before the next transaction and before any ratification reads it.
+pub(super) fn remove_votes_of_deregistered_dreps(tx: &Transaction, gov: &mut GovSubState) {
+    let voters: Vec<Voter> = tx
+        .body
+        .certificates
+        .iter()
+        .filter_map(|cert| match cert {
+            Certificate::UnregDRep { credential, .. } => Some(Voter::DRep(credential.clone())),
+            _ => None,
+        })
+        .collect();
+    if voters.is_empty() {
+        return;
+    }
+    let governance = Arc::make_mut(&mut gov.governance);
+    let touched: Vec<GovActionId> = governance
+        .votes_by_action
+        .iter()
+        .filter(|(_, votes)| voters.iter().any(|v| votes.contains_key(v)))
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in touched {
+        let emptied = match governance.votes_by_action.get_mut(&id) {
+            Some(votes) => {
+                for v in &voters {
+                    votes.remove(v);
                 }
-                None => false,
-            };
-            if emptied {
-                governance.votes_by_action.remove(&id);
+                votes.is_empty()
             }
+            None => false,
+        };
+        if emptied {
+            governance.votes_by_action.remove(&id);
         }
     }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1926,6 +1938,7 @@ fn make_empty_cert_sub() -> CertSubState {
         pending_mir_delta_reserves: 0,
         pending_mir_delta_treasury: 0,
         bls_key_hashes: Default::default(),
+        unusual: Default::default(),
     }
 }
 
@@ -2026,8 +2039,8 @@ mod tests {
         let initial_treasury = epochs.treasury.0;
 
         // Non-zero on BOTH sides, or `saturating_sub` hides the drain.
-        utxo.epoch_fees = Lovelace(7_777_777);
-        epochs.snapshots.ss_fee = Lovelace(5_555_555);
+        utxo.epoch_fees = dugite_primitives::value::Pot(7_777_777);
+        epochs.snapshots.ss_fee = dugite_primitives::value::Pot(5_555_555);
 
         rules
             .process_epoch_transition(
@@ -2094,8 +2107,8 @@ mod tests {
         UtxoSubState {
             utxo_set,
             diff_seq: DiffSeq::new(),
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
         }
     }
 
@@ -2120,6 +2133,7 @@ mod tests {
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
             bls_key_hashes: Default::default(),
+            unusual: Default::default(),
         }
     }
 
@@ -2719,7 +2733,7 @@ mod tests {
         let params = ProtocolParameters::mainnet_defaults();
         let ctx = make_conway_ctx(&params);
         let mut utxo = make_utxo_sub(vec![]);
-        utxo.pending_donations = Lovelace(500_000);
+        utxo.pending_donations = dugite_primitives::value::Pot(500_000);
         let mut certs = make_cert_sub();
         let mut gov = make_gov_sub();
         let mut consensus = make_consensus_sub();
@@ -3821,8 +3835,8 @@ mod tests {
         let ctx = make_conway_ctx(&params);
 
         let mut utxo = make_utxo_sub(vec![]);
-        utxo.pending_donations = Lovelace(1_000_000);
-        utxo.epoch_fees = Lovelace(500_000);
+        utxo.pending_donations = dugite_primitives::value::Pot(1_000_000);
+        utxo.epoch_fees = dugite_primitives::value::Pot(500_000);
         let mut certs = make_cert_sub();
         let mut gov = make_gov_sub();
         let mut epochs = make_epoch_sub();
@@ -3856,7 +3870,7 @@ mod tests {
         // Issue #670: `epoch_fees` mirrors Haskell `utxosFees` and is a
         // multi-epoch running total — it is NOT reset at every boundary.
         // applyRUpd drains it by the prior boundary's `ssFee` (zero here
-        // because `make_epoch_sub` has `ss_fee = Lovelace(0)`), so the
+        // because `make_epoch_sub` has `ss_fee = dugite_primitives::value::Pot(0)`), so the
         // 500_000 lovelace we seeded carries forward verbatim and is now
         // also reflected in `epochs.snapshots.ss_fee` (the post-drain
         // capture for the next RUPD's `startStep`).
@@ -5146,7 +5160,7 @@ mod tests {
         // Build a Conway-era ledger sub-state with governance that diverges
         // from the ConwayGenesis values above.
         let mut utxo = make_utxo_sub(vec![]);
-        utxo.pending_donations = Lovelace(7_777_777);
+        utxo.pending_donations = dugite_primitives::value::Pot(7_777_777);
         let mut certs = make_cert_sub();
         let mut gov = make_gov_sub();
         let mut consensus = make_consensus_sub();
@@ -5926,13 +5940,14 @@ mod tests {
             pool_stake: mark_pool_stake.clone(),
             pool_params: pool_params_snap.clone(),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
@@ -6173,13 +6188,14 @@ mod tests {
             pool_stake: pool_stake_snap.clone(),
             pool_params: pool_params_snap.clone(),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
@@ -6413,13 +6429,14 @@ mod tests {
             pool_stake: mark_pool_stake.clone(),
             pool_params: pool_params_snap.clone(),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());

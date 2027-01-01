@@ -8,6 +8,7 @@ pub mod alonzo;
 pub mod babbage;
 pub mod byron;
 pub mod byron_witness;
+mod certified;
 pub mod common;
 pub mod conway;
 pub mod dijkstra;

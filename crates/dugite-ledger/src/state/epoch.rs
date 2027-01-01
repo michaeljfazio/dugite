@@ -26,9 +26,13 @@ pub struct StakeOfOutputs {
 impl StakeOfOutputs {
     /// For the outputs of `ledger`, by the rules of the era it is in.
     pub fn new(ledger: &LedgerState) -> Self {
+        // The present number of credentials, to rehash as little as possible.
+        let held = ledger.certs.stake_distribution.stake_map.len();
+        let mut credentials = HashMap::with_capacity(held);
+        let beside = ledger.certs.unusual.stake_beside_outputs.iter();
+        credentials.extend(beside.map(|(credential, coin)| (*credential, Lovelace(*coin))));
         StakeOfOutputs {
-            // The present number of credentials, to rehash as little as possible.
-            credentials: HashMap::with_capacity(ledger.certs.stake_distribution.stake_map.len()),
+            credentials,
             pointers: HashMap::new(),
             pointers_excluded: ledger.epochs.ptr_stake_excluded,
         }
@@ -42,7 +46,11 @@ impl StakeOfOutputs {
         }
         match super::stake_routing(&output.address, self.pointers_excluded) {
             StakeRouting::Credential(credential) => {
-                *self.credentials.entry(credential).or_insert(Lovelace(0)) += Lovelace(coin);
+                let stake = self.credentials.entry(credential).or_insert(Lovelace(0));
+                stake.0 = stake.0.wrapping_add(coin);
+                if stake.0 == 0 {
+                    self.credentials.remove(&credential);
+                }
             }
             StakeRouting::Pointer(pointer) => *self.pointers.entry(pointer).or_insert(0) += coin,
             StakeRouting::None => {}
@@ -477,6 +485,7 @@ impl LedgerState {
             self.certs.delegations.values(),
             |k| self.certs.delegations.get(k),
             &self.certs.pool_params,
+            &self.certs.unusual,
         );
         self.epochs.snapshots.mark = Some(StakeSnapshot {
             pool_num_delegators,
@@ -493,6 +502,7 @@ impl LedgerState {
             epoch_blocks_by_pool: Arc::clone(&self.consensus.epoch_blocks_by_pool),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         });
 
@@ -831,13 +841,11 @@ impl LedgerState {
         // Reference: Conway.Rules.Epoch, step ordering in the EPOCH STS rule.
         if self.utxo.pending_donations.0 > 0 {
             let flushed = self.utxo.pending_donations;
-            self.epochs.treasury.0 = self
-                .epochs
-                .treasury
-                .0
-                .checked_add(flushed.0)
+            self.epochs.treasury = flushed
+                .lovelace()
+                .and_then(|donated| self.epochs.treasury.checked_add(donated))
                 .expect("treasury overflow on pending-donations flush");
-            self.utxo.pending_donations = Lovelace(0);
+            self.utxo.pending_donations = dugite_primitives::value::Pot(0);
             debug!(
                 epoch = new_epoch.0,
                 donations_lovelace = flushed.0,
@@ -931,7 +939,7 @@ impl LedgerState {
         self.epochs.prev_protocol_params = old_params;
 
         // Reset per-epoch accumulators
-        self.utxo.epoch_fees = Lovelace(0);
+        self.utxo.epoch_fees = dugite_primitives::value::Pot(0);
         Arc::make_mut(&mut self.consensus.epoch_blocks_by_pool).clear();
         self.consensus.epoch_block_count = 0;
 
@@ -1036,6 +1044,10 @@ impl LedgerState {
             ("go", &mut self.epochs.snapshots.go),
         ] {
             let Some(snap) = snapshot else { continue };
+            // What the pools listed is not in the snapshot.
+            if snap.unusual.is_some() {
+                continue;
+            }
 
             let old_total: u64 = snap
                 .pool_stake
@@ -1261,7 +1273,7 @@ mod tests {
         let mut state = new_state();
 
         let donation = Lovelace(1_000_000);
-        state.utxo.pending_donations = donation;
+        state.utxo.pending_donations = donation.into();
 
         let treasury_before = state.epochs.treasury;
         // #1072: these tests assert a reward update IS applied, so they must
@@ -1359,7 +1371,7 @@ mod tests {
             pool_stake: pool_stake_map,
             pool_params: Arc::new(pool_params_map),
             stake_distribution: Arc::new(stake_dist),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 1,
             epoch_blocks_by_pool: Arc::new({
                 let mut m = HashMap::new();
@@ -1370,6 +1382,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -1473,7 +1486,7 @@ mod tests {
         let mut state = new_state();
 
         let captured_fees = Lovelace(5_000_000);
-        state.utxo.epoch_fees = captured_fees;
+        state.utxo.epoch_fees = captured_fees.into();
 
         // #1072: these tests assert a reward update IS applied, so they must
         // declare the precondition — a block landed past `epoch_first + 4k/f`.
@@ -1587,7 +1600,7 @@ mod tests {
             pool_stake: pool_stake_map,
             pool_params: Arc::new(pool_params_map),
             stake_distribution: Arc::new(HashMap::new()),
-            epoch_fees: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
             epoch_block_count: 1,
             epoch_blocks_by_pool: Arc::new({
                 let mut m = HashMap::new();
@@ -1598,6 +1611,7 @@ mod tests {
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
 
@@ -1897,7 +1911,7 @@ mod tests {
 
         // Set a known non-zero fee on the second state's ss_fee.
         let fee = Lovelace(10_000_000); // 10 ADA
-        state_with_fee.epochs.snapshots.ss_fee = fee;
+        state_with_fee.epochs.snapshots.ss_fee = fee.into();
 
         // #1072: these tests assert a reward update IS applied, so they must
         // declare the precondition — a block landed past `epoch_first + 4k/f`.
@@ -2008,7 +2022,7 @@ mod tests {
         let mut state = new_state();
 
         let donation = Lovelace(5_000_000); // 5 ADA
-        state.utxo.pending_donations = donation;
+        state.utxo.pending_donations = donation.into();
         let treasury_before = state.epochs.treasury;
 
         // #1072: these tests assert a reward update IS applied, so they must

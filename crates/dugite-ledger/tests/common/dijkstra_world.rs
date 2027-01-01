@@ -246,6 +246,7 @@ impl World {
         let certs = &mut self.ledger.certs;
         certs.reward_accounts.insert(key, Lovelace(BALANCE));
         certs.stake_key_deposits.insert(key, 2 * ADA);
+        certs.total_stake_key_deposits = certs.stake_key_deposits.values().sum();
         if delegates_to_a_drep {
             let gov = Arc::make_mut(&mut self.ledger.gov.governance);
             gov.vote_delegations.insert(key, DRep::Abstain);

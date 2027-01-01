@@ -125,7 +125,7 @@ pub fn check_leader_value_rational(
 pub fn check_leader_value_full_rational(
     vrf_output: &[u8],
     sigma_num: u64,
-    sigma_den: u64,
+    sigma_den: u128,
     active_slot_coeff_num: u64,
     active_slot_coeff_den: u64,
 ) -> bool {
@@ -147,7 +147,7 @@ pub fn check_leader_value_full_rational(
 pub fn check_leader_value_tpraos_rational(
     vrf_output: &[u8],
     sigma_num: u64,
-    sigma_den: u64,
+    sigma_den: u128,
     active_slot_coeff_num: u64,
     active_slot_coeff_den: u64,
 ) -> bool {
@@ -189,7 +189,7 @@ pub fn compute_active_slot_log(f_num: u64, f_den: u64) -> Option<ActiveSlotLog> 
 pub fn check_leader_value_full_rational_cached(
     vrf_output: &[u8],
     sigma_num: u64,
-    sigma_den: u64,
+    sigma_den: u128,
     log: &ActiveSlotLog,
 ) -> bool {
     leader_check::check_leader_value_with_cached_log(
@@ -204,7 +204,7 @@ pub fn check_leader_value_full_rational_cached(
 pub fn check_leader_value_tpraos_rational_cached(
     vrf_output: &[u8],
     sigma_num: u64,
-    sigma_den: u64,
+    sigma_den: u128,
     log: &ActiveSlotLog,
 ) -> bool {
     leader_check::check_leader_value_with_cached_log(vrf_output, sigma_num, sigma_den, &log.0, true)
@@ -672,7 +672,7 @@ mod leader_check {
     pub fn check_leader_value_all_rational(
         vrf_output: &[u8],
         sigma_num: u64,
-        sigma_den: u64,
+        sigma_den: u128,
         f_num: u64,
         f_den: u64,
         tpraos: bool,
@@ -775,7 +775,7 @@ mod leader_check {
     pub fn check_leader_value_with_cached_log(
         vrf_output: &[u8],
         sigma_num: u64,
-        sigma_den: u64,
+        sigma_den: u128,
         log: &CachedLog,
         tpraos: bool,
     ) -> bool {

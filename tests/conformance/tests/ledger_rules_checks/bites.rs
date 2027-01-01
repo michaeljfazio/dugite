@@ -120,11 +120,9 @@ fn perturbations() -> Vec<(&'static str, &'static str, Option<RuleKind>, Perturb
                 ),
             };
         }),
-        ("fees", "pots:fees", None, |s| {
-            s.utxo.epoch_fees = Lovelace(s.utxo.epoch_fees.0 + 1)
-        }),
+        ("fees", "pots:fees", None, |s| s.utxo.epoch_fees.0 += 1),
         ("donation", "pots:donation", None, |s| {
-            s.utxo.pending_donations = Lovelace(s.utxo.pending_donations.0 + 1)
+            s.utxo.pending_donations.0 += 1
         }),
         ("treasury", "pots:treasury", Some(NewEpoch), |s| {
             s.epochs.treasury = Lovelace(s.epochs.treasury.0 + 1)
@@ -305,7 +303,7 @@ fn perturbations() -> Vec<(&'static str, &'static str, Option<RuleKind>, Perturb
             },
         ),
         ("snapshot fee", "snapshots:fee", Some(NewEpoch), |s| {
-            s.epochs.snapshots.ss_fee = Lovelace(s.epochs.snapshots.ss_fee.0 + 1)
+            s.epochs.snapshots.ss_fee.0 += 1
         }),
         ("blocks made", "blocks_made:cur/*", Some(NewEpoch), |s| {
             Arc::make_mut(&mut s.consensus.epoch_blocks_by_pool).insert(h28(), 1);

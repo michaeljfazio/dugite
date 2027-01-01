@@ -334,6 +334,7 @@ fn make_empty_cert_sub() -> CertSubState {
         pending_mir_delta_reserves: 0,
         pending_mir_delta_treasury: 0,
         bls_key_hashes: Default::default(),
+        unusual: Default::default(),
     }
 }
 
@@ -428,8 +429,8 @@ mod tests {
         UtxoSubState {
             utxo_set,
             diff_seq: DiffSeq::new(),
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
         }
     }
 
@@ -454,6 +455,7 @@ mod tests {
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
             bls_key_hashes: Default::default(),
+            unusual: Default::default(),
         }
     }
 

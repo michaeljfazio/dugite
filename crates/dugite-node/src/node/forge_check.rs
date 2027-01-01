@@ -52,7 +52,7 @@ pub(crate) struct ForgeFacts {
 pub(crate) struct LeadershipFacts {
     pub(crate) epoch_nonce: Hash32,
     pub(crate) pool_stake: u64,
-    pub(crate) total_active_stake: u64,
+    pub(crate) total_active_stake: u128,
 }
 
 impl ForgeFacts {

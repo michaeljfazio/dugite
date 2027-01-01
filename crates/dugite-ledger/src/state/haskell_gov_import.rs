@@ -187,7 +187,7 @@ pub(super) fn convert_drep_pulsing_state(
     p: &HaskellDRepPulsingState,
     epoch: EpochNo,
     treasury: u64,
-    mark_active_stake: u64,
+    mark_active_stake: u128,
     live: &GovernanceState,
 ) -> DRepPulsingState {
     let ens = &p.rs_enact_state;
@@ -275,8 +275,8 @@ pub(super) fn convert_drep_pulsing_state(
     let individual: ImblOrdMap<Hash28, u64> = p.ps_pool_distr.iter().copied().collect();
     let total = individual
         .values()
-        .fold(u64::from(mark_active_stake == 0), |acc, s| {
-            acc.saturating_add(*s)
+        .fold(u128::from(mark_active_stake == 0), |acc, s| {
+            acc + u128::from(*s)
         });
     let pool_distr = VotingStakePoolDistr { individual, total };
 

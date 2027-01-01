@@ -3201,7 +3201,7 @@ impl QueryCmd {
                     inputs.first_slot,
                     inputs.last_slot - inputs.first_slot + 1,
                     inputs.sigma.0,
-                    inputs.sigma.1,
+                    inputs.sigma.1.into(),
                     f_num,
                     f_den,
                 )

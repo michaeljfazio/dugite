@@ -243,7 +243,11 @@ fn snapshot_format_hash_stability() {
     // SNAPSHOT_VERSION 56 -> 57. `LedgerStateSnapshot` gains `last_eb_announcement` (after
     // `blocks_after_voting`) and `bls_key_hashes` (after `vrf_key_hashes`), `PoolRegistration`
     // gains `bls_key`, and `StakeSnapshot` the committee size and the age limit.
-    const EXPECTED_HASH: &str = "cdce870a807f9ee029eefa256d8fff6a5c66511a732f4ef3f49a56bc36e2ea4b";
+    //
+    // SNAPSHOT_VERSION 57 -> 58. `LedgerStateSnapshot` gains `unusual_certs` (after
+    // `vrf_key_hashes` and `bls_key_hashes`), `StakeSnapshot` gains `unusual`, and fees and
+    // donations are `Pot`s, of 16 bytes, like the total of the SPO voting stake.
+    const EXPECTED_HASH: &str = "210befc63f7d325fe0a97755c0b119934641ab1a2585e8c8419a5870a1c78d59";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -294,7 +298,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 57;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 58;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -418,6 +422,11 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         57,
         "cdce870a807f9ee029eefa256d8fff6a5c66511a732f4ef3f49a56bc36e2ea4b",
+    ),
+    // `LedgerStateSnapshot.unusual_certs`, `StakeSnapshot.unusual` and sums without a bound.
+    (
+        58,
+        "210befc63f7d325fe0a97755c0b119934641ab1a2585e8c8419a5870a1c78d59",
     ),
 ];
 

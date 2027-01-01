@@ -78,10 +78,10 @@ fn compute_six_pot_total(state: &LedgerState) -> u64 {
             .values()
             .map(|p| p.procedure.deposit.0)
             .sum::<u64>();
-    let fee_pot = state.utxo.epoch_fees.0;
+    let fee_pot = state.utxo.epoch_fees.0 as u64;
     // pending_donations buffers treasury-bound ADA from tx bodies; include it
     // so the identity holds in both pre- and post-transition states.
-    let pending_donations = state.utxo.pending_donations.0;
+    let pending_donations = state.utxo.pending_donations.0 as u64;
 
     utxo_total
         .saturating_add(reserves)
@@ -131,7 +131,7 @@ proptest! {
         // `ss_fee` is the fee pot captured by the SNAP rule at the previous
         // boundary (Haskell's `ssFee`).  This is what `calculate_rewards_inner`
         // uses as `epoch_fees` — NOT `state.utxo.epoch_fees`.
-        let ss_fee = state.epochs.snapshots.ss_fee.0;
+        let ss_fee = state.epochs.snapshots.ss_fee.0 as u64;
 
         // `prev_d` determines whether `eta = 1` or a performance ratio.
         // `LedgerState::new` sets `prev_d = 1/1`, so the generated states
@@ -774,7 +774,7 @@ proptest! {
             let den = rho_den as u128;
             num.checked_div(den).unwrap_or(0) as u64
         };
-        let total_rewards_available = expansion.saturating_add(state.epochs.snapshots.ss_fee.0);
+        let total_rewards_available = expansion.saturating_add(state.epochs.snapshots.ss_fee.0 as u64);
         let treasury_cut = {
             let num = (total_rewards_available as u128) * (tau_num as u128);
             let den = tau_den as u128;

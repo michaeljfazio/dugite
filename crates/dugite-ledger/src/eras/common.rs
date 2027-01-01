@@ -302,15 +302,15 @@ pub(crate) fn apply_utxo_changes(
     // DEDUPLICATE first: in the Cardano ledger `TxBody.inputs` is a `Set TxIn`,
     // so an input the wire CBOR lists more than once is spent — and has its
     // stake subtracted — exactly ONCE. Iterating the raw decoded Vec with
-    // duplicates double-subtracts from `stake_distribution` (Phase 2); the UTxO
-    // removal/insert (Phase 3/4) is idempotent so the UTxO set looks correct,
+    // duplicates double-subtracts from `stake_distribution` (Phase 3); the UTxO
+    // removal/insert (Phase 4/5) is idempotent so the UTxO set looks correct,
     // masking the drift, but the per-credential stake (and every downstream
     // reward / pool-stake / treasury calculation) silently diverges. Real
     // preprod txs do carry duplicate inputs (e.g. tx b6ce541006… at epoch 35
     // lists d94cc73b…#0 and #1 twice each), which compounded into the
     // +1-lovelace Conway PV10 withdrawal-amount halt at epoch 181.
     let mut seen_inputs = std::collections::HashSet::new();
-    let spent_outputs: Vec<_> = tx
+    let mut spent_outputs: Vec<_> = tx
         .body
         .inputs
         .iter()
@@ -322,12 +322,32 @@ pub(crate) fn apply_utxo_changes(
         })
         .collect();
 
-    // --- Phase 2: update stake distribution from consumed inputs (subtract) ---
+    // --- Phase 2: update stake distribution from new outputs (add) ---
+    //
+    // Before the subtraction (`updateUTxOAndInstantStake`, `Shelley/Rules/Utxo.hs` L625-628).
+    for output in &tx.body.outputs {
+        let coin = output.value.coin.0;
+        match stake_routing(&output.address, epochs.ptr_stake_excluded) {
+            StakeRouting::Credential(cred_hash) => {
+                certs.stake_distribution.add_stake(cred_hash, coin);
+            }
+            StakeRouting::Pointer(ptr) => {
+                epochs.add_ptr_stake(ptr, coin);
+            }
+            StakeRouting::None => {}
+        }
+    }
+
+    // --- Phase 3: update stake distribution from consumed inputs (subtract) ---
+    //
+    // `extractKeys` gives them in the order of their names, which counts only for
+    // [`CertSubState::spend_stake`] without an entry.
+    spent_outputs.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     for (_input, spent_output) in &spent_outputs {
         let coin = spent_output.value.coin.0;
         match stake_routing(&spent_output.address, epochs.ptr_stake_excluded) {
             StakeRouting::Credential(cred_hash) => {
-                certs.stake_distribution.sub_stake(&cred_hash, coin);
+                certs.spend_stake(&cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
                 epochs.sub_ptr_stake(&ptr, coin);
@@ -336,7 +356,7 @@ pub(crate) fn apply_utxo_changes(
         }
     }
 
-    // --- Phase 3: remove inputs (best-effort) ---
+    // --- Phase 4: remove inputs (best-effort) ---
     let mut missing_inputs = 0usize;
     for input in &tx.body.inputs {
         if utxo.utxo_set.contains(input) {
@@ -367,7 +387,7 @@ pub(crate) fn apply_utxo_changes(
         diff.record_delete(input, output);
     }
 
-    // --- Phase 4: insert new outputs unconditionally ---
+    // --- Phase 5: insert new outputs unconditionally ---
     for (idx, output) in tx.body.outputs.iter().enumerate() {
         let new_input = TransactionInput {
             transaction_id: tx.hash,
@@ -375,20 +395,6 @@ pub(crate) fn apply_utxo_changes(
         };
         diff.record_insert(new_input.clone(), output.clone());
         utxo.utxo_set.insert(new_input, output.clone());
-    }
-
-    // --- Phase 5: update stake distribution from new outputs (add) ---
-    for output in &tx.body.outputs {
-        let coin = output.value.coin.0;
-        match stake_routing(&output.address, epochs.ptr_stake_excluded) {
-            StakeRouting::Credential(cred_hash) => {
-                certs.stake_distribution.add_stake(cred_hash, coin);
-            }
-            StakeRouting::Pointer(ptr) => {
-                epochs.add_ptr_stake(ptr, coin);
-            }
-            StakeRouting::None => {}
-        }
     }
 
     // --- Phase 6: accumulate fee ---
@@ -432,38 +438,11 @@ pub(crate) fn apply_collateral_consumption(
     epochs: &mut EpochSubState,
 ) -> UtxoDiff {
     let mut diff = UtxoDiff::new();
-    let mut collateral_input_value: u64 = 0;
-
-    // Consume collateral inputs and update stake distribution.
-    // Deduplicate: collateral is a `Set TxIn` in the ledger, so a collateral
-    // input listed more than once on the wire is consumed (and stake-subtracted)
-    // exactly once — same rationale as the regular-input dedup in
-    // `apply_utxo_changes`.
-    let mut seen_collateral = std::collections::HashSet::new();
-    for col_input in tx
-        .body
-        .collateral
-        .iter()
-        .filter(|c| seen_collateral.insert((*c).clone()))
-    {
-        if let Some(spent) = utxo.utxo_set.lookup(col_input) {
-            collateral_input_value += spent.value.coin.0;
-            let coin = spent.value.coin.0;
-            match stake_routing(&spent.address, epochs.ptr_stake_excluded) {
-                StakeRouting::Credential(cred) => {
-                    certs.stake_distribution.sub_stake(&cred, coin);
-                }
-                StakeRouting::Pointer(ptr) => {
-                    epochs.sub_ptr_stake(&ptr, coin);
-                }
-                StakeRouting::None => {}
-            }
-            diff.record_delete(col_input.clone(), spent);
-        }
-        utxo.utxo_set.remove(col_input);
-    }
+    let mut collateral_input_value = 0i128;
 
     // If there's a collateral return output, add it to the UTxO set.
+    // Its stake is added before that of the inputs is subtracted (`Babbage/Rules/Utxo.hs`
+    // L492-493).
     let collateral_return_value = if let Some(col_return) = &tx.body.collateral_return {
         let coin = col_return.value.coin.0;
         match stake_routing(&col_return.address, epochs.ptr_stake_excluded) {
@@ -487,14 +466,36 @@ pub(crate) fn apply_collateral_consumption(
         0
     };
 
+    // Consume collateral inputs and update stake distribution.
+    // Deduplicate: collateral is a `Set TxIn` in the ledger, so a collateral
+    // input listed more than once on the wire is consumed (and stake-subtracted)
+    // exactly once — same rationale as the regular-input dedup in
+    // `apply_utxo_changes`.
+    let collateral: std::collections::BTreeSet<_> = tx.body.collateral.iter().collect();
+    for col_input in collateral {
+        if let Some(spent) = utxo.utxo_set.lookup(col_input) {
+            collateral_input_value += i128::from(spent.value.coin.0);
+            let coin = spent.value.coin.0;
+            match stake_routing(&spent.address, epochs.ptr_stake_excluded) {
+                StakeRouting::Credential(cred) => {
+                    certs.spend_stake(&cred, coin);
+                }
+                StakeRouting::Pointer(ptr) => {
+                    epochs.sub_ptr_stake(&ptr, coin);
+                }
+                StakeRouting::None => {}
+            }
+            diff.record_delete(col_input.clone(), spent);
+        }
+        utxo.utxo_set.remove(col_input);
+    }
+
     // Fee collected is the actual collateral forfeited, NOT the declared fee.
     // If total_collateral is set, use it; otherwise compute from inputs - return.
-    let collateral_fee = if let Some(tc) = tx.body.total_collateral {
-        tc
-    } else {
-        Lovelace(collateral_input_value.saturating_sub(collateral_return_value))
+    utxo.epoch_fees.0 += match tx.body.total_collateral {
+        Some(declared) => declared.0.into(),
+        None => collateral_input_value - i128::from(collateral_return_value),
     };
-    utxo.epoch_fees += collateral_fee;
 
     diff
 }
@@ -600,7 +601,7 @@ pub(crate) fn apply_shelley_cert(
             certs.total_stake_key_deposits = certs
                 .total_stake_key_deposits
                 .saturating_sub(stored_deposit);
-            certs.delegations.remove(&key);
+            certs.set_pool_delegation(key, None);
             certs.reward_accounts.remove(&key);
             // Remove DRep delegation -- Haskell's unified map clears all credential
             // data on deregistration, including vote delegations.
@@ -634,7 +635,7 @@ pub(crate) fn apply_shelley_cert(
             pool_hash,
         } => {
             let key = credential_to_hash(credential);
-            certs.delegations.insert(key, *pool_hash);
+            certs.set_pool_delegation(key, Some(*pool_hash));
             debug!("Stake delegated to pool: {}", pool_hash.to_hex());
         }
         Certificate::PoolRegistration(params) => {
@@ -1297,8 +1298,8 @@ mod tests {
         UtxoSubState {
             utxo_set: UtxoSet::new(),
             diff_seq: DiffSeq::new(),
-            epoch_fees: Lovelace(0),
-            pending_donations: Lovelace(0),
+            epoch_fees: dugite_primitives::value::Pot(0),
+            pending_donations: dugite_primitives::value::Pot(0),
         }
     }
 
@@ -1324,6 +1325,7 @@ mod tests {
             pending_mir_delta_reserves: 0,
             pending_mir_delta_treasury: 0,
             bls_key_hashes: Default::default(),
+            unusual: Default::default(),
         }
     }
 

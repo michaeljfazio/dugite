@@ -1685,7 +1685,7 @@ impl LedgerState {
                 endorser_block: point,
             });
         };
-        self.apply_endorser_block(&endorser_block, BlockValidationMode::ApplyOnly)
+        self.apply_certified_endorser_block(&endorser_block)
             .map_err(does_not_apply)
     }
 
@@ -2398,6 +2398,7 @@ impl LedgerState {
         // #804: pre-block content clone of the future-genesis-delegate
         // queue, mirroring `genesis_delegates_before` immediately above.
         let future_gen_delegs_before = self.future_gen_delegs.clone();
+        let unusual_certs_before = self.certs.unusual.clone();
         let rupd_addrs_rew_before = self.epochs.rupd_addrs_rew.clone();
         let rupd_pulser_before = (self.epochs.rupd_pulser_started, self.epochs.rupd_monetary);
         // #1071: `None` for ~80% of blocks (outside the pulsing window), so
@@ -2431,6 +2432,9 @@ impl LedgerState {
         delta.stake_key_deposits_snapshot = Some(self.certs.stake_key_deposits.clone());
         delta.vrf_key_hashes_snapshot = Some(self.certs.vrf_key_hashes.clone());
         delta.bls_key_hashes_snapshot = Some(self.certs.bls_key_hashes.clone());
+        if self.certs.unusual != unusual_certs_before {
+            delta.unusual_certs_snapshot = Some(self.certs.unusual.clone());
+        }
 
         // Snapshot pool state when this block mutated it (pool_params Arc pointer
         // changed = first-time registration; or plain-map sizes changed = retirement
@@ -5018,7 +5022,10 @@ mod tests {
             "precondition: the donation was applied before the rejection"
         );
         assert!(state.restore_after_failed_apply(&seq));
-        assert_eq!(state.utxo.pending_donations, Lovelace(0));
+        assert_eq!(
+            state.utxo.pending_donations,
+            dugite_primitives::value::Pot(0)
+        );
         assert!(ledger_fingerprint(&state) == before, "no other trace");
     }
 

@@ -54,11 +54,12 @@ use dugite_primitives::transaction::{
 use dugite_primitives::value::Lovelace;
 use serde::{Deserialize, Serialize};
 
+use super::substates::UnusualCerts;
 use super::{
     DRepPulsingState, DRepRegistration, EnactedGovTerms, EpochSnapshots, GovRelation,
     GovernanceState, Likelihood, NonMyopic, PEdges, PGraph, PendingRewardUpdate, PoolRegistration,
     ProposalState, PulsedRatifyState, PulsingSnapshot, StakeDistributionState, StakeSnapshot,
-    VotingStakePoolDistr,
+    UnusualStake, VotingStakePoolDistr,
 };
 use crate::plutus::SlotConfig;
 use crate::utxo::UtxoSet;
@@ -130,7 +131,7 @@ pub struct LedgerStateSnapshot {
     /// Treasury balance
     pub treasury: Lovelace,
     /// Pending treasury donations (Conway `TreasuryDonation`).
-    pub pending_donations: Lovelace,
+    pub pending_donations: dugite_primitives::value::Pot,
     /// Reserves balance (ADA not yet in circulation)
     pub reserves: Lovelace,
     /// Delegation state: credential_hash -> pool_id
@@ -169,6 +170,8 @@ pub struct LedgerStateSnapshot {
     pub vrf_key_hashes: BTreeMap<Hash32, u64>,
     /// `psBlsKeyHashes`, `CertSubState::bls_key_hashes`.
     pub bls_key_hashes: BTreeSet<Hash32>,
+    /// `CertSubState::unusual`. Its collections are ordered.
+    pub unusual_certs: UnusualCerts,
     /// Stake snapshots for the Cardano "mark/set/go" snapshot model
     pub snapshots: EpochSnapshotsWire,
     /// Reward accounts: stake credential hash -> accumulated rewards.
@@ -192,7 +195,7 @@ pub struct LedgerStateSnapshot {
     /// collection) for any network with no Byron era.
     pub byron: crate::eras::byron::ByronSubState,
     /// Fees collected in the current epoch
-    pub epoch_fees: Lovelace,
+    pub epoch_fees: dugite_primitives::value::Pot,
     /// Number of blocks produced by each pool in the current epoch.
     /// **OWNED, not Arc-shared** — see comment on `delegations`.
     pub epoch_blocks_by_pool: BTreeMap<Hash28, u64>,
@@ -398,6 +401,7 @@ impl From<&super::LedgerState> for LedgerStateSnapshot {
                 .map(|(h, c)| (*h, *c))
                 .collect(),
             bls_key_hashes: s.certs.bls_key_hashes.iter().copied().collect(),
+            unusual_certs: s.certs.unusual.clone(),
             reward_accounts: s
                 .certs
                 .reward_accounts
@@ -555,6 +559,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
                 pending_mir_delta_reserves: s.pending_mir_delta_reserves,
                 pending_mir_delta_treasury: s.pending_mir_delta_treasury,
                 bls_key_hashes: s.bls_key_hashes.into_iter().collect::<ImblHashSet<_>>(),
+                unusual: s.unusual_certs,
             },
             gov: GovSubState {
                 governance: Arc::new(s.governance.into()),
@@ -796,7 +801,7 @@ impl From<FreeVarsWire> for super::reward_pulser::FreeVars {
 /// every other map/set reachable from [`LedgerStateSnapshot`] (#1088).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RewardSnapShotWire {
-    pub fees: Lovelace,
+    pub fees: dugite_primitives::value::Pot,
     pub protocol_version: (u64, u64),
     pub non_myopic: NonMyopicWire,
     pub delta_r1: Lovelace,
@@ -882,11 +887,12 @@ pub struct StakeSnapshotWire {
     pub pool_stake: BTreeMap<Hash28, Lovelace>,
     pub pool_params: BTreeMap<Hash28, PoolRegistration>,
     pub stake_distribution: BTreeMap<Hash32, Lovelace>,
-    pub epoch_fees: Lovelace,
+    pub epoch_fees: dugite_primitives::value::Pot,
     pub epoch_block_count: u64,
     pub epoch_blocks_by_pool: BTreeMap<Hash28, u64>,
     pub pool_num_delegators: BTreeMap<Hash28, u64>,
     pub pool_self_delegated_owners: BTreeMap<Hash28, Vec<Hash28>>,
+    pub unusual: Option<UnusualStake>,
     pub leios_committee_size: u16,
     pub leios_max_key_age: u32,
 }
@@ -916,6 +922,7 @@ impl From<&StakeSnapshot> for StakeSnapshotWire {
                 .iter()
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
+            unusual: s.unusual,
             leios_committee_size: s.leios_committee_size,
             leios_max_key_age: s.leios_max_key_age,
         }
@@ -937,6 +944,7 @@ impl From<StakeSnapshotWire> for StakeSnapshot {
             pool_self_delegated_owners: s.pool_self_delegated_owners.into_iter().collect(),
             leios_committee_size: s.leios_committee_size,
             leios_max_key_age: s.leios_max_key_age,
+            unusual: s.unusual,
             committee: Default::default(),
         }
     }
@@ -948,7 +956,7 @@ pub struct EpochSnapshotsWire {
     pub mark: Option<StakeSnapshotWire>,
     pub set: Option<StakeSnapshotWire>,
     pub go: Option<StakeSnapshotWire>,
-    pub ss_fee: Lovelace,
+    pub ss_fee: dugite_primitives::value::Pot,
     pub bprev_block_count: u64,
     pub bprev_blocks_by_pool: BTreeMap<Hash28, u64>,
     pub rupd_ready: bool,
@@ -1481,6 +1489,7 @@ mod tests {
             pending_retirements,
             vrf_key_hashes,
             bls_key_hashes,
+            unusual_certs,
             snapshots,
             reward_accounts,
             pointer_map,
@@ -1562,6 +1571,9 @@ mod tests {
             pending_retirements, "pending_retirements";
             vrf_key_hashes, "vrf_key_hashes";
             bls_key_hashes, "bls_key_hashes";
+            unusual_certs.listed, "unusual_certs.listed";
+            unusual_certs.not_listed, "unusual_certs.not_listed";
+            unusual_certs.stake_beside_outputs, "unusual_certs.stake_beside_outputs";
             reward_accounts, "reward_accounts";
             pointer_map, "pointer_map";
             genesis_delegates, "genesis_delegates";
@@ -2128,13 +2140,14 @@ mod tests {
             pool_stake,
             pool_params: Arc::new(std::collections::HashMap::new()),
             stake_distribution: Arc::new(stake_dist),
-            epoch_fees: Lovelace(500_000_000),
+            epoch_fees: dugite_primitives::value::Pot(500_000_000),
             epoch_block_count: 21540,
             epoch_blocks_by_pool: Arc::new(std::collections::HashMap::new()),
             pool_num_delegators: Default::default(),
             pool_self_delegated_owners: Default::default(),
             leios_committee_size: 0,
             leios_max_key_age: 0,
+            unusual: None,
             committee: Default::default(),
         };
         state.epochs.snapshots.go = Some(go_snap.clone());
@@ -2148,7 +2161,7 @@ mod tests {
 
         // Set ss_fee (fee pot from SNAP at the previous boundary).
         let expected_ss_fee = Lovelace(9_876_543_210);
-        state.epochs.snapshots.ss_fee = expected_ss_fee;
+        state.epochs.snapshots.ss_fee = expected_ss_fee.into();
 
         // Set prev_protocol_params with realistic values.
         // rho=3/1000, tau=1/5, a0=3/10, n_opt=500 — typical mainnet Conway params.

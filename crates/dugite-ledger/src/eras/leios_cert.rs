@@ -75,9 +75,7 @@ pub(crate) fn check(
     if mode == BlockValidationMode::ValidateAll {
         let set = ledger.epochs.snapshots.set.as_ref();
         let committee = set.map(|set| set.leios_committee()).unwrap_or_default();
-        let total = committee
-            .first()
-            .map_or(0, |seat| seat.total_active_stake.0);
+        let total = committee.first().map_or(0, |seat| seat.total_active_stake);
         let seats: Vec<_> = committee
             .iter()
             .map(|seat| Seat {

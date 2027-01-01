@@ -133,7 +133,7 @@ pub fn check_certificate(data: &[u8]) -> Reached {
             denominator: 4,
         };
         let seats = committee();
-        if verify_certificate(&seats, seats.len() as u64, &quorum, announcing, cert).is_ok() {
+        if verify_certificate(&seats, seats.len() as u128, &quorum, announcing, cert).is_ok() {
             // Three of three have signed, and one key has one signature for a message. The bits
             // past the last seat are not looked at, by cardano-node either.
             let theirs = split_block(inner).unwrap().certs.leios.unwrap();

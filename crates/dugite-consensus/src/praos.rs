@@ -205,7 +205,7 @@ pub struct BlockIssuerInfo {
     /// rational to avoid f64 precision loss at decision boundaries.
     pub pool_stake: u64,
     /// Total active stake across all pools (denominator of relative stake fraction).
-    pub total_active_stake: u64,
+    pub total_active_stake: u128,
 }
 
 impl BlockIssuerInfo {
