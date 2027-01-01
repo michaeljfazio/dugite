@@ -229,6 +229,9 @@ What these figures are:
   has not been measured.**
 - The download and the unpacking by `mithril-import` were not part of it either.
 - The UTxO set grows and shrinks with the chain, and the memory with it.
+- While the UTxO store merges its files, it holds 16 bytes for each entry that it merges: by
+  calculation 0.17 to 0.21 GiB for the largest merge of a set of 11 million outputs. A merge is done
+  in small parts by the writes, so at the tip of the chain this lasts for hours to days.
 
 A full node has been measured on preprod: the first start from a Mithril snapshot with 4,645,739
 unspent outputs and 5.5 million blocks, on to the tip of the network, and two later starts.

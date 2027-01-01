@@ -9,6 +9,7 @@ use std::collections::BinaryHeap;
 
 use crate::error::Result;
 use crate::key::Key;
+use crate::sstable::page::Page;
 use crate::value::Value;
 
 /// A key and its value, `None` for a tombstone.
@@ -92,26 +93,47 @@ impl<I: Iterator<Item = Result<Entry>>> Merge<I> {
     }
 }
 
+/// What became of one entry of an input.
+pub enum Merged {
+    /// It is the next of the output.
+    Kept(Entry),
+    /// It is not in the output: an older value, or a tombstone that is dropped.
+    /// The size it had in a page.
+    Dropped(usize),
+}
+
+impl<I: Iterator<Item = Result<Entry>>> Merge<I> {
+    /// Take one entry of the inputs, the next in order; `None` after the last.
+    pub fn take(&mut self) -> Option<Result<Merged>> {
+        let HeapEntry { key, value, seq } = self.heap.pop()?;
+        if let Err(e) = self.advance(seq) {
+            self.heap.clear();
+            return Some(Err(e));
+        }
+        // An older value of the key that was handled last.
+        if self.last_key.as_ref() == Some(&key) {
+            return Some(Ok(Merged::Dropped(Page::entry_size(&key, &value))));
+        }
+        self.last_key = Some(key.clone());
+        Some(Ok(if self.drop_tombstones && value.is_none() {
+            Merged::Dropped(Page::entry_size(&key, &value))
+        } else {
+            Merged::Kept((key, value))
+        }))
+    }
+}
+
 impl<I: Iterator<Item = Result<Entry>>> Iterator for Merge<I> {
     type Item = Result<Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        while let Some(HeapEntry { key, value, seq }) = self.heap.pop() {
-            if let Err(e) = self.advance(seq) {
-                self.heap.clear();
-                return Some(Err(e));
+        loop {
+            match self.take()? {
+                Ok(Merged::Kept(entry)) => return Some(Ok(entry)),
+                Ok(Merged::Dropped(_)) => {}
+                Err(e) => return Some(Err(e)),
             }
-            // An older value of the key that was handled last.
-            if self.last_key.as_ref() == Some(&key) {
-                continue;
-            }
-            self.last_key = Some(key.clone());
-            if self.drop_tombstones && value.is_none() {
-                continue;
-            }
-            return Some(Ok((key, value)));
         }
-        None
     }
 }
 

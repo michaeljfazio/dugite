@@ -12,6 +12,7 @@ use std::path::Path;
 use crate::bloom::BloomFilter;
 use crate::error::Result;
 use crate::fence::FenceIndex;
+use crate::fsync::Way;
 use crate::key::Key;
 use crate::sstable::page::{Page, PAGE_HEADER_SIZE};
 use crate::value::Value;
@@ -53,31 +54,77 @@ pub fn write_sstable<'a>(
 }
 
 /// As [`write_sstable`], for entries that are produced while they are written
-/// and whose number, `at_most` this many, is known only at the end. The files
-/// are the same as `write_sstable`'s for the same entries.
+/// and whose number, `at_most` a given one, is known only at the end. The files
+/// are the same as `write_sstable`'s for the same entries. The writing stops
+/// after each entry for as long as the caller likes.
 ///
 /// An entry is held until its page is full. What is held for each entry until
 /// the end is the 16-byte hash of its key: the size of the bloom filter follows
 /// from the number of keys, and the bits of a key from that size.
-pub fn write_sstable_streaming(
-    path: &Path,
-    entries: impl Iterator<Item = Result<(Key, Option<Value>)>>,
-    at_most: usize,
-    page_size: usize,
+pub struct StreamingWriter {
+    pages: PageWriter,
+    hashes: Vec<(u64, u64)>,
     bloom_bits_per_key: usize,
-) -> Result<WriteResult> {
-    let mut hashes = Vec::with_capacity(at_most);
-    let mut pages = PageWriter::create(path, page_size)?;
-    for entry in entries {
-        let (key, value) = entry?;
-        hashes.push(BloomFilter::hash(&key));
-        pages.push(key, value)?;
+    /// Once the last entry is written, and how many hashes are in it.
+    bloom: Option<(BloomFilter, usize)>,
+}
+
+impl StreamingWriter {
+    pub fn create(
+        path: &Path,
+        at_most: usize,
+        page_size: usize,
+        bloom_bits_per_key: usize,
+    ) -> Result<Self> {
+        Ok(StreamingWriter {
+            hashes: Vec::with_capacity(at_most),
+            pages: PageWriter::create(path, page_size)?,
+            bloom_bits_per_key,
+            bloom: None,
+        })
     }
-    let mut bloom = BloomFilter::new(hashes.len(), bloom_bits_per_key);
-    for hash in hashes {
-        bloom.insert_hash(hash);
+
+    pub fn push(&mut self, key: Key, value: Option<Value>) -> Result<()> {
+        self.hashes.push(BloomFilter::hash(&key));
+        self.pages.push(key, value)
     }
-    pages.finish(bloom)
+
+    /// The bytes of the data file that no sync has covered.
+    pub fn unsynced(&self) -> usize {
+        self.pages.unsynced
+    }
+
+    /// Hand what is written to the drive, so that the sync at the end has little
+    /// left to do. That one is still needed.
+    pub fn sync_written(&mut self) -> Result<()> {
+        self.pages.file.flush()?;
+        Way::Plain.sync(self.pages.file.get_ref())?;
+        self.pages.unsynced = 0;
+        Ok(())
+    }
+
+    /// After the last entry: put at most `keys` more keys into the bloom filter.
+    /// Returns how many there were, 0 when all are in it.
+    pub fn fill_bloom(&mut self, keys: usize) -> usize {
+        let (bloom, filled) = self.bloom.get_or_insert_with(|| {
+            let bloom = BloomFilter::new(self.hashes.len(), self.bloom_bits_per_key);
+            (bloom, 0)
+        });
+        let some = &self.hashes[*filled..];
+        let some = &some[..some.len().min(keys)];
+        for &hash in some {
+            bloom.insert_hash(hash);
+        }
+        *filled += some.len();
+        some.len()
+    }
+
+    /// Write the last page.
+    pub fn finish(mut self) -> Result<WriteResult> {
+        self.fill_bloom(usize::MAX);
+        let (bloom, _) = self.bloom.expect("made by fill_bloom");
+        self.pages.finish(bloom)
+    }
 }
 
 /// Fills pages with entries and writes each one when it is full.
@@ -90,6 +137,8 @@ struct PageWriter {
     page_data_size: usize,
     page_offset: u64,
     entry_count: usize,
+    /// The bytes written since the last sync.
+    unsynced: usize,
     /// Of every byte written so far.
     crc: crc32fast::Hasher,
 }
@@ -104,6 +153,7 @@ impl PageWriter {
             page_data_size: 0,
             page_offset: 0,
             entry_count: 0,
+            unsynced: 0,
             crc: crc32fast::Hasher::new(),
         })
     }
@@ -135,6 +185,7 @@ impl PageWriter {
         self.file.write_all(&encoded)?;
         self.crc.update(&encoded);
         crate::timing::moved(encoded.len());
+        self.unsynced += encoded.len();
         self.page_offset += encoded.len() as u64;
         Ok(())
     }
@@ -330,14 +381,18 @@ mod tests {
             let refs = || entries.iter().map(|(k, v)| (k, v));
             let old = one_loop(&dir.path().join("old"), refs(), 256, 10).unwrap();
             let new = write_sstable(&dir.path().join("new"), refs(), 256, 10).unwrap();
-            let streamed = write_sstable_streaming(
-                &dir.path().join("streamed"),
-                entries.iter().cloned().map(Ok),
-                entries.len() + spare,
-                256,
-                10,
-            )
-            .unwrap();
+            let path = dir.path().join("streamed");
+            let mut streamed =
+                StreamingWriter::create(&path, entries.len() + spare, 256, 10).unwrap();
+            for (i, (key, value)) in entries.iter().cloned().enumerate() {
+                streamed.push(key, value).unwrap();
+                if i % 7 == spare {
+                    streamed.sync_written().unwrap();
+                    proptest::prop_assert_eq!(streamed.unsynced(), 0);
+                }
+            }
+            while streamed.fill_bloom(spare + 1) > 0 {}
+            let streamed = streamed.finish().unwrap();
             let old = all("old", old);
             proptest::prop_assert_eq!(&all("new", new), &old);
             proptest::prop_assert_eq!(&all("streamed", streamed), &old);

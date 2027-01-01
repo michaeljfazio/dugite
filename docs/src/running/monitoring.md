@@ -316,10 +316,10 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_utxo_flush_failed_total` | UTxO store snapshots that failed in a periodic save or at shutdown. Every failure of the store stops the node, also one this does not count |
 | `dugite_utxo_store_flushes_total` | Memtable flushes of the UTxO store's LSM tree that completed |
 | `dugite_utxo_store_flush_us_total` | Microseconds spent in those flushes. A flush runs inside the write that sets it off: a block being applied, or a ledger snapshot being saved, which flushes the store first. Both hold the ledger write lock meanwhile. How long others then wait for that lock is not measured here |
-| `dugite_utxo_store_write_stalls_total` | Writes to the UTxO store that had to flush its LSM tree first, with the compactions that followed |
-| `dugite_utxo_store_write_stall_us_total` | Microseconds those writes waited: each flush together with all the compactions it set off. Divided by the count above, over a time window, this is the mean stall in that window |
+| `dugite_utxo_store_write_stalls_total` | Writes to the UTxO store that had to flush its LSM tree first, or whose part of a compaction took 100 ms or more. Shorter parts, which most writes do, are not counted |
+| `dugite_utxo_store_write_stall_us_total` | Microseconds those writes waited for the flush and their part of the compaction. Divided by the count above, over a time window, this is the mean stall in that window |
 | `dugite_utxo_store_compactions_total` | Compactions of the UTxO store's LSM tree that completed |
-| `dugite_utxo_store_compaction_us_total` | Microseconds spent in those compactions, which run inside a write as well |
+| `dugite_utxo_store_compaction_us_total` | Microseconds spent in those compactions. A compaction is done in small parts by many writes, and counted when its last part is done |
 | `dugite_rpc_server_failed_total` | Times the UTxO RPC server, or its feed of new blocks, stopped while the node ran on. Above 0, UTxO RPC needs a restart of the node |
 | `dugite_validation_errors_total{error="..."}` | Transaction validation errors, broken down by error type |
 | `dugite_protocol_errors_total{error="..."}` | Protocol-level errors by type (e.g. handshake failures, connection errors) |
@@ -347,11 +347,11 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_tip_age_seconds` | Seconds since the tip slot time |
 | `dugite_chainsync_idle_seconds` | Seconds since last ChainSync RollForward event |
 | `dugite_max_peer_tip_slot` | Highest tip slot advertised by any peer (unvalidated, never decreases; display only, no node decision reads it) |
-| `dugite_utxo_store_write_stall_max_us` | Longest time one write to the UTxO store waited for its flush and all the compactions after it, microseconds. This is the number to read for how long the store held up a block: one flush can set off several compactions in a row, and a single flush or compaction is shorter. It is the longest since the node started, so a replay or a bulk sync can have set it; for the node at the tip read `_last_us`, or the rate of the two totals. One above a second is also logged at INFO |
+| `dugite_utxo_store_write_stall_max_us` | Longest time one write to the UTxO store waited for a flush and its part of a compaction, microseconds. This is the number to read for how long the store held up a block. It is the longest since the node started, so a replay or a bulk sync can have set it; for the node at the tip read `_last_us`, or the rate of the two totals. One above a second is also logged at INFO |
 | `dugite_utxo_store_write_stall_last_us` | The most recent such wait, microseconds |
 | `dugite_utxo_store_flush_max_us` | Longest LSM flush of the UTxO store since start, microseconds |
 | `dugite_utxo_store_flush_last_us` | Most recent LSM flush of the UTxO store, microseconds |
-| `dugite_utxo_store_compaction_max_us` | Longest single LSM compaction of the UTxO store since start, microseconds |
+| `dugite_utxo_store_compaction_max_us` | Longest single LSM compaction of the UTxO store since start, microseconds: the sum of its parts, which no write waited for as a whole |
 | `dugite_utxo_store_compaction_last_us` | Most recent LSM compaction of the UTxO store, microseconds |
 | `dugite_forge_check_delay_last_ms` / `dugite_forge_check_delay_max_ms` | Time from the beginning of the slot to the last leadership check, and the longest since the node started |
 | `dugite_query_state_build_last_ms` / `dugite_query_state_build_max_ms` | Duration of the last, and of the longest, build of a ledger state for local clients since the node started |

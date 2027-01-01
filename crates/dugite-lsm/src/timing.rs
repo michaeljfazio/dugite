@@ -14,9 +14,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// A write that waited at least this long for its flush and the compactions that
-/// followed is logged at INFO.
+/// A write that waited at least this long for a flush and its part of a compaction is
+/// logged at INFO.
 pub const SLOW: Duration = Duration::from_secs(1);
+
+/// A write that did only a part of a compaction counts as a stall from this long on.
+/// One that flushed always does.
+pub const STALL: Duration = Duration::from_millis(100);
 
 static RUN_BYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -96,12 +100,12 @@ pub struct Timings {
     /// flush sets off is not part of it.
     pub flush: Timing,
     /// One compaction: reading its input runs, merging, writing the merged
-    /// run, making it durable and deleting the inputs.
+    /// run, making it durable and deleting the inputs. The sum of the parts that
+    /// many writes did of it, counted after the last one.
     pub compaction: Timing,
-    /// What one write waited for: a flush together with every compaction it set
-    /// off, from the first to the last. One flush can set off several compactions
-    /// in a row (a level that fills the next), so this, and not the longest single
-    /// flush or compaction, is the longest time a write was held up.
+    /// What one write waited for: a flush and its part of a compaction, or such a
+    /// part alone that took [`STALL`] or longer. This, and not the longest flush or
+    /// compaction, is the longest time a write was held up.
     pub stall: Timing,
 }
 

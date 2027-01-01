@@ -2219,19 +2219,19 @@ impl NodeMetrics {
             ),
             (
                 "dugite_utxo_store_write_stalls_total",
-                "Writes to the UTxO store that had to flush (and compact, if that followed)",
+                "Writes to the UTxO store that had to flush, or whose part of a compaction \
+                 took 100 ms or more",
                 &dugite_lsm::timing::PROCESS.stall.count,
             ),
             (
                 "dugite_utxo_store_write_stall_us_total",
-                "Microseconds such writes waited: each flush together with all the \
-                 compactions it set off",
+                "Microseconds such writes waited for the flush and their part of the compaction",
                 &dugite_lsm::timing::PROCESS.stall.total_us,
             ),
             (
                 "dugite_utxo_store_compaction_us_total",
                 "Microseconds spent in completed LSM compactions (read, merge, write, \
-                 sync, delete; the write that set the compaction off waited)",
+                 sync, delete), in small parts by many writes",
                 &dugite_lsm::timing::PROCESS.compaction.total_us,
             ),
             (
@@ -2556,15 +2556,15 @@ impl NodeMetrics {
             ),
             (
                 "dugite_utxo_store_write_stall_max_us",
-                "Longest time since start that one write to the UTxO store waited for its \
-                 flush and all the compactions after it, microseconds. A replay or a \
+                "Longest time since start that one write to the UTxO store waited for a \
+                 flush and its part of a compaction, microseconds. A replay or a \
                  bulk sync can have set it: for the value at the tip read _last_us",
                 &dugite_lsm::timing::PROCESS.stall.max_us,
             ),
             (
                 "dugite_utxo_store_write_stall_last_us",
-                "Most recent time one write to the UTxO store waited for its flush and \
-                 all the compactions after it, microseconds",
+                "Most recent time one write to the UTxO store waited for a flush and \
+                 its part of a compaction, microseconds",
                 &dugite_lsm::timing::PROCESS.stall.last_us,
             ),
             (

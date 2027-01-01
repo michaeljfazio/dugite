@@ -16,6 +16,8 @@ pub(crate) enum Step {
     RunSync,
     /// Reading a run that a compaction merges.
     CompactionRead,
+    /// fsync of what a merge has written so far.
+    MergeSync,
     /// Writing the new manifest under its temporary name.
     ManifestWrite,
     /// Renaming the new manifest into place.

@@ -3,7 +3,8 @@
 //!
 //! - **Snapshots are the only durable state**, as in Haskell's lsm-tree: there is no
 //!   write-ahead log, and a crash loses what was written since the last flush
-//! - **Lazy levelling compaction** (T=4 size ratio, matching Haskell lsm-tree)
+//! - **Lazy levelling compaction** (T=4 size ratio, matching Haskell lsm-tree), done a
+//!   piece at a time by the writes, as its `Incremental` merges are
 //! - **Blocked bloom filters** (cache-line aligned, ~1% FPR at 10 bits/key)
 //! - **Fence pointer indexes** for binary search over SSTable pages
 //! - **LRU block cache** for SSTable page caching
