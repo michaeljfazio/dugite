@@ -24,6 +24,24 @@ use crate::node::header_shadow::Announcement;
 /// now and then.
 const WAITING: usize = 4;
 
+/// A transaction as an endorser block of ours has it.
+#[derive(Debug)]
+pub(in crate::node) struct Endorsed {
+    reference: EbReference,
+    bytes: Vec<u8>,
+}
+
+impl Endorsed {
+    pub(in crate::node) fn of(tx: &Transaction) -> Self {
+        let bytes = endorsed_transaction(tx);
+        let reference = EbReference {
+            tx_hash: blake2b_256(&bytes),
+            size: bytes.len() as u32,
+        };
+        Self { reference, bytes }
+    }
+}
+
 /// An endorser block of ours, and the bytes of the transactions that it names, in its order.
 #[derive(Debug)]
 pub(in crate::node) struct OwnEndorserBlock {
@@ -33,17 +51,25 @@ pub(in crate::node) struct OwnEndorserBlock {
 
 impl OwnEndorserBlock {
     /// `None` of no transaction: CIP-0164 allows no empty endorser block.
-    pub(in crate::node) fn of(transactions: &[Transaction]) -> Option<Self> {
+    ///
+    /// The slot may have begun, since a selection that it ends gives what it has. What is left to
+    /// do for it here is the body, which is 600 kB at most. The transactions, 12 MB, are encoded
+    /// and hashed while they are selected.
+    pub(in crate::node) fn made_of(transactions: Vec<Endorsed>) -> Option<Self> {
         if transactions.is_empty() {
             return None;
         }
-        let transactions: Vec<_> = transactions.iter().map(endorsed_transaction).collect();
-        let references = transactions.iter().map(|tx| EbReference {
-            tx_hash: blake2b_256(tx),
-            size: tx.len() as u32,
-        });
-        let body = encode_endorser_block(&references.collect::<Vec<_>>());
+        let (references, transactions): (Vec<_>, _) = transactions
+            .into_iter()
+            .map(|tx| (tx.reference, tx.bytes))
+            .unzip();
+        let body = encode_endorser_block(&references);
         Some(Self { body, transactions })
+    }
+
+    #[cfg(test)]
+    pub(in crate::node) fn of(transactions: &[Transaction]) -> Option<Self> {
+        Self::made_of(transactions.iter().map(Endorsed::of).collect())
     }
 
     pub(in crate::node) fn announcement(&self) -> EbReferencesAnnouncement {

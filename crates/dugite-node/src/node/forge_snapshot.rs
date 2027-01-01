@@ -29,6 +29,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::leios::own::Endorsed;
+
 /// The verdict on one pooled transaction at `slot` under `params`: the MEMPOOL rule's own
 /// refusals, then the ledger's mempool reapplication (every state-dependent predicate; Phase-2
 /// only when `rerun_phase2`). The one function behind the post-block sweep, the post-rollback
@@ -570,7 +572,7 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
 /// the block.
 ///
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn forge_snapshots(
+pub(super) fn forge_snapshots(
     mempool: &dugite_mempool::Mempool,
     base: &LedgerView<'_>,
     slot_config: &dugite_ledger::plutus::SlotConfig,
@@ -580,7 +582,7 @@ pub(crate) fn forge_snapshots(
     leaving: &HashSet<TransactionHash>,
     room: Room,
     is_over: &dyn Fn() -> bool,
-) -> Chosen {
+) -> Chosen<Endorsed> {
     let ls = base.state();
     if mempool.is_empty() || ls.epoch_of_slot(forge_slot.0) > ls.epoch.0 {
         return Chosen::default();
@@ -664,7 +666,7 @@ fn snapshot_at(
     leaving: &HashSet<TransactionHash>,
     room: Room,
     is_over: &dyn Fn() -> bool,
-) -> Chosen {
+) -> Chosen<Endorsed> {
     let ls = base.state();
     let ticked = ls.protocol_params_after_tick(forge_slot.0);
     let mut sequence =
@@ -736,7 +738,7 @@ fn forge_snapshot_by(
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
     ) -> Result<u64, PooledTxRefusal>,
-) -> Chosen {
+) -> Chosen<Endorsed> {
     let started = std::time::Instant::now();
     let ls = base.state();
     let recorded_basis = recorded_basis.filter(|_| !base.is_parent());
@@ -833,7 +835,7 @@ fn select(
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
     ) -> Result<u64, PooledTxRefusal>,
-) -> (Chosen, usize) {
+) -> (Chosen<Endorsed>, usize) {
     // The UTxO the block being assembled has produced and consumed so far, on top of the ledger's.
     //
     // `computeSnapshot` threads the ledger state through `reapplyTxs`, so every tx is judged
@@ -873,7 +875,14 @@ fn select(
             }
         }
     };
-    let chosen = mempool.choose_for_block(max_count, capacity, endorser_block, is_over, accept);
+    let chosen = mempool.choose_for_block(
+        max_count,
+        capacity,
+        endorser_block,
+        is_over,
+        accept,
+        Endorsed::of,
+    );
     (chosen, dropped)
 }
 

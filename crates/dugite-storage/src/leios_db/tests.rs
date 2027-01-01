@@ -151,7 +151,13 @@ fn any_order_of_calls_and_restarts_leaves_what_was_stored() {
                     Vec::from_iter(missing.map(|(i, _)| i))
                 });
                 assert_eq!(db.missing(eb.point), missing, "seed {seed}, {i}");
-                if missing.is_some_and(|missing| missing.is_empty()) {
+                let complete = missing.is_some_and(|missing| missing.is_empty());
+                assert_eq!(db.is_complete(eb.point), complete, "seed {seed}, {i}");
+                if !promoted.contains(&i) {
+                    let volatile = db.is_complete_and_volatile(eb.point);
+                    assert_eq!(volatile, complete, "seed {seed}, {i}");
+                }
+                if complete {
                     eb.assert_is_in(&*db);
                 }
             }
@@ -484,6 +490,21 @@ fn a_damaged_volatile_file_is_noticed_and_fetched_again() {
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
     assert_eq!(open(dir.path(), 0).missing(eb.point), None);
+}
+
+/// While something is written. If this asks for the files, it never ends.
+#[test]
+fn whoever_makes_a_block_does_not_wait_for_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path(), 0);
+    let [whole, part] = [3, 4].map(|slot| example(slot, slot as u8, &[40, 90]));
+    whole.put_all(&*db);
+    let _ = db.put_body(part.point, &part.body).unwrap();
+    let _ = part.put(&*db, &[0]);
+    let files = db.files.lock();
+    assert!(db.is_complete_and_volatile(whole.point));
+    assert!(!db.is_complete_and_volatile(part.point));
+    drop(files);
 }
 
 /// The blocks that certify it are final, so there is nothing to fall back to.

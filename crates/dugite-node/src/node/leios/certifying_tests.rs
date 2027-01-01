@@ -10,6 +10,15 @@ use super::*;
 use crate::node::era_tag_tests::EPOCH_LENGTH;
 use crate::node::leios::own::OwnEndorserBlock;
 
+/// What the store has of the endorser block.
+#[derive(Clone, Copy, PartialEq)]
+enum Have {
+    Nothing,
+    /// The body and the first transaction.
+    Part,
+    All,
+}
+
 /// What is there when our block is prepared.
 #[derive(Clone, Copy)]
 struct Case {
@@ -18,7 +27,7 @@ struct Case {
     of: Announced,
     /// We had the votes for it.
     certificate: bool,
-    stored: bool,
+    have: Have,
     /// Our block comes so many slots after the tip, or a few more.
     after: u64,
 }
@@ -27,7 +36,7 @@ const ALL: Case = Case {
     tip_from: 20,
     of: Announced::Payments,
     certificate: true,
-    stored: true,
+    have: Have::All,
     after: GAP,
 };
 
@@ -43,8 +52,17 @@ async fn forging(case: Case) -> (Forging, Block) {
     let tip = h.next(case.tip_from, 2, first, content).await;
     let tip = h.deliver(&tip).await;
     assert_eq!(h.ledger_tip_point().await.hash(), Some(tip.hash()));
-    if case.stored {
-        put(&net.store, tip.slot().0, case.of);
+    match case.have {
+        Have::Nothing => {}
+        Have::Part => {
+            let (body, transactions) = case.of.endorser_block();
+            let (slot, hash) = (tip.slot(), case.of.announcement().hash);
+            let point = LeiosPoint { slot, hash };
+            let _ = net.store.put_body(point, &body).unwrap();
+            let first = [(0, &transactions[0][..])];
+            let _ = net.store.put_transactions(point, &first).unwrap();
+        }
+        Have::All => put(&net.store, tip.slot().0, case.of),
     }
     if case.certificate {
         let signature = leios::sign(&leios::secret_of_seed(&VOTER), tip.hash().as_ref());
@@ -116,7 +134,14 @@ async fn a_block_that_cannot_certify_has_transactions() {
         (
             "we do not have it",
             Case {
-                stored: false,
+                have: Have::Nothing,
+                ..ALL
+            },
+        ),
+        (
+            "we have a part of it",
+            Case {
+                have: Have::Part,
                 ..ALL
             },
         ),
@@ -151,6 +176,23 @@ async fn a_block_that_cannot_certify_has_transactions() {
         adopted(&mut f, &block).await;
     }
     assert_eq!(certified, Vec::<&str>::new());
+}
+
+/// The quorum vouches for the transactions. Nobody asks again whether they are valid, and only an
+/// endorser block that does not decode is not certified (`applyEraEndorserBlock`,
+/// ouroboros-consensus 12.0.1 `Shelley/Leios.hs` L181-188).
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_quorum_says_is_not_judged_again() {
+    // It spends what is not there.
+    let of = Announced::RunsV4(1);
+    let (mut f, _) = forging(Case { of, ..ALL }).await;
+    let block = f.forge(true).await;
+    assert!(has_certificate(&block));
+    assert_eq!(hashes(&block.transactions), []);
+    let next = OwnEndorserBlock::of(&f.pooled).unwrap();
+    let announcement = block.header.leios.as_ref().unwrap().eb_announcement;
+    assert_eq!(announcement, Some(next.announcement()));
+    adopted(&mut f, &block).await;
 }
 
 /// A block that is made when its slot has begun certifies nothing, and so does one on another
@@ -213,4 +255,143 @@ async fn a_certificate_does_not_wait_for_the_ledger() {
     assert_eq!(announced(&block), None);
     adopted(&mut f, &block).await;
     assert!(has_output(&f, 1).await);
+}
+
+/// Nobody gets anything from the store until the answer is dropped.
+fn hold(store: &Arc<dugite_storage::LeiosDb>) -> impl Drop {
+    struct Held(Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let (release, holder) = self.0.take().unwrap();
+            drop(release);
+            holder.join().unwrap();
+        }
+    }
+    let (held, is_held) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let store = Arc::clone(store);
+    let holder = std::thread::spawn(move || {
+        let guard = store.hold();
+        held.send(()).unwrap();
+        let _ = released.recv();
+        drop(guard);
+    });
+    is_held.recv().unwrap();
+    Held(Some((release, holder)))
+}
+
+/// The store is writing until the slot is over. If we have the endorser block, ours certifies it
+/// and nothing else, as its transactions cannot be read in time. If not, ours has its transactions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_is_busy_does_not_empty_our_block() {
+    for have in [Have::All, Have::Part] {
+        let (mut f, _) = forging(Case { have, ..ALL }).await;
+        let reads = Arc::new(AtomicBool::new(false));
+        let begins = Arc::clone(&reads);
+        f.forger.before_applying = Some(Arc::new(move || begins.store(true, Ordering::SeqCst)));
+        let started = std::time::Instant::now();
+        let is_over =
+            || reads.load(Ordering::SeqCst) || started.elapsed() > Duration::from_secs(20);
+        let held = hold(&f.net.store);
+        let forging = f.h.node.forging.clone();
+        let session = forging.begin().await.expect("credentials");
+        f.forger.prepare(&session, f.slot, &is_over).await;
+        let block = f.forger.forge(&session, f.slot).await;
+        drop(held);
+        let block = block.expect("we lead the slot");
+        assert_eq!(has_certificate(&block), have == Have::All);
+        let [first, ..] = f.hashes();
+        let own = if have == Have::All {
+            vec![]
+        } else {
+            vec![first]
+        };
+        assert_eq!(hashes(&block.transactions), own);
+        assert_eq!(announced(&block).is_some(), have == Have::Part);
+        adopted(&mut f, &block).await;
+    }
+}
+
+/// Another block came first in our slot. Ours competes with it, on the predecessor that announces
+/// the endorser block, and certifies it all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_competes_in_its_slot_certifies_what_was_prepared() {
+    let (mut f, tip) = forging(ALL).await;
+    let forging = f.h.node.forging.clone();
+    let session = forging.begin().await.expect("credentials");
+    f.forger.prepare(&session, f.slot, &|| false).await;
+    let theirs = f.h.dijkstra_block(f.slot.0, 3, *tip.hash(), PLAIN).await;
+    let theirs = f.h.deliver(&theirs.expect("the pool leads the slot")).await;
+    f.h.node.copy_ledger_for_forger().await;
+    assert_eq!(f.h.ledger_tip_point().await.hash(), Some(theirs.hash()));
+    let ours = f.forger.forge(&session, f.slot).await;
+    let ours = ours.expect("we lead the slot");
+    assert_eq!((ours.slot(), ours.prev_hash()), (theirs.slot(), tip.hash()));
+    assert!(has_certificate(&ours));
+    assert_eq!(hashes(&ours.transactions), []);
+    let next = OwnEndorserBlock::of(&f.pooled[2..]).unwrap();
+    let announcement = ours.header.leios.as_ref().unwrap().eb_announcement;
+    assert_eq!(announcement, Some(next.announcement()));
+}
+
+/// A vote came in time. Whether it makes a certificate for our block is up to the quorum.
+#[tokio::test(flavor = "multi_thread")]
+async fn votes_certify_only_with_the_quorum() {
+    use crate::leios_headers::Announced as Accepted;
+    use crate::node::header_shadow::Committee;
+    use crate::node::leios::votes::{AddedVote, Admitted, Window};
+    use dugite_primitives::transaction::Rational;
+    for needed in [40, 41] {
+        let case = Case {
+            certificate: false,
+            ..ALL
+        };
+        let (mut f, tip) = forging(case).await;
+        let (slot, header) = (tip.slot(), *tip.hash());
+        let announcement = case.of.announcement();
+        let accepted = Accepted {
+            header,
+            election: Election {
+                slot,
+                pool: f.h.creds.pool_id,
+            },
+            hash: announcement.hash,
+            size: announcement.size,
+        };
+        let now = Utc::now();
+        f.net
+            .announced(&accepted, &[], now, chrono::TimeDelta::zero());
+        let seat = dugite_ledger::state::LeiosSeat {
+            pool: f.h.creds.pool_id,
+            stake: dugite_primitives::value::Lovelace(40),
+            total_active_stake: dugite_primitives::value::Lovelace(100),
+            public_key: Some(leios::key_with_proof(&VOTER).0),
+        };
+        let signature = leios::sign(&leios::secret_of_seed(&VOTER), header.as_ref());
+        let added = f.net.add_vote(Admitted {
+            vote: LeiosVote {
+                announcing_block: header,
+                seat: 0,
+                signature: signature.unwrap(),
+            },
+            slot,
+            window: Window::of(now - chrono::TimeDelta::seconds(5), &LIMITS),
+            committee: Committee {
+                limits: LIMITS,
+                seats: Arc::new(vec![seat]),
+                quorum: Rational {
+                    numerator: needed,
+                    denominator: 100,
+                },
+            },
+        });
+        assert_eq!(added.await, AddedVote::Added);
+        let block = f.forge(true).await;
+        assert_eq!(
+            has_certificate(&block),
+            needed == 40,
+            "40 of 100, {needed} needed"
+        );
+        assert_eq!(block.transactions.is_empty(), needed == 40);
+    }
 }

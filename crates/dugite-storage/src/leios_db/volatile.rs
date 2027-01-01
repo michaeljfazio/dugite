@@ -19,10 +19,12 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::leios::{EbReference, LeiosPoint};
 use dugite_primitives::time::SlotNo;
+use parking_lot::Mutex;
 use tracing::{info, warn};
 
 use super::{check_body, check_transactions, create_dir, files_in, read_error, read_transactions};
@@ -100,9 +102,14 @@ pub(super) struct Volatile {
     dir: PathBuf,
     pub(super) limits: Limits,
     entries: BTreeMap<LeiosPoint, Entry>,
+    complete: Complete,
     /// Those that a stored block certifies, whether they are here or not.
     certified: BTreeSet<LeiosPoint>,
 }
+
+/// Those of which nothing is missing. It has a lock of its own, which nobody holds while the disk
+/// works, so whoever cannot wait for the store can ask here.
+pub(super) type Complete = Arc<Mutex<BTreeSet<LeiosPoint>>>;
 
 /// A body as it is stored, and what is in it.
 type Body = (Vec<u8>, Vec<EbReference>);
@@ -175,10 +182,13 @@ impl Volatile {
                 }
             }
         }
+        let complete = entries.iter().filter(|(_, entry)| entry.missing == 0);
+        let complete = complete.map(|(point, _)| *point).collect();
         Ok(Self {
             dir: dir.to_path_buf(),
             limits,
             entries,
+            complete: Arc::new(Mutex::new(complete)),
             certified: BTreeSet::new(),
         })
     }
@@ -192,15 +202,18 @@ impl Volatile {
         self.entries.contains_key(&point)
     }
 
+    pub(super) fn complete(&self) -> Complete {
+        Arc::clone(&self.complete)
+    }
+
     pub(super) fn is_complete(&self, point: LeiosPoint) -> bool {
-        let entry = self.entries.get(&point);
-        entry.is_some_and(|entry| entry.missing == 0)
+        self.complete.lock().contains(&point)
     }
 
     pub(super) fn complete_points(&self, from: SlotNo) -> Vec<LeiosPoint> {
-        let complete = self.entries.iter().filter(|(_, entry)| entry.missing == 0);
-        let points = complete.map(|(point, _)| *point);
-        points.filter(|point| point.slot >= from).collect()
+        let complete = self.complete.lock();
+        let points = complete.iter().filter(|point| point.slot >= from);
+        points.copied().collect()
     }
 
     pub(super) fn missing(&self, point: LeiosPoint) -> Option<Vec<usize>> {
@@ -285,6 +298,7 @@ impl Volatile {
 
     pub(super) fn delete(&mut self, point: LeiosPoint) -> Result<(), EbStoreError> {
         let path = self.path(point);
+        self.complete.lock().remove(&point);
         let removed = step().and_then(|()| std::fs::remove_file(&path));
         match removed {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(write_error("deleted", &path, &e)),
@@ -342,6 +356,9 @@ impl Volatile {
             entry.written[index] = true;
         }
         entry.missing -= new.len();
+        if completes {
+            self.complete.lock().insert(point);
+        }
         Ok(entry.progress())
     }
 
@@ -445,6 +462,7 @@ impl Volatile {
             "Stored transactions of an endorser block are damaged. They are fetched again"
         );
         let path = self.path(point);
+        self.complete.lock().remove(&point);
         let entry = self.entries.get_mut(&point).ok_or(EbStoreError::NoBody)?;
         for &index in damaged {
             if std::mem::replace(&mut entry.written[index], false) {

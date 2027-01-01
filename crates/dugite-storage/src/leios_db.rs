@@ -239,6 +239,8 @@ pub(crate) fn check_transactions(
 #[derive(Debug)]
 pub struct LeiosDb {
     files: Mutex<Files>,
+    /// The complete ones of the volatile part.
+    complete: volatile::Complete,
     stop: StopState,
     /// Marked changed whenever an endorser block becomes complete.
     completed: tokio::sync::watch::Sender<()>,
@@ -293,9 +295,11 @@ impl LeiosDb {
         let final_slot = immutable_tip.unwrap_or(SlotNo(0));
         let Finals(mut immutable) = finals;
         immutable.truncate(final_slot)?;
+        let volatile = Volatile::open(&dir.join("volatile"), limits)?;
         Ok(Arc::new(Self {
+            complete: volatile.complete(),
             files: Mutex::new(Files {
-                volatile: Volatile::open(&dir.join("volatile"), limits)?,
+                volatile,
                 immutable,
                 final_slot,
             }),
@@ -330,6 +334,13 @@ impl LeiosDb {
     /// Whether a stored block is known to certify it, so that the limits do not hold for it.
     pub fn is_certified(&self, point: LeiosPoint) -> bool {
         self.files.lock().volatile.is_certified(point)
+    }
+
+    /// Whether all of it is here, and it is not final. The answer never waits for a write, so
+    /// whoever makes a block can ask in time. The ledger's tip announces no final one: what
+    /// certifies a final one is final too.
+    pub fn is_complete_and_volatile(&self, point: LeiosPoint) -> bool {
+        self.complete.lock().contains(&point)
     }
 
     /// Wakes when an endorser block has become complete. Several can be behind one wake.
