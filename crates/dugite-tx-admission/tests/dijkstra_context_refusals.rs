@@ -3,7 +3,9 @@
 //! (`fixtures/dijkstra_context_refusals.tsv`: name, transaction, reply of LocalTxSubmission).
 
 use dugite_ledger::utxo::UtxoSet;
-use dugite_ledger::validation::{ContextError as K, TxOutSource, ValidationError as VE};
+use dugite_ledger::validation::{
+    ContextError as K, ScriptIntegrityBytes, TxOutSource, ValidationError as VE,
+};
 use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
 use dugite_primitives::transaction::Transaction;
 use dugite_tx_admission::rejection_from_validation_errors;
@@ -50,14 +52,20 @@ fn a_context_error_is_told_as_cardano_node_tells_it() {
     }
 }
 
-/// Several failures: their order, and the pair of integrity hashes, the declared one first. The
-/// node adds the bytes that it hashed, which the ledger's error does not have.
+/// Several failures: their order, and the pair of integrity hashes, the declared one first, with the
+/// bytes that the other one is the hash of.
 #[test]
 fn an_extra_redeemer_is_told_with_what_follows_from_it() {
     let (tx, expected) = refused("plain extra redeemer");
     let declared = tx.body.script_data_hash.unwrap().to_hex();
-    let (before, after) = expected.split_once(&declared).unwrap();
+    let (_, after) = expected.split_once(&declared).unwrap();
     let computed = &after["815820".len()..][..64];
+    // `[bytes]`, the last item of the last failure.
+    let (_, bytes) = after.split_once(computed).unwrap();
+    let preimage = hex::decode(bytes.strip_prefix("8152").unwrap()).unwrap();
+    assert_eq!(preimage.len(), 0x12);
+    let hash = dugite_primitives::hash::blake2b_256(&preimage);
+    assert_eq!(hash.to_hex(), computed);
     let script = dugite_primitives::hash::Hash28::from_hex(
         "976f1a9f29dda263980a123ace47ca607c50640c5e89bba75f195c23",
     );
@@ -67,6 +75,7 @@ fn an_extra_redeemer_is_told_with_what_follows_from_it() {
             VE::ScriptDataHashMismatch {
                 expected: declared.clone(),
                 actual: computed.to_owned(),
+                preimage: ScriptIntegrityBytes(preimage),
             },
             VE::ExtraRedeemer {
                 tag: "Mint".into(),
@@ -77,7 +86,7 @@ fn an_extra_redeemer_is_told_with_what_follows_from_it() {
             },
         ],
     );
-    assert_eq!(ours, format!("{before}{declared}815820{computed}80"));
+    assert_eq!(ours, expected);
 }
 
 /// The ledger finds these in a sub-transaction; cardano-node reports them for the transaction.

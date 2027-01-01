@@ -250,6 +250,27 @@ pub fn compute_script_integrity_hash(
     raw_datums_cbor: Option<&[u8]>,
     redeemers_map_form: bool,
 ) -> Hash32 {
+    dugite_primitives::hash::blake2b_256(&script_integrity_bytes(
+        redeemers,
+        plutus_data,
+        cost_models,
+        languages,
+        raw_redeemers_cbor,
+        raw_datums_cbor,
+        redeemers_map_form,
+    ))
+}
+
+/// What [`compute_script_integrity_hash`] is the hash of.
+pub fn script_integrity_bytes(
+    redeemers: &[Redeemer],
+    plutus_data: &[PlutusData],
+    cost_models: &CostModels,
+    languages: &[u8],
+    raw_redeemers_cbor: Option<&[u8]>,
+    raw_datums_cbor: Option<&[u8]>,
+    redeemers_map_form: bool,
+) -> Vec<u8> {
     let mut preimage = Vec::new();
 
     // 1. Redeemers: use raw CBOR when available, otherwise re-encode.
@@ -297,8 +318,7 @@ pub fn compute_script_integrity_hash(
 
     // 3. Encode language views (cost models for languages used in the transaction)
     preimage.extend(encode_language_views(cost_models, languages));
-
-    dugite_primitives::hash::blake2b_256(&preimage)
+    preimage
 }
 
 /// Compute `script_data_hash` from raw transaction CBOR.
@@ -323,6 +343,26 @@ pub fn compute_script_data_hash_from_cbor(
     has_v3: bool,
     redeemers_map_form: bool,
 ) -> Option<Hash32> {
+    script_integrity_bytes_from_cbor(
+        tx_cbor,
+        cost_models,
+        has_v1,
+        has_v2,
+        has_v3,
+        redeemers_map_form,
+    )
+    .map(|preimage| dugite_primitives::hash::blake2b_256(&preimage))
+}
+
+/// What [`compute_script_data_hash_from_cbor`] is the hash of.
+pub fn script_integrity_bytes_from_cbor(
+    tx_cbor: &[u8],
+    cost_models: &CostModels,
+    has_v1: bool,
+    has_v2: bool,
+    has_v3: bool,
+    redeemers_map_form: bool,
+) -> Option<Vec<u8>> {
     // Conway era_id = 6 in the HFC convention used by `decode_transaction`.
     let tx = crate::decode::decode_transaction(6, tx_cbor).ok()?;
     let ws = &tx.witness_set;
@@ -366,7 +406,7 @@ pub fn compute_script_data_hash_from_cbor(
         &up_to_v3(has_v1, has_v2, has_v3),
     ));
 
-    Some(dugite_primitives::hash::blake2b_256(&preimage))
+    Some(preimage)
 }
 
 /// Encode cost models as "language views" for script data hash computation.

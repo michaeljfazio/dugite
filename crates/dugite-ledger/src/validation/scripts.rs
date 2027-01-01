@@ -26,7 +26,7 @@ use tracing::debug;
 
 use crate::utxo::UtxoLookup;
 
-use super::ValidationError;
+use super::{ScriptIntegrityBytes, ValidationError};
 
 // ---------------------------------------------------------------------------
 // Native script evaluation
@@ -924,76 +924,79 @@ pub(super) fn check_script_data_hash(
     // `mkScriptIntegrity` is `SNothing` only without redeemers, datums and languages. A level that
     // uses a language and has no redeemer is refused for that; its hash is not judged here.
     if hashes_something {
-        if let Some(declared_hash) = &body.script_data_hash {
-            // Per Haskell `Cardano.Ledger.Alonzo.UTxOW.scriptsNeeded` the
-            // language set is determined solely by the
-            // scriptsNeeded ∩ scriptsProvided hash intersection.  If a
-            // needed script-hash is missing from the provided set the tx is
-            // invalid (`MissingScriptWitnessesUTXOW`); there is no fallback
-            // path that ignores the hash check and trusts the on-chain
-            // `script_ref` tag.  Surface the empty-intersection case so a
-            // CBOR encoding bug elsewhere doesn't silently degrade to a
-            // wrong cost-model integrity hash.
-            if !uses_a_language && has_redeemers && !scripts_needed.is_empty() {
-                debug!(
-                    needed_count = scripts_needed.len(),
-                    provided_count = scripts_provided.len(),
-                    needed = ?scripts_needed.iter().map(|h| h.to_hex()).collect::<Vec<_>>(),
-                    provided = ?scripts_provided.keys().map(|h| h.to_hex()).collect::<Vec<_>>(),
-                    "scriptsNeeded ∩ scriptsProvided is empty despite redeemers — \
-                     downstream script_data_hash check will reject the tx (issue #633)"
-                );
-            }
-
-            // Compute the expected script_data_hash. When raw tx CBOR is
-            // available we use the in-house KeepRaw to preserve the original encoding
-            // of redeemers and datums exactly.
-            //
-            // The empty/absent-redeemers term in the script-integrity preimage is
-            // era-dependent: Alonzo/Babbage encode a LIST (empty = `0x80`), Conway
-            // a MAP (empty = `0xa0`). Conway is protocol major 9+. Getting this
-            // wrong breaks supplemental-datum-only txs (no redeemers) on pre-Conway
-            // blocks — the ScriptDataHashMismatch class seen during from-genesis
-            // replay of Babbage-era preview/preprod history.
-            let redeemers_map_form = params.protocol_version_major >= 9;
-            let from_fields = || {
-                let used = [(1, has_v1), (2, has_v2), (3, has_v3), (4, has_v4)];
-                let used = used.into_iter().filter(|(_, used)| *used);
-                let languages: Vec<u8> = used.map(|(language, _)| language).collect();
-                dugite_serialization::compute_script_integrity_hash(
-                    &tx.witness_set.redeemers,
-                    &tx.witness_set.plutus_data,
-                    &params.cost_models,
-                    &languages,
-                    tx.witness_set.raw_redeemers_cbor.as_deref(),
-                    tx.witness_set.raw_plutus_data_cbor.as_deref(),
-                    redeemers_map_form,
-                )
-            };
-            // That one reads a Conway transaction, which has no PlutusV4.
-            let raw = tx.raw_cbor.as_ref().filter(|_| tx.era < Era::Dijkstra);
-            let of_the_bytes = raw.and_then(|raw| {
-                dugite_serialization::compute_script_data_hash_from_cbor(
-                    raw,
-                    &params.cost_models,
-                    has_v1,
-                    has_v2,
-                    has_v3,
-                    redeemers_map_form,
-                )
-            });
-            let computed = of_the_bytes.unwrap_or_else(from_fields);
-
-            if *declared_hash != computed {
-                errors.push(ValidationError::ScriptDataHashMismatch {
-                    expected: declared_hash.to_hex(),
-                    actual: computed.to_hex(),
-                });
-            }
-        } else {
-            errors.push(ValidationError::MissingScriptDataHash);
+        // Per Haskell `Cardano.Ledger.Alonzo.UTxOW.scriptsNeeded` the language set is
+        // determined solely by the scriptsNeeded ∩ scriptsProvided hash intersection. If a
+        // needed script-hash is missing from the provided set the tx is invalid
+        // (`MissingScriptWitnessesUTXOW`); there is no fallback path that ignores the hash check
+        // and trusts the on-chain `script_ref` tag. Surface the empty-intersection case so a
+        // CBOR encoding bug elsewhere doesn't silently degrade to a wrong cost-model integrity
+        // hash.
+        if !uses_a_language && has_redeemers && !scripts_needed.is_empty() {
+            debug!(
+                needed_count = scripts_needed.len(),
+                provided_count = scripts_provided.len(),
+                needed = ?scripts_needed.iter().map(|h| h.to_hex()).collect::<Vec<_>>(),
+                provided = ?scripts_provided.keys().map(|h| h.to_hex()).collect::<Vec<_>>(),
+                "scriptsNeeded ∩ scriptsProvided is empty despite redeemers — \
+                 downstream script_data_hash check will reject the tx"
+            );
         }
-    } else if body.script_data_hash.is_some() && !uses_a_language {
+
+        // Compute the expected script_data_hash. When raw tx CBOR is
+        // available we use the in-house KeepRaw to preserve the original encoding
+        // of redeemers and datums exactly.
+        //
+        // The empty/absent-redeemers term in the script-integrity preimage is
+        // era-dependent: Alonzo/Babbage encode a LIST (empty = `0x80`), Conway
+        // a MAP (empty = `0xa0`). Conway is protocol major 9+. Getting this
+        // wrong breaks supplemental-datum-only txs (no redeemers) on pre-Conway
+        // blocks — the ScriptDataHashMismatch class seen during from-genesis
+        // replay of Babbage-era preview/preprod history.
+        let redeemers_map_form = params.protocol_version_major >= 9;
+        let from_fields = || {
+            let used = [(1, has_v1), (2, has_v2), (3, has_v3), (4, has_v4)];
+            let used = used.into_iter().filter(|(_, used)| *used);
+            let languages: Vec<u8> = used.map(|(language, _)| language).collect();
+            dugite_serialization::script_integrity_bytes(
+                &tx.witness_set.redeemers,
+                &tx.witness_set.plutus_data,
+                &params.cost_models,
+                &languages,
+                tx.witness_set.raw_redeemers_cbor.as_deref(),
+                tx.witness_set.raw_plutus_data_cbor.as_deref(),
+                redeemers_map_form,
+            )
+        };
+        // That one reads a Conway transaction, which has no PlutusV4.
+        let raw = tx.raw_cbor.as_ref().filter(|_| tx.era < Era::Dijkstra);
+        let of_the_bytes = raw.and_then(|raw| {
+            dugite_serialization::script_integrity_bytes_from_cbor(
+                raw,
+                &params.cost_models,
+                has_v1,
+                has_v2,
+                has_v3,
+                redeemers_map_form,
+            )
+        });
+        let preimage = of_the_bytes.unwrap_or_else(from_fields);
+        let computed = dugite_primitives::hash::blake2b_256(&preimage);
+
+        // `checkScriptIntegrityHash` (cardano-ledger 12.0.1 `Alonzo/Rules/Utxow.hs` L278-298)
+        // refuses a hash that differs, or that is not there, and reports the bytes too.
+        match &body.script_data_hash {
+            Some(declared) if *declared == computed => {}
+            Some(declared) => errors.push(ValidationError::ScriptDataHashMismatch {
+                expected: declared.to_hex(),
+                actual: computed.to_hex(),
+                preimage: ScriptIntegrityBytes(preimage),
+            }),
+            None => errors.push(ValidationError::MissingScriptDataHash {
+                computed: computed.to_hex(),
+                preimage: ScriptIntegrityBytes(preimage),
+            }),
+        }
+    } else if let Some(declared) = body.script_data_hash.filter(|_| !uses_a_language) {
         // Issue #790: a declared `script_data_hash` with EMPTY redeemers,
         // langViews, AND datums must ALWAYS be `UnexpectedScriptDataHash` —
         // there is no ref-script carve-out. Per Haskell `mkScriptIntegrity`,
@@ -1005,7 +1008,9 @@ pub(super) fn check_script_data_hash(
         // let an adversary attach a junk `script_data_hash` to a vkey-only
         // tx that happens to reference a script_ref UTxO — over-accepting a
         // tx/block Haskell rejects with `PPViewHashesDontMatch`.
-        errors.push(ValidationError::UnexpectedScriptDataHash);
+        errors.push(ValidationError::UnexpectedScriptDataHash {
+            declared: declared.to_hex(),
+        });
     }
 }
 
@@ -2427,7 +2432,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash)),
+                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash { .. })),
             "Expected UnexpectedScriptDataHash; got {errors:?}"
         );
     }
@@ -2455,7 +2460,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash)),
+                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash { .. })),
             "Expected UnexpectedScriptDataHash even with an unused ref script; got {errors:?}"
         );
     }
@@ -2490,6 +2495,45 @@ mod tests {
                 .any(|e| matches!(e, ValidationError::ScriptDataHashMismatch { .. })),
             "Expected ScriptDataHashMismatch for wrong hash on a datum-only tx; got {errors:?}"
         );
+    }
+
+    /// A wrong hash and one that is not there are reported with the right hash and its bytes.
+    #[test]
+    fn a_wrong_or_missing_script_data_hash_comes_with_the_bytes_of_the_right_one() {
+        let mut tx = Transaction::empty_with_hash(TransactionHash::from_bytes([0x13; 32]));
+        let datum = dugite_primitives::transaction::PlutusData::Integer(0.into());
+        tx.witness_set.plutus_data.push(datum);
+        let params = ProtocolParameters::mainnet_defaults();
+        // No redeemers, the one datum, no language in use.
+        let bytes = ScriptIntegrityBytes(vec![0xa0, 0xd9, 0x01, 0x02, 0x81, 0x00, 0xa0]);
+        let right = dugite_primitives::hash::blake2b_256(&bytes.0);
+        let check = |tx: &Transaction| {
+            let mut errors = Vec::new();
+            check_script_data_hash(tx, &UtxoSet::new(), &params, None, &mut errors);
+            errors
+        };
+        let errors = check(&tx);
+        let [ValidationError::MissingScriptDataHash { computed, preimage }] = &errors[..] else {
+            panic!("{errors:?}");
+        };
+        assert_eq!((computed, preimage), (&right.to_hex(), &bytes));
+
+        let wrong = Hash32::from_bytes([0; 32]);
+        tx.body.script_data_hash = Some(wrong);
+        let errors = check(&tx);
+        let [ValidationError::ScriptDataHashMismatch {
+            expected,
+            actual,
+            preimage,
+        }] = &errors[..]
+        else {
+            panic!("{errors:?}");
+        };
+        assert_eq!((expected, actual), (&wrong.to_hex(), &right.to_hex()));
+        assert_eq!(preimage, &bytes);
+
+        tx.body.script_data_hash = Some(right);
+        assert!(check(&tx).is_empty());
     }
 
     // -----------------------------------------------------------------------

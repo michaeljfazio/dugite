@@ -54,6 +54,7 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("AuxiliaryData", "plutus_v2_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("AuxiliaryData", "plutus_v3_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("AuxiliaryData", "plutus_v4_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
+    ("ScriptIntegrityBytes", "0", "what an integrity hash is the hash of, in a ledger error: computed, never decoded"),
     ("TransactionWitnessSet", "plutus_v1_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("TransactionWitnessSet", "plutus_v2_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("TransactionWitnessSet", "plutus_v3_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),

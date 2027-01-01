@@ -99,7 +99,7 @@ fn is_witness_error(e: &ValidationError, has_redeemers: bool) -> bool {
         | ValidationError::MissingWitness(_)
         | ValidationError::InvalidWitnessSignature(_)
         | ValidationError::NativeScriptFailed { .. } => true,
-        ValidationError::MissingScriptDataHash | ValidationError::ExtraRedeemer { .. } => {
+        ValidationError::MissingScriptDataHash { .. } | ValidationError::ExtraRedeemer { .. } => {
             has_redeemers
         }
         _ => false,
@@ -1085,7 +1085,10 @@ mod tests {
     #[test]
     fn the_redeemer_errors_are_ignored_only_for_a_vector_with_redeemers() {
         let of_the_redeemer = [
-            ValidationError::MissingScriptDataHash,
+            ValidationError::MissingScriptDataHash {
+                computed: String::new(),
+                preimage: dugite_ledger::validation::ScriptIntegrityBytes(Vec::new()),
+            },
             ValidationError::ExtraRedeemer {
                 tag: "Spend".to_string(),
                 index: 0,

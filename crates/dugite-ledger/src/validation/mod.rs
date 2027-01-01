@@ -1092,6 +1092,8 @@ pub const COLLATERAL_RETURN_OUTPUT_INDEX: usize = usize::MAX;
 /// the admission layer need not depend on the evaluator crate).
 pub use dugite_uplc::phase_two::{ContextError, TxOutSource};
 
+pub use dugite_primitives::transaction::ScriptIntegrityBytes;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
     #[error("No inputs in transaction")]
@@ -1241,11 +1243,23 @@ pub enum ValidationError {
         max_steps: u64,
     },
     #[error("Script data hash mismatch: expected {expected}, got {actual}")]
-    ScriptDataHashMismatch { expected: String, actual: String },
+    ScriptDataHashMismatch {
+        /// The hash that the transaction declares.
+        expected: String,
+        /// The hash computed from the transaction.
+        actual: String,
+        /// What `actual` is the hash of.
+        preimage: ScriptIntegrityBytes,
+    },
     #[error("Script data hash present but no scripts or redeemers")]
-    UnexpectedScriptDataHash,
+    UnexpectedScriptDataHash { declared: String },
     #[error("Missing script data hash (required when scripts/redeemers present)")]
-    MissingScriptDataHash,
+    MissingScriptDataHash {
+        /// The hash that the transaction should declare.
+        computed: String,
+        /// What `computed` is the hash of.
+        preimage: ScriptIntegrityBytes,
+    },
     #[error("Duplicate input in transaction: {0}")]
     DuplicateInput(String),
     /// Haskell `ScriptWitnessNotValidatingUTXOW (Set ScriptHash)`: the hashes,
@@ -3043,8 +3057,8 @@ impl ValidationError {
             | Self::ReferenceInputsNotDisjointFromInputs(..)
             | Self::ExUnitsExceeded { .. }
             | Self::ScriptDataHashMismatch { .. }
-            | Self::UnexpectedScriptDataHash
-            | Self::MissingScriptDataHash
+            | Self::UnexpectedScriptDataHash { .. }
+            | Self::MissingScriptDataHash { .. }
             | Self::DuplicateInput(..)
             | Self::NativeScriptFailed { .. }
             | Self::InvalidWitnessSignature(..)
