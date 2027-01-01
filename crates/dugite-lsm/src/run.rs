@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::bloom::BloomFilter;
 use crate::cache::{BlockCache, CacheKey};
@@ -16,8 +17,8 @@ use crate::fence::FenceIndex;
 use crate::fsync::{sync_dir, sync_file};
 use crate::key::Key;
 use crate::merge::Entry;
-use crate::sstable::reader::{Pages, SsTableReader};
-use crate::sstable::writer::{write_sstable, write_sstable_streaming, WriteResult};
+use crate::sstable::reader::{PagePosition, SsTableReader};
+use crate::sstable::writer::{write_sstable, StreamingWriter, WriteResult};
 use crate::value::Value;
 
 /// A sorted run on disk.
@@ -69,23 +70,6 @@ impl Run {
         })
     }
 
-    /// Write a new sorted run from entries that are produced while they are
-    /// written, `at_most` this many. The files are those that
-    /// [`Run::write_from`] writes for the same entries, and an error leaves the
-    /// same behind, be it one of the writing or one that `entries` yields.
-    pub fn write_streaming(
-        dir: &Path,
-        id: u64,
-        entries: impl Iterator<Item = Result<Entry>>,
-        at_most: usize,
-        page_size: usize,
-        bloom_bits_per_key: usize,
-    ) -> Result<Self> {
-        Self::write_with(dir, id, page_size, |data| {
-            write_sstable_streaming(data, entries, at_most, page_size, bloom_bits_per_key)
-        })
-    }
-
     /// Write the data file with `write_data`, then the others.
     fn write_with(
         dir: &Path,
@@ -93,12 +77,16 @@ impl Run {
         page_size: usize,
         write_data: impl FnOnce(&Path) -> Result<WriteResult>,
     ) -> Result<Self> {
+        point(Step::RunData)?;
+        let result = write_data(&run_data_path(dir, id))?;
+        Self::write_others(dir, id, page_size, result)
+    }
+
+    /// Write the files that go with a finished data file.
+    fn write_others(dir: &Path, id: u64, page_size: usize, result: WriteResult) -> Result<Self> {
         let data_path = run_data_path(dir, id);
         let bloom_path = run_bloom_path(dir, id);
         let index_path = run_index_path(dir, id);
-
-        point(Step::RunData)?;
-        let result = write_data(&data_path)?;
 
         // Write bloom filter
         point(Step::RunBloom)?;
@@ -290,10 +278,10 @@ impl Run {
     /// Yields an error, and nothing after it, when a page cannot be read or fails
     /// its checksum, and at the end when the file held another number of entries
     /// than the run: one cut at a page boundary reads as a shorter one.
-    pub fn stream(&self) -> Result<RunStream<'_>> {
+    pub fn stream(self: &Arc<Self>) -> Result<RunStream> {
         Ok(RunStream {
-            run: self,
-            pages: self.reader.pages()?,
+            pages: self.reader.start()?,
+            run: Arc::clone(self),
             page: Vec::new().into_iter(),
             taken: 0,
             done: false,
@@ -422,10 +410,67 @@ pub(crate) fn rewrite_checksums(dir: &Path, id: u64) {
     fs::write(sums, text).unwrap();
 }
 
+/// Writes a new sorted run from entries that are produced while they are written,
+/// `at_most` a given number of them, and stops between two of them for as long as
+/// the caller likes. The files are those that [`Run::write_from`] writes for the
+/// same entries, and an error leaves the same behind.
+pub struct RunWriter {
+    dir: PathBuf,
+    id: u64,
+    page_size: usize,
+    data: StreamingWriter,
+}
+
+impl RunWriter {
+    pub fn create(
+        dir: &Path,
+        id: u64,
+        at_most: usize,
+        page_size: usize,
+        bloom_bits_per_key: usize,
+    ) -> Result<Self> {
+        point(Step::RunData)?;
+        let path = run_data_path(dir, id);
+        Ok(RunWriter {
+            dir: dir.to_path_buf(),
+            id,
+            page_size,
+            data: StreamingWriter::create(&path, at_most, page_size, bloom_bits_per_key)?,
+        })
+    }
+
+    /// Add the next entry, whose key is above that of the one before.
+    pub fn push(&mut self, (key, value): Entry) -> Result<()> {
+        self.data.push(key, value)
+    }
+
+    /// See [`StreamingWriter::unsynced`].
+    pub fn unsynced(&self) -> usize {
+        self.data.unsynced()
+    }
+
+    /// See [`StreamingWriter::sync_written`].
+    pub fn sync_written(&mut self) -> Result<()> {
+        point(Step::MergeSync)?;
+        self.data.sync_written()
+    }
+
+    /// See [`StreamingWriter::fill_bloom`].
+    pub fn fill_bloom(&mut self, keys: usize) -> usize {
+        self.data.fill_bloom(keys)
+    }
+
+    /// Write the last page and the other files. The run is not synced.
+    pub fn finish(self) -> Result<Run> {
+        let result = self.data.finish()?;
+        Run::write_others(&self.dir, self.id, self.page_size, result)
+    }
+}
+
 /// See [`Run::stream`].
-pub struct RunStream<'a> {
-    run: &'a Run,
-    pages: Pages<'a>,
+pub struct RunStream {
+    run: Arc<Run>,
+    pages: PagePosition,
     /// What is left of the page read last.
     page: std::vec::IntoIter<Entry>,
     /// The entries handed out so far.
@@ -433,7 +478,7 @@ pub struct RunStream<'a> {
     done: bool,
 }
 
-impl RunStream<'_> {
+impl RunStream {
     fn read_next(&mut self) -> Result<Option<Entry>> {
         loop {
             if let Some(entry) = self.page.next() {
@@ -443,7 +488,7 @@ impl RunStream<'_> {
             // Not twice the page: the old one goes before the new one is read.
             self.page = Vec::new().into_iter();
             point(Step::CompactionRead)?;
-            let Some(page) = self.pages.next().transpose()? else {
+            let Some(page) = self.pages.read_next(&self.run.reader)? else {
                 break;
             };
             self.page = page.entries.into_iter();
@@ -463,7 +508,7 @@ impl RunStream<'_> {
     }
 }
 
-impl Iterator for RunStream<'_> {
+impl Iterator for RunStream {
     type Item = Result<Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {

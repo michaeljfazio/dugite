@@ -30,6 +30,14 @@ pub struct LsmConfig {
     /// capacity are automatically placed in jumbo pages.
     pub page_size: usize,
 
+    /// How much of a merge one write does, in bytes of entries merged, besides 16
+    /// bytes for each byte written. Runs are merged by the writes that follow, so
+    /// no write waits for a whole merge. A write is an insert, a delete or an
+    /// operation of a batch; a flush does as much as 64 of them. `usize::MAX`: the
+    /// flush that fills a level does all of the merge.
+    /// Default: 4 KB.
+    pub merge_work_per_write: usize,
+
     /// fsync new runs and the manifest before anything they replace is
     /// deleted, so a power loss cannot leave a manifest that names a run
     /// whose bytes never reached the disk. Disable only for throwaway stores
@@ -46,6 +54,7 @@ impl Default for LsmConfig {
             bloom_filter_bits_per_key: 10,
             size_ratio: 4,
             page_size: 65536,
+            merge_work_per_write: 4 * 1024,
             fsync: true,
         }
     }

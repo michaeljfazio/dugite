@@ -12,13 +12,15 @@
 //! flushes. Level sizes then grow by about T per level.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::error::{Error, Result};
 use crate::level::Level;
-use crate::merge::Merge;
-use crate::run::Run;
+use crate::merge::{Merge, Merged};
+use crate::run::{Run, RunStream, RunWriter};
+use crate::sstable::page::Page;
 
 /// Check if any level needs compaction and return the level index if so.
 ///
@@ -32,163 +34,301 @@ pub fn find_compaction_level(levels: &[Level], size_ratio: usize) -> Option<usiz
     None
 }
 
-/// Parameters for a compaction operation. The tree's state is only read: the
-/// caller takes over the result once it is durable.
-pub struct CompactParams<'a> {
-    pub active_dir: &'a Path,
-    pub levels: &'a [Level],
-    pub runs: &'a HashMap<u64, Arc<Run>>,
-    /// The id of the merged run.
-    pub new_id: u64,
-    pub page_size: usize,
-    pub bloom_bits_per_key: usize,
-    /// T: the runs a tiered level holds before it is merged down, and the
-    /// size ratio between adjacent levels.
-    pub size_ratio: usize,
-}
-
-/// What a compaction produced.
-pub struct Compaction {
-    /// The levels with the merged run in place of the consumed ones.
-    pub levels: Vec<Level>,
-    /// The runs that were merged.
-    pub consumed: Vec<u64>,
-    /// The merged run, or `None` when no entry was left.
-    pub new_run: Option<Run>,
-}
-
-/// Perform a compaction at the given level.
+/// Which runs a merge takes and where its output goes, decided when it starts.
 ///
-/// Merges all runs at `level_idx` into a single run, and places the result
-/// at `level_idx + 1`. If the target level is the last level and already has
-/// a run, that run is included in the merge (levelling behavior).
+/// Until it ends the levels go on naming its inputs, for reads, for snapshots and
+/// in the manifest. What can change meanwhile is that newer runs are added to
+/// level 0: no other merge runs beside this one.
+pub struct MergePlan {
+    /// The level whose runs are merged down.
+    source: usize,
+    /// The level below it, which gets the output.
+    target: usize,
+    /// The last run is too large to be merged: it moves down, and `target` is a
+    /// new level above it.
+    moves_last_down: bool,
+    /// The runs to merge, oldest first.
+    pub consumed: Vec<u64>,
+    drop_tombstones: bool,
+}
+
+impl MergePlan {
+    /// Plan the merge of all runs at level `source` into a single run one level
+    /// down. If that is the last level and already has a run, that run is included
+    /// in the merge (levelling behavior).
+    ///
+    /// `size_ratio` is T: the runs a tiered level holds before it is merged down,
+    /// and the size ratio between adjacent levels.
+    pub fn new(
+        levels: &[Level],
+        runs: &HashMap<u64, Arc<Run>>,
+        source: usize,
+        size_ratio: usize,
+    ) -> Result<Self> {
+        let target = source + 1;
+        let below = |from: usize| levels.iter().skip(from).flat_map(|l| &l.run_ids);
+
+        // Check if target level has runs to include (levelling on last level)
+        let of_target: Vec<u64> = levels.get(target).map_or(vec![], |l| l.run_ids.clone());
+        let mut include_target = !of_target.is_empty() && below(target + 1).next().is_none();
+        let mut moves_last_down = false;
+        if include_target {
+            // Levelling into the last level rewrites its whole run. Do that only
+            // once the incoming data is at least 1/T of it; until then the base
+            // moves one level down and the merge lands as a tiered run above it.
+            // Without this the tree never grows past two levels, and the base is
+            // rewritten every T flushes: each store snapshot (a flush) then pins
+            // a base generation of its own.
+            let entries = |ids: &[u64]| -> Result<usize> {
+                ids.iter()
+                    .map(|&id| Ok(run_of(runs, id)?.entry_count))
+                    .sum()
+            };
+            let incoming = entries(&levels[source].run_ids)?;
+            if entries(&of_target)? > incoming.saturating_mul(size_ratio.max(1)) {
+                moves_last_down = true;
+                include_target = false;
+            }
+        }
+
+        // Oldest first: the target level's runs, then the source level's.
+        let of_source = &levels[source].run_ids;
+        let consumed: Vec<u64> = of_target
+            .iter()
+            .filter(|_| include_target)
+            .chain(of_source)
+            .copied()
+            .collect();
+        Ok(MergePlan {
+            source,
+            target,
+            moves_last_down,
+            drop_tombstones: nothing_older_remains(levels, source, &consumed),
+            consumed,
+        })
+    }
+
+    /// `levels`, those of the tree when the merge has ended, with `output` in the
+    /// place of the runs it was made of.
+    pub fn apply(&self, levels: &[Level], output: Option<u64>) -> Vec<Level> {
+        let mut levels = levels.to_vec();
+        while levels.len() <= self.target {
+            levels.push(Level::new(levels.len()));
+        }
+        if self.moves_last_down {
+            levels.insert(self.target, Level::new(self.target));
+            for (i, level) in levels.iter_mut().enumerate() {
+                level.number = i;
+            }
+        }
+        for level in &mut levels[self.source..=self.target] {
+            level.run_ids.retain(|id| !self.consumed.contains(id));
+        }
+        if let Some(id) = output {
+            levels[self.target].add_run(id);
+        }
+        levels
+    }
+}
+
+/// The open run `id`, which a level names. Merging without it would drop its keys
+/// for good.
+fn run_of(runs: &HashMap<u64, Arc<Run>>, id: u64) -> Result<&Arc<Run>> {
+    runs.get(&id)
+        .ok_or_else(|| Error::Manifest(format!("run {id} is named by a level but not open")))
+}
+
+/// How much a merge writes before it syncs that much.
+const SYNC_EVERY: usize = 8 * 1024 * 1024;
+
+/// What putting one key into the bloom filter counts for, in bytes of entries
+/// merged: it takes about as long.
+const BLOOM_KEY_WORK: usize = 64;
+
+/// A merge that is done a piece at a time.
 ///
 /// The inputs are read and the output is written page by page: what is held in
 /// memory is one page of each run, one of the output, and the output's index and
 /// bloom filter with 16 bytes for each input entry to build it from.
 ///
-/// Nothing of the tree is changed, whether this succeeds or fails; a failure
-/// can leave files of the new run, which the caller deletes. The consumed runs'
-/// files are NOT deleted: the caller must save a manifest that no longer names
-/// them (and fsync it) first, then delete them with [`Run::delete_files`].
-pub fn compact_level(params: &CompactParams<'_>, level_idx: usize) -> Result<Compaction> {
-    let CompactParams {
-        active_dir,
-        levels,
-        runs,
-        new_id,
-        page_size,
-        bloom_bits_per_key,
-        size_ratio,
-    } = *params;
-    let params_size_ratio = size_ratio.max(1);
-    let mut levels = levels.to_vec();
-    // A run the levels name and the tree does not hold: merging without it
-    // would drop its keys for good.
-    let run_of = |id: u64| {
-        runs.get(&id)
-            .ok_or_else(|| Error::Manifest(format!("run {id} is named by a level but not open")))
-    };
+/// Nothing of the tree is changed, whether this succeeds or fails; dropping it at
+/// any point leaves the inputs as they were. It can leave files of the new run,
+/// which the caller deletes. The consumed runs' files are NOT deleted: the caller
+/// must save a manifest that no longer names them (and fsync it) first, then
+/// delete them with [`Run::delete_files`].
+pub struct OngoingMerge {
+    pub plan: MergePlan,
+    /// The id of the merged run.
+    pub new_id: u64,
+    pub input_entries: usize,
+    pub input_pages: usize,
+    /// The time spent on it so far.
+    pub took: Duration,
+    stage: Stage,
+    at_most: usize,
+    options: MergeOptions,
+}
 
-    // Ensure the target level exists
-    let target_level = level_idx + 1;
-    while levels.len() <= target_level {
-        levels.push(Level::new(levels.len()));
+/// Where and how a merge writes its run.
+#[derive(Clone)]
+pub struct MergeOptions {
+    pub dir: PathBuf,
+    pub page_size: usize,
+    pub bloom_bits_per_key: usize,
+    pub fsync: bool,
+}
+
+enum Stage {
+    /// Entries are left. The writer is there once an entry is.
+    Entries(Box<Merge<RunStream>>, Option<RunWriter>),
+    /// The bloom filter is being filled.
+    Bloom(RunWriter),
+    /// The run is written, or there was nothing to write.
+    Written(Option<Run>),
+    /// An error ended it.
+    Failed,
+}
+
+impl OngoingMerge {
+    pub fn start(
+        plan: MergePlan,
+        runs: &HashMap<u64, Arc<Run>>,
+        new_id: u64,
+        options: MergeOptions,
+    ) -> Result<Self> {
+        let inputs = plan
+            .consumed
+            .iter()
+            .map(|&id| run_of(runs, id))
+            .collect::<Result<Vec<_>>>()?;
+        // Duplicate keys and dropped tombstones only make it fewer.
+        let at_most = inputs.iter().map(|run| run.entry_count).sum();
+        let streams = inputs
+            .iter()
+            .map(|run| run.stream())
+            .collect::<Result<Vec<_>>>()?;
+        let merge = Merge::new(streams, plan.drop_tombstones)?;
+        Ok(OngoingMerge {
+            new_id,
+            input_entries: at_most,
+            input_pages: inputs.iter().map(|run| run.page_count).sum(),
+            took: Duration::ZERO,
+            stage: Stage::Entries(Box::new(merge), None),
+            at_most,
+            options,
+            plan,
+        })
     }
 
-    // Collect run IDs to merge from the source level
-    let source_run_ids: Vec<u64> = levels[level_idx].run_ids.clone();
+    /// Whether the run is written. It is not synced yet.
+    pub fn is_written(&self) -> bool {
+        matches!(self.stage, Stage::Written(_))
+    }
 
-    // Check if target level has runs to include (levelling on last level)
-    let is_last_level = target_level == levels.len() - 1
-        || (target_level + 1 < levels.len()
-            && levels[target_level + 1..].iter().all(|l| l.is_empty()));
-    let mut include_target = is_last_level && !levels[target_level].is_empty();
-    if include_target {
-        // Levelling into the last level rewrites its whole run. Do that only
-        // once the incoming data is at least 1/T of it; until then the base
-        // moves one level down and the merge lands as a tiered run above it.
-        // Without this the tree never grows past two levels, and the base is
-        // rewritten every T flushes: each store snapshot (a flush) then pins
-        // a base generation of its own.
-        let entries = |ids: &[u64]| -> Result<usize> {
-            ids.iter().map(|&id| Ok(run_of(id)?.entry_count)).sum()
-        };
-        let incoming = entries(&levels[level_idx].run_ids)?;
-        let base = entries(&levels[target_level].run_ids)?;
-        if base > incoming.saturating_mul(params_size_ratio) {
-            levels.insert(target_level, Level::new(target_level));
-            for (i, level) in levels.iter_mut().enumerate() {
-                level.number = i;
-            }
-            include_target = false;
+    /// The written run, `None` when no entry was left.
+    pub fn into_run(self) -> Option<Run> {
+        match self.stage {
+            Stage::Written(run) => run,
+            _ => None,
         }
     }
-    let target_run_ids: Vec<u64> = if include_target {
-        levels[target_level].run_ids.clone()
-    } else {
-        Vec::new()
-    };
 
-    // Oldest first: the target level's runs, then the source level's.
-    let consumed_ids: Vec<u64> = target_run_ids
-        .iter()
-        .chain(&source_run_ids)
-        .copied()
-        .collect();
-    let inputs = consumed_ids
-        .iter()
-        .map(|&id| run_of(id))
-        .collect::<Result<Vec<_>>>()?;
-    // Duplicate keys and dropped tombstones only make it fewer.
-    let at_most = inputs.iter().map(|run| run.entry_count).sum();
-
-    let drop_tombstones = nothing_older_remains(&levels, level_idx, &consumed_ids);
-
-    let streams = inputs
-        .iter()
-        .map(|run| run.stream())
-        .collect::<Result<Vec<_>>>()?;
-    let mut merged = Merge::new(streams, drop_tombstones)?;
-
-    // Write the merged run, if there is anything to write.
-    let new_run = match merged.next() {
-        None => None,
-        first => Some(Run::write_streaming(
-            active_dir,
-            new_id,
-            first.into_iter().chain(merged),
-            at_most,
-            page_size,
-            bloom_bits_per_key,
-        )?),
-    };
-
-    // Update level structures
-    levels[level_idx].run_ids.clear();
-    for &id in &target_run_ids {
-        levels[target_level].remove_run(id);
-    }
-    if new_run.is_some() {
-        levels[target_level].add_run(new_id);
+    /// Go on until `work` is used up or the run is written. `work` is counted in
+    /// bytes of entries taken from the inputs; it is exceeded by one entry, or by
+    /// one sync of [`SYNC_EVERY`] bytes. Writing the index and the bloom filter is
+    /// not divided: about a hundredth of the run's size, with a call of its own.
+    ///
+    /// After an error this merge is over.
+    pub fn step(&mut self, work: &mut usize) -> Result<()> {
+        let had = *work;
+        while *work > 0 {
+            self.stage = match std::mem::replace(&mut self.stage, Stage::Failed) {
+                Stage::Entries(mut merge, mut writer) => {
+                    if self.merge_entries(&mut merge, &mut writer, work)? {
+                        match writer {
+                            Some(writer) => Stage::Bloom(writer),
+                            None => Stage::Written(None),
+                        }
+                    } else {
+                        Stage::Entries(merge, writer)
+                    }
+                }
+                Stage::Bloom(mut writer) => {
+                    let keys = writer.fill_bloom(work.div_ceil(BLOOM_KEY_WORK));
+                    *work = work.saturating_sub(keys * BLOOM_KEY_WORK);
+                    if keys > 0 {
+                        Stage::Bloom(writer)
+                    } else if *work < had && self.bytes_of_others() > *work {
+                        // All at once, so not on top of other work.
+                        *work = 0;
+                        Stage::Bloom(writer)
+                    } else {
+                        *work = work.saturating_sub(self.bytes_of_others());
+                        Stage::Written(Some(writer.finish()?))
+                    }
+                }
+                written @ Stage::Written(_) => {
+                    self.stage = written;
+                    return Ok(());
+                }
+                Stage::Failed => {
+                    return Err(Error::Manifest("a merge that failed goes on".to_string()))
+                }
+            };
+        }
+        Ok(())
     }
 
-    Ok(Compaction {
-        levels,
-        consumed: consumed_ids,
-        new_run,
-    })
+    /// The size of the bloom filter's file, about, and a page for the index.
+    fn bytes_of_others(&self) -> usize {
+        self.at_most * self.options.bloom_bits_per_key / 8 + self.options.page_size
+    }
+
+    /// Returns whether the last entry was taken.
+    fn merge_entries(
+        &self,
+        merge: &mut Merge<RunStream>,
+        writer: &mut Option<RunWriter>,
+        work: &mut usize,
+    ) -> Result<bool> {
+        while *work > 0 {
+            let size = match merge.take().transpose()? {
+                None => return Ok(true),
+                Some(Merged::Dropped(size)) => size,
+                Some(Merged::Kept(entry)) => {
+                    let size = Page::entry_size(&entry.0, &entry.1);
+                    if writer.is_none() {
+                        *writer = Some(RunWriter::create(
+                            &self.options.dir,
+                            self.new_id,
+                            self.at_most,
+                            self.options.page_size,
+                            self.options.bloom_bits_per_key,
+                        )?);
+                    }
+                    if let Some(writer) = writer {
+                        writer.push(entry)?;
+                        if self.options.fsync && writer.unsynced() >= SYNC_EVERY {
+                            writer.sync_written()?;
+                        }
+                    }
+                    size
+                }
+            };
+            *work = work.saturating_sub(size);
+        }
+        Ok(false)
+    }
 }
 
 /// Whether no run outside the merge is older than one inside it, so that a
 /// tombstone of the merge hides nothing any more and can be dropped.
 ///
-/// `levels` are the levels the merge finds, with a last run that moves down
-/// already in its new place, and `consumed` are the runs of `source` and of the
-/// levels below it that are merged. The levels above `source` and the memtable
-/// are newer. A snapshot is no part of this: it names runs of its own, a
-/// restore replaces all runs of the tree by them, and a read view keeps the
-/// runs it was taken with.
+/// `levels` are the levels the merge finds, and `consumed` are the runs of `source`
+/// and of the levels below it that are merged. The levels above `source` and the
+/// memtable are newer, and so is every run that is flushed before the merge ends. A
+/// snapshot is no part of this: it names runs of its own, a restore replaces all runs
+/// of the tree by them, and a read view keeps the runs it was taken with.
 ///
 /// This is `mergeTypeForLevel` of lsm-tree 1.1.1.0 (`MergeSchedule.hs`), "If
 /// there are no further levels provided, this level is the last one", whose
@@ -211,6 +351,53 @@ mod tests {
     use crate::value::Value;
     use proptest::prelude::*;
     use std::fs;
+    use std::path::Path;
+
+    struct CompactParams<'a> {
+        active_dir: &'a Path,
+        levels: &'a [Level],
+        runs: &'a HashMap<u64, Arc<Run>>,
+        new_id: u64,
+        page_size: usize,
+        bloom_bits_per_key: usize,
+        size_ratio: usize,
+        /// The work of one step.
+        work: usize,
+    }
+
+    struct Compaction {
+        levels: Vec<Level>,
+        consumed: Vec<u64>,
+        new_run: Option<Run>,
+        steps: usize,
+    }
+
+    /// A whole merge of `level_idx`, step by step.
+    fn compact_level(params: &CompactParams<'_>, level_idx: usize) -> Result<Compaction> {
+        let plan = MergePlan::new(params.levels, params.runs, level_idx, params.size_ratio)?;
+        let options = MergeOptions {
+            dir: params.active_dir.to_path_buf(),
+            page_size: params.page_size,
+            bloom_bits_per_key: params.bloom_bits_per_key,
+            fsync: false,
+        };
+        let mut merge = OngoingMerge::start(plan, params.runs, params.new_id, options)?;
+        let mut steps = 0;
+        while !merge.is_written() {
+            merge.step(&mut params.work.clone())?;
+            steps += 1;
+        }
+        let consumed = merge.plan.consumed.clone();
+        let plan = |output| merge.plan.apply(params.levels, output);
+        let (with, without) = (plan(Some(params.new_id)), plan(None));
+        let new_run = merge.into_run();
+        Ok(Compaction {
+            levels: if new_run.is_some() { with } else { without },
+            consumed,
+            new_run,
+            steps,
+        })
+    }
 
     /// Levels of runs, oldest run first; a run is its keys, each live or deleted.
     type Shape<'a> = &'a [&'a [&'a [(u8, bool)]]];
@@ -243,6 +430,7 @@ mod tests {
             page_size: 4096,
             bloom_bits_per_key: 10,
             size_ratio: 2,
+            work: 1,
         };
         let done = compact_level(&params, level_idx).unwrap();
         let entries = done.new_run.map_or(Vec::new(), |run| {
@@ -386,6 +574,7 @@ mod tests {
             page_size: 4096,
             bloom_bits_per_key: 10,
             size_ratio: 4,
+            work: usize::MAX,
         };
 
         let done = compact_level(&params, 0).unwrap();
@@ -421,7 +610,8 @@ mod tests {
     proptest! {
         /// The run of a compaction is, byte for byte in all its files, the one
         /// that comes of reading the inputs whole, merging them in memory with
-        /// `merge_entries` and writing the result, as compactions did before.
+        /// `merge_entries` and writing the result, as compactions did before, however
+        /// many steps it is done in.
         #[test]
         fn a_streamed_merge_writes_the_files_of_a_merge_in_memory(
             source in prop::collection::vec(arb_run(), 1..5),
@@ -429,6 +619,7 @@ mod tests {
             // A run below the target, which then is not the last level: it is
             // not merged and the tombstones stay.
             below in any::<bool>(),
+            work in prop_oneof![1..3000usize, Just(usize::MAX)],
         ) {
             let target = target.filter(|_| !below);
             let dir = tempfile::tempdir().unwrap();
@@ -468,8 +659,12 @@ mod tests {
                 bloom_bits_per_key: bits,
                 // The target's run is always merged, however large it is.
                 size_ratio: 1000,
+                work,
             };
             let done = compact_level(&params, 0).unwrap();
+            if work == usize::MAX {
+                prop_assert_eq!(done.steps, 1);
+            }
             // A target run of any size against an empty source is moved down.
             let moved = target.as_ref().is_some_and(|t| !t.is_empty())
                 && source.iter().all(|run| run.is_empty());

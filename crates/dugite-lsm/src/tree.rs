@@ -16,7 +16,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use crate::cache::BlockCache;
-use crate::compaction::{compact_level, find_compaction_level, CompactParams, Compaction};
+use crate::compaction::{find_compaction_level, MergeOptions, MergePlan, OngoingMerge};
 use crate::config::LsmConfig;
 use crate::error::{Error, Result};
 use crate::fault::{point, Step};
@@ -146,6 +146,11 @@ pub struct LsmTree {
     levels: Vec<Level>,
     /// Next run ID to allocate.
     next_run_id: u64,
+    /// The merge that the writes are doing, a piece each. There is never more than
+    /// one. It is not on disk: a store that is opened again starts it over.
+    merge: Option<OngoingMerge>,
+    /// Work the writes owe it, see [`LsmConfig::merge_work_per_write`].
+    merge_work: usize,
     /// Block cache for SSTable pages (interior mutability for reads).
     cache: Mutex<BlockCache>,
     /// How long this tree's flushes and compactions took.
@@ -169,10 +174,37 @@ pub struct LsmTree {
     pub(crate) hold_compaction: Option<Arc<std::sync::Barrier>>,
 }
 
-/// What the compactions set off by one flush did, for the log line of a slow write.
+/// Of the work of a write: a byte written is merged at most once for each level it
+/// passes, and together with four to five times as much at the last one. With this
+/// much for each byte, and something for each write, the merges keep up with the
+/// flushes.
+const MERGE_WORK_PER_BYTE: usize = 16;
+
+/// A flush does the merge work of this many writes. A small merge ends with the flush
+/// that set it off.
+const WRITES_OF_A_FLUSH: usize = 64;
+
+/// One call does the merge work of at most this many writes. What a large batch owes
+/// beyond it is done by the calls that follow.
+const WRITES_OF_MOST_WORK: usize = 4096;
+
+/// A store with too many runs merges at most this many times as fast. The writes of one
+/// block hold the ledger back together, so the factor has to have an end.
+const MOST_HURRY: usize = 4;
+
+/// From 64 runs on (at a size ratio of 4) the next write does the merges that are due to
+/// their end, however long that takes, so that the number of runs has a limit in any case.
+/// Not the flush that makes the 64th run: that can be the save of a shutdown, which a
+/// supervisor ends with a kill if it takes too long.
+const SIZE_RATIOS_OF_MOST_RUNS: usize = 16;
+
+/// Writes save up the merge work they owe until it is that of this many writes.
+const WRITES_OF_LEAST_WORK: usize = 16;
+
+/// The compactions that one write completed, for the log line of a slow write.
 #[derive(Debug, Default)]
 struct Compacted {
-    /// How many compactions ran, one after the other.
+    /// How many, one after the other.
     count: usize,
     /// The runs they merged.
     input_runs: usize,
@@ -180,11 +212,20 @@ struct Compacted {
     input_bytes: usize,
     /// The bytes of the runs they wrote.
     output_bytes: usize,
-    /// The longest of them.
+    /// The time of the longest of them, in all the writes that did a part of it.
     longest: std::time::Duration,
 }
 
-/// Where a test simulates a process crash during `maybe_compact`.
+/// What a flush did, for the same line.
+#[derive(Debug, Default)]
+struct Flushed {
+    took: std::time::Duration,
+    entries: usize,
+    memtable_bytes: usize,
+    run_bytes: usize,
+}
+
+/// Where a test simulates a process crash during `work_on_merges`.
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CrashPoint {
@@ -243,6 +284,8 @@ impl LsmTree {
             runs,
             levels,
             next_run_id,
+            merge: None,
+            merge_work: 0,
             cache,
             timings: crate::timing::Timings::new(),
             _lock: Some(lock),
@@ -369,6 +412,8 @@ impl LsmTree {
             runs,
             levels,
             next_run_id,
+            merge: None,
+            merge_work: 0,
             cache,
             timings: crate::timing::Timings::new(),
             _lock: Some(lock),
@@ -452,6 +497,8 @@ impl LsmTree {
             runs,
             levels,
             next_run_id: metadata.next_run_id,
+            merge: None,
+            merge_work: 0,
             cache,
             timings: crate::timing::Timings::new(),
             _lock: lock,
@@ -524,12 +571,13 @@ impl LsmTree {
     /// Insert a key-value pair.
     ///
     /// A memtable that has reached the configured size is flushed to disk
-    /// first. The write is then applied to the memtable: a crash before the next
+    /// first, and a piece of the merge that is going on, if any, is done. The write
+    /// is then applied to the memtable: a crash before the next
     /// flush loses it. On an error the write has not happened.
     pub fn insert(&mut self, key: &Key, value: &Value) -> Result<()> {
         self.check_writable()?;
         check_key_len(key)?;
-        self.flush_if_full()?;
+        self.before_writes(1, key.len() + value.len())?;
         self.memtable.insert(key.clone(), value.clone());
         Ok(())
     }
@@ -542,7 +590,7 @@ impl LsmTree {
     pub fn delete(&mut self, key: &Key) -> Result<()> {
         self.check_writable()?;
         check_key_len(key)?;
-        self.flush_if_full()?;
+        self.before_writes(1, key.len())?;
         self.memtable.delete(key.clone());
         Ok(())
     }
@@ -648,6 +696,12 @@ impl LsmTree {
         let (_, mut validated) = validate_snapshot(&snapshots_dir, name, self.config.page_size)?;
         self.restoring = true;
 
+        // A merge is of runs of the old state.
+        self.merge_work = 0;
+        if let Some(id) = self.merge.take().map(|merge| merge.new_id) {
+            self.delete_run_files(id);
+        }
+
         // Discard the memtable — snapshot state is authoritative.
         self.memtable = MemTable::new();
 
@@ -734,10 +788,13 @@ impl LsmTree {
     /// is safer against any future optimisation that reorders within a batch.
     pub fn apply_batch(&mut self, inserts: &[(Key, Value)], deletes: &[Key]) -> Result<()> {
         self.check_writable()?;
+        let mut bytes = 0;
         for key in inserts.iter().map(|(key, _)| key).chain(deletes) {
             check_key_len(key)?;
+            bytes += key.len();
         }
-        self.flush_if_full()?;
+        bytes += inserts.iter().map(|(_, value)| value.len()).sum::<usize>();
+        self.before_writes(inserts.len() + deletes.len(), bytes)?;
 
         // Apply all inserts then all deletes. In the memtable (an ordered map)
         // writes are O(log N) per key; collecting them in one pass avoids
@@ -768,16 +825,49 @@ impl LsmTree {
         Ok(())
     }
 
-    /// Flush before a write when the memtable has reached its size, so that a
-    /// flush that fails refuses a write that has not been applied yet.
-    fn flush_if_full(&mut self) -> Result<()> {
-        if self.memtable.approx_bytes() >= self.config.memtable_size {
-            self.flush_memtable()?;
+    /// What `writes` writes of `bytes` bytes do before they are applied, so that a
+    /// failure refuses them: flush a memtable that has reached its size, and do
+    /// their part of the merge that is going on.
+    fn before_writes(&mut self, writes: usize, bytes: usize) -> Result<()> {
+        if self.merge.is_some()
+            || find_compaction_level(&self.levels, self.config.size_ratio).is_some()
+        {
+            // Runs pile up only when merges are lost again and again. Each start of a
+            // node replays k blocks at least, and with this factor their writes do a
+            // merge of the whole set.
+            let usual = self.config.size_ratio.saturating_mul(4);
+            let hurry = (self.runs.len().saturating_sub(usual) + 1).min(MOST_HURRY);
+            let work = writes
+                .saturating_mul(self.config.merge_work_per_write)
+                .saturating_add(bytes.saturating_mul(MERGE_WORK_PER_BYTE))
+                .saturating_mul(hurry);
+            let most_runs = self
+                .config
+                .size_ratio
+                .saturating_mul(SIZE_RATIOS_OF_MOST_RUNS);
+            self.merge_work = if self.runs.len() >= most_runs {
+                usize::MAX
+            } else {
+                self.merge_work.saturating_add(work)
+            };
         }
+        if self.memtable.approx_bytes() >= self.config.memtable_size {
+            return self.flush_memtable();
+        }
+        let least = self
+            .config
+            .merge_work_per_write
+            .saturating_mul(WRITES_OF_LEAST_WORK);
+        if self.merge_work == 0 || self.merge_work < least {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        let compacted = self.work_on_merges()?;
+        self.record_stall(started.elapsed(), None, &compacted);
         Ok(())
     }
 
-    /// Internal: flush the memtable to a new run and trigger compaction if needed.
+    /// Internal: flush the memtable to a new run, and begin or go on with a merge.
     ///
     /// The memtable is the only copy of its entries. It is emptied once the run
     /// is named by a durable manifest, so a failure leaves it as it was.
@@ -823,30 +913,55 @@ impl LsmTree {
         self.timings.flush.record(flush_took);
         crate::timing::PROCESS.flush.record(flush_took);
 
-        // Check for compaction
-        let compacted = self.maybe_compact()?;
+        let work = self
+            .config
+            .merge_work_per_write
+            .saturating_mul(WRITES_OF_A_FLUSH);
+        self.merge_work = self.merge_work.saturating_add(work);
+        let compacted = self.work_on_merges()?;
 
-        // What the write waited for in all: the flush and every compaction after it.
-        let took = started.elapsed();
+        let flushed = Flushed {
+            took: flush_took,
+            entries,
+            memtable_bytes,
+            run_bytes,
+        };
+        self.record_stall(started.elapsed(), Some(flushed), &compacted);
+        Ok(())
+    }
+
+    /// Count what one write waited for in all: a flush, if it made one, and its part
+    /// of a merge. Almost every write does a part, so one that did nothing else is
+    /// counted only if that took long.
+    fn record_stall(
+        &self,
+        took: std::time::Duration,
+        flushed: Option<Flushed>,
+        compacted: &Compacted,
+    ) {
+        if flushed.is_none() && took < crate::timing::STALL {
+            return;
+        }
         self.timings.stall.record(took);
         crate::timing::PROCESS.stall.record(took);
-        if took >= crate::timing::SLOW {
-            tracing::info!(
-                duration_ms = took.as_millis() as u64,
-                flush_ms = flush_took.as_millis() as u64,
-                flushed_entries = entries,
-                memtable_bytes,
-                flushed_run_bytes = run_bytes,
-                compactions = compacted.count,
-                compacted_runs = compacted.input_runs,
-                compacted_input_bytes = compacted.input_bytes,
-                compacted_output_bytes = compacted.output_bytes,
-                longest_compaction_ms = compacted.longest.as_millis() as u64,
-                "LSM flush and compaction took over a second; the write that set them \
-                 off waited for all of it"
-            );
+        if took < crate::timing::SLOW {
+            return;
         }
-        Ok(())
+        let flushed = flushed.unwrap_or_default();
+        tracing::info!(
+            duration_ms = took.as_millis() as u64,
+            flush_ms = flushed.took.as_millis() as u64,
+            flushed_entries = flushed.entries,
+            memtable_bytes = flushed.memtable_bytes,
+            flushed_run_bytes = flushed.run_bytes,
+            compactions_ended = compacted.count,
+            compacted_runs = compacted.input_runs,
+            compacted_input_bytes = compacted.input_bytes,
+            compacted_output_bytes = compacted.output_bytes,
+            longest_compaction_ms = compacted.longest.as_millis() as u64,
+            "LSM flush and merge work took over a second; the write that did them \
+             waited for all of it"
+        );
     }
 
     /// Delete the files of a run that no manifest names. A failure is only
@@ -858,86 +973,125 @@ impl LsmTree {
         }
     }
 
-    /// Run compaction if any level exceeds its threshold. A failure leaves the
-    /// tree at the levels of the last compaction that was completed.
-    fn maybe_compact(&mut self) -> Result<Compacted> {
+    /// Do the merge work that is owed: go on with the merge there is, and begin one
+    /// where a level has reached its number of runs.
+    ///
+    /// On an error that merge is given up, and the tree is at the levels of the last
+    /// one that was completed. The next work begins it again.
+    fn work_on_merges(&mut self) -> Result<Compacted> {
         let mut compacted = Compacted::default();
-        // Keep compacting until no level exceeds its threshold
-        while let Some(level_idx) = find_compaction_level(&self.levels, self.config.size_ratio) {
+        let owed = std::mem::take(&mut self.merge_work);
+        // Only too many runs owe this much.
+        let most = if owed == usize::MAX {
+            owed
+        } else {
+            self.config
+                .merge_work_per_write
+                .saturating_mul(WRITES_OF_MOST_WORK)
+        };
+        let mut work = owed.min(most);
+        let later = owed - work;
+        while work > 0 {
             let started = std::time::Instant::now();
-            let new_id = self.next_run_id;
-            let params = CompactParams {
-                active_dir: &self.active_dir,
-                levels: &self.levels,
-                runs: &self.runs,
-                new_id,
-                page_size: self.config.page_size,
-                bloom_bits_per_key: self.config.bloom_filter_bits_per_key,
-                size_ratio: self.config.size_ratio,
+            let mut merge = match self.merge.take() {
+                Some(merge) => merge,
+                None => match self.begin_merge()? {
+                    Some(merge) => merge,
+                    // Nothing to merge, so nothing is owed.
+                    None => return Ok(compacted),
+                },
             };
-            let Compaction {
-                levels,
-                consumed,
-                new_run,
-            } = match compact_level(&params, level_idx) {
-                Ok(done) => done,
-                Err(e) => {
-                    self.delete_run_files(new_id);
+            if !merge.is_written() {
+                if let Err(e) = merge.step(&mut work) {
+                    let id = merge.new_id;
+                    drop(merge);
+                    self.delete_run_files(id);
                     return Err(e);
                 }
-            };
-
-            #[cfg(test)]
-            if self.crash_at == Some(CrashPoint::AfterCompaction) {
-                return Err(Error::Manifest("injected crash".to_string()));
+                merge.took += started.elapsed();
+                // What is left of the work can be nothing: the rest, with its syncs,
+                // is for the next write then.
+                self.merge = Some(merge);
+                continue;
             }
-
-            // For the timing below, read before the commit drops the inputs.
-            let page_size = self.config.page_size;
-            let (input_entries, input_pages) = consumed
-                .iter()
-                .filter_map(|id| self.runs.get(id))
-                .fold((0usize, 0usize), |(entries, pages), run| {
-                    (entries + run.entry_count, pages + run.page_count)
-                });
-            let input_runs = consumed.len();
-            let (output_entries, output_pages) = new_run
-                .as_ref()
-                .map_or((0, 0), |run| (run.entry_count, run.page_count));
-
-            // Save (and fsync) the manifest that no longer names the consumed
-            // runs BEFORE deleting their files: a crash in between leaves
-            // orphan files (removed at the next open), never a manifest that
-            // names a missing run (#1301).
-            self.commit(levels, new_run, &consumed, new_id)?;
-
-            #[cfg(test)]
-            if self.crash_at == Some(CrashPoint::AfterManifest) {
-                return Err(Error::Manifest("injected crash".to_string()));
-            }
-
-            for id in consumed {
-                self.delete_run_files(id);
-            }
-
-            let took = started.elapsed();
-            self.timings.compaction.record(took);
-            crate::timing::PROCESS.compaction.record(took);
-            compacted.count += 1;
-            compacted.input_runs += input_runs;
-            compacted.input_bytes += input_pages.saturating_mul(page_size);
-            compacted.output_bytes += output_pages.saturating_mul(page_size);
-            compacted.longest = compacted.longest.max(took);
-            tracing::debug!(
-                duration_ms = took.as_millis() as u64,
-                level = level_idx,
-                input_runs,
-                input_entries,
-                output_entries,
-                "LSM compaction done"
-            );
+            self.end_merge(merge, started, &mut compacted)?;
         }
+        self.merge_work = later;
         Ok(compacted)
+    }
+
+    fn begin_merge(&mut self) -> Result<Option<OngoingMerge>> {
+        let Some(level) = find_compaction_level(&self.levels, self.config.size_ratio) else {
+            return Ok(None);
+        };
+        let plan = MergePlan::new(&self.levels, &self.runs, level, self.config.size_ratio)?;
+        let options = MergeOptions {
+            dir: self.active_dir.clone(),
+            page_size: self.config.page_size,
+            bloom_bits_per_key: self.config.bloom_filter_bits_per_key,
+            fsync: self.config.fsync,
+        };
+        let merge = OngoingMerge::start(plan, &self.runs, self.next_run_id, options)?;
+        // Flushes go on meanwhile and take the ids after it.
+        self.next_run_id += 1;
+        Ok(Some(merge))
+    }
+
+    /// Put the run of a merge that is written in the place of its inputs.
+    fn end_merge(
+        &mut self,
+        merge: OngoingMerge,
+        started: std::time::Instant,
+        compacted: &mut Compacted,
+    ) -> Result<()> {
+        #[cfg(test)]
+        if self.crash_at == Some(CrashPoint::AfterCompaction) {
+            return Err(Error::Manifest("injected crash".to_string()));
+        }
+        let (new_id, before) = (merge.new_id, merge.took);
+        let (input_entries, input_pages) = (merge.input_entries, merge.input_pages);
+        let consumed = merge.plan.consumed.clone();
+        let plan_levels = |output| merge.plan.apply(&self.levels, output);
+        let (with, without) = (plan_levels(Some(new_id)), plan_levels(None));
+        let new_run = merge.into_run();
+        let levels = if new_run.is_some() { with } else { without };
+        let (output_entries, output_pages) = new_run
+            .as_ref()
+            .map_or((0, 0), |run| (run.entry_count, run.page_count));
+
+        // Save (and fsync) the manifest that no longer names the consumed
+        // runs BEFORE deleting their files: a crash in between leaves
+        // orphan files (removed at the next open), never a manifest that
+        // names a missing run (#1301).
+        self.commit(levels, new_run, &consumed, new_id)?;
+
+        #[cfg(test)]
+        if self.crash_at == Some(CrashPoint::AfterManifest) {
+            return Err(Error::Manifest("injected crash".to_string()));
+        }
+
+        let input_runs = consumed.len();
+        for id in consumed {
+            self.delete_run_files(id);
+        }
+
+        let took = before + started.elapsed();
+        let page_size = self.config.page_size;
+        self.timings.compaction.record(took);
+        crate::timing::PROCESS.compaction.record(took);
+        compacted.count += 1;
+        compacted.input_runs += input_runs;
+        compacted.input_bytes += input_pages.saturating_mul(page_size);
+        compacted.output_bytes += output_pages.saturating_mul(page_size);
+        compacted.longest = compacted.longest.max(took);
+        tracing::debug!(
+            duration_ms = took.as_millis() as u64,
+            input_runs,
+            input_entries,
+            output_entries,
+            "LSM compaction done"
+        );
+        Ok(())
     }
 
     /// Make `levels` the state of the tree, on disk first and then in memory.
@@ -957,16 +1111,18 @@ impl LsmTree {
         consumed: &[u64],
         new_id: u64,
     ) -> Result<()> {
+        // A merge has taken its id before the flushes that went on beside it.
+        let next_run_id = self.next_run_id.max(new_id + 1);
         let staged = match &new_run {
             Some(_) if self.config.fsync => Run::sync_files(&self.active_dir, new_id),
             _ => Ok(()),
         }
-        .and_then(|()| self.stage_manifest(&levels, new_id + 1));
+        .and_then(|()| self.stage_manifest(&levels, next_run_id));
         if let Err(e) = staged {
             self.delete_run_files(new_id);
             return Err(e);
         }
-        self.next_run_id = new_id + 1;
+        self.next_run_id = next_run_id;
         self.publish_manifest()?;
 
         self.levels = levels;
@@ -2633,6 +2789,524 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum MergeOp {
+        Put(u8, u8),
+        Delete(u8),
+        Flush,
+        Save(u8),
+        Restore(u8),
+        /// A crash: the files as they are, opened by another tree.
+        Reopen,
+        /// The same, then restored from a snapshot, as a node does.
+        ReopenAt(u8),
+    }
+
+    thread_local! {
+        /// How often an operation found a merge half done: writes, flushes, saves,
+        /// restores and reopens.
+        static DURING: std::cell::Cell<[usize; 5]> = const { std::cell::Cell::new([0; 5]) };
+    }
+
+    fn merge_ops() -> impl proptest::strategy::Strategy<Value = Vec<MergeOp>> {
+        use proptest::prelude::*;
+        proptest::collection::vec(
+            prop_oneof![
+                60 => (0..120u8, any::<u8>()).prop_map(|(k, v)| MergeOp::Put(k, v)),
+                30 => (0..120u8).prop_map(MergeOp::Delete),
+                12 => Just(MergeOp::Flush),
+                4 => (0..3u8).prop_map(MergeOp::Save),
+                5 => (0..3u8).prop_map(MergeOp::Restore),
+                1 => Just(MergeOp::Reopen),
+                2 => (0..3u8).prop_map(MergeOp::ReopenAt),
+            ],
+            0..400,
+        )
+    }
+
+    fn a_tree_in_the_middle_of_merges_is_its_model(ops: Vec<MergeOp>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut at = 0;
+        let mut db = dir.path().join("0");
+        let config = || LsmConfig {
+            memtable_size: 4000,
+            ..slow_merges()
+        };
+        let mut tree = Some(LsmTree::open(&db, config()).unwrap());
+        let mut model = Contents::new();
+        let mut flushed = Contents::new();
+        let mut saved: std::collections::BTreeMap<u8, Contents> = Default::default();
+        for (at_op, op) in ops.into_iter().enumerate() {
+            let t = tree.as_mut().unwrap();
+            let mut seen = DURING.get();
+            let there = match op {
+                MergeOp::Restore(n) | MergeOp::ReopenAt(n) => saved.contains_key(&n),
+                _ => true,
+            };
+            if t.merge.is_some() && there {
+                let kind = match op {
+                    MergeOp::Put(..) | MergeOp::Delete(_) => 0,
+                    MergeOp::Flush => 1,
+                    MergeOp::Save(_) => 2,
+                    MergeOp::Restore(_) => 3,
+                    MergeOp::Reopen | MergeOp::ReopenAt(_) => 4,
+                };
+                seen[kind] += 1;
+                DURING.set(seen);
+            }
+            let name = |n: u8| format!("s{n}");
+            let flushes = t.timings().flush.read().count;
+            let before = model.clone();
+            match op {
+                MergeOp::Put(k, v) => {
+                    let value = vec![v; v as usize % 90];
+                    t.insert(&Key::from([k]), &Value::new(value.clone()))
+                        .unwrap();
+                    model.insert(vec![k], value);
+                }
+                MergeOp::Delete(k) => {
+                    t.delete(&Key::from([k])).unwrap();
+                    model.remove([k].as_slice());
+                }
+                MergeOp::Flush => t.flush().unwrap(),
+                MergeOp::Save(n) => {
+                    t.save_snapshot(&name(n), "").unwrap();
+                    saved.insert(n, model.clone());
+                }
+                MergeOp::Restore(n) => {
+                    if let Some(then) = saved.get(&n) {
+                        t.restore_from_snapshot(&name(n)).unwrap();
+                        model = then.clone();
+                        flushed = then.clone();
+                        assert!(t.merge.is_none());
+                        assert_no_stray_run(t, "restored");
+                    }
+                }
+                MergeOp::Reopen | MergeOp::ReopenAt(_) => {
+                    at += 1;
+                    let copy = dir.path().join(at.to_string());
+                    copy_dir(&db, &copy);
+                    db = copy;
+                    let reopened = match op {
+                        MergeOp::ReopenAt(n) if saved.contains_key(&n) => {
+                            flushed = saved[&n].clone();
+                            let mut reopened = LsmTree::open(&db, config()).unwrap();
+                            reopened.restore_from_snapshot(&name(n)).unwrap();
+                            reopened
+                        }
+                        _ => LsmTree::open(&db, config()).unwrap(),
+                    };
+                    assert_no_stray_run(&reopened, "reopened");
+                    model = flushed.clone();
+                    tree = Some(reopened);
+                    assert_eq!(contents(tree.as_ref().unwrap()), model);
+                    continue;
+                }
+            }
+            if t.timings().flush.read().count > flushes {
+                // A write flushes what was there before it.
+                flushed = match op {
+                    MergeOp::Put(..) | MergeOp::Delete(_) => before,
+                    _ => model.clone(),
+                };
+            }
+            if matches!(op, MergeOp::Put(..) | MergeOp::Delete(_)) && at_op % 8 != 0 {
+                continue;
+            }
+            assert_eq!(contents(t), model, "{op:?}");
+            for k in 0..120u8 {
+                let got = t.get(&Key::from([k])).unwrap().map(|v| v.as_ref().to_vec());
+                assert_eq!(got.as_ref(), model.get([k].as_slice()), "{op:?}: key {k}");
+            }
+        }
+    }
+
+    /// Writes, flushes, snapshots, restores and crashes in the middle of merges, the
+    /// whole contents compared on the way.
+    #[test]
+    fn merges_in_pieces_change_no_answer() {
+        use proptest::test_runner::{Config, TestRunner};
+        let mut runner = TestRunner::new(Config {
+            cases: 16,
+            ..Config::default()
+        });
+        runner
+            .run(&merge_ops(), |ops| {
+                a_tree_in_the_middle_of_merges_is_its_model(ops);
+                Ok(())
+            })
+            .unwrap();
+        let during = DURING.get();
+        assert!(during.iter().all(|&n| n >= 5), "during a merge: {during:?}");
+    }
+
+    /// A tree whose merges take many writes: each does the work of a byte, and 16
+    /// for each byte it writes.
+    fn slow_merges() -> LsmConfig {
+        LsmConfig {
+            page_size: 256,
+            merge_work_per_write: 1,
+            size_ratio: 2,
+            fsync: false,
+            ..quiet_config()
+        }
+    }
+
+    /// Every file system call of the writes that do a merge fails in turn. After each
+    /// failure (but for the creation of the output, which the flush does here) the
+    /// write was refused, the tree answers as before, a store opened from
+    /// the files is whole, and the merge is done in the end.
+    #[test]
+    fn a_failure_in_any_piece_of_a_merge_loses_nothing() {
+        let steps = [
+            Step::RunBloom,
+            Step::RunIndex,
+            Step::RunChecksums,
+            Step::RunSync,
+            Step::CompactionRead,
+            Step::ManifestWrite,
+            Step::ManifestRename,
+            Step::ManifestDirSync,
+        ];
+        let value = |n: u8| Value::from([n; 60]);
+        for step in steps {
+            let mut failures = 0;
+            for skip in 0.. {
+                let label = format!("{step:?} after {skip}");
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("db");
+                let config = || LsmConfig {
+                    fsync: true,
+                    ..slow_merges()
+                };
+                let mut tree = LsmTree::open(&db, config()).unwrap();
+                for run in 0..2u8 {
+                    for i in 0..40 {
+                        tree.insert(&Key::from([i, run % 2]), &value(run)).unwrap();
+                    }
+                    tree.flush().unwrap();
+                }
+                let flushed = contents(&tree);
+                let mut model = flushed.clone();
+                assert!(tree.merge.is_some(), "{label}: it is not done by the flush");
+
+                crate::fault::arm(step, skip);
+                let mut failed = false;
+                for n in 0..200u8 {
+                    match tree.insert(&Key::from([n, 9]), &value(n)) {
+                        Ok(()) => drop(model.insert(vec![n, 9], vec![n; 60])),
+                        Err(_) => {
+                            failed = true;
+                            break;
+                        }
+                    }
+                }
+                assert_eq!(crate::fault::disarm() > 0, failed, "{label}");
+                assert_eq!(contents(&tree), model, "{label}");
+                if !failed {
+                    assert_eq!(tree.levels[0].num_runs(), 0, "{label}: merged");
+                    break;
+                }
+                failures += 1;
+                let copy = dir.path().join("copy");
+                copy_dir(&db, &copy);
+                let reopened = LsmTree::open(&copy, config()).unwrap();
+                assert_eq!(contents(&reopened), flushed, "{label}: reopened");
+                assert_no_stray_run(&reopened, &label);
+
+                for n in 0..200u8 {
+                    tree.insert(&Key::from([n, 9]), &value(n)).unwrap();
+                    model.insert(vec![n, 9], vec![n; 60]);
+                }
+                assert!(tree.merge.is_none(), "{label}: merged when repeated");
+                assert_eq!(contents(&tree), model, "{label}: repeated");
+                tree.flush().unwrap();
+                drop(tree);
+                let tree = LsmTree::open(&db, config()).unwrap();
+                assert_eq!(contents(&tree), model, "{label}: reopened at the end");
+                assert_no_stray_run(&tree, &label);
+            }
+            assert!(failures >= 1, "{step:?} was never reached");
+        }
+    }
+
+    /// A merge of more than 8 MB is synced on the way. When that fails, the write is
+    /// refused, nothing is lost, and the merge is done in the end.
+    #[test]
+    fn a_failed_sync_in_the_middle_of_a_merge_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let config = || LsmConfig {
+            page_size: 4096,
+            merge_work_per_write: 100,
+            fsync: true,
+            ..slow_merges()
+        };
+        let mut tree = LsmTree::open(&db, config()).unwrap();
+        for run in 0..2u8 {
+            for i in 0..1000u16 {
+                let key = [&i.to_be_bytes()[..], &[run]].concat();
+                tree.insert(&Key::new(key), &Value::new(vec![run; 9_000]))
+                    .unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        let before = contents(&tree);
+        assert!(tree.merge.is_some());
+        let write = |tree: &mut LsmTree| tree.insert(&Key::from([9; 3]), &Value::from([1; 900]));
+
+        for after in 0..2 {
+            crate::fault::arm(Step::MergeSync, after);
+            let mut writes = 0;
+            while write(&mut tree).is_ok() {
+                writes += 1;
+                assert!(writes < 10_000, "the sync never failed");
+            }
+            assert_eq!(crate::fault::disarm(), 1);
+            assert!(tree.merge.is_none(), "it is given up");
+            let mut now = contents(&tree);
+            assert!(now.remove([9; 3].as_slice()).is_some());
+            assert!(now == before);
+            let copy = dir.path().join(after.to_string());
+            copy_dir(&db, &copy);
+            let reopened = LsmTree::open(&copy, config()).unwrap();
+            assert!(contents(&reopened) == before);
+            assert_no_stray_run(&reopened, "reopened");
+        }
+        while tree.levels[0].num_runs() > 0 {
+            write(&mut tree).unwrap();
+        }
+        let mut now = contents(&tree);
+        now.remove([9; 3].as_slice());
+        assert!(now == before);
+        assert_no_stray_run(&tree, "merged");
+    }
+
+    /// A read view that is taken in the middle of a merge answers the same when the
+    /// merge has ended and its inputs are deleted, and after the merges that follow.
+    #[test]
+    fn a_read_view_outlives_the_merge_it_was_taken_in() {
+        let dir = tempfile::tempdir().unwrap();
+        // No page comes from the cache.
+        let config = LsmConfig {
+            block_cache_size: 0,
+            ..slow_merges()
+        };
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
+        for run in 0..2u8 {
+            for i in 0..100 {
+                if run == 1 && i % 3 == 0 {
+                    tree.delete(&Key::from([i])).unwrap();
+                } else {
+                    tree.insert(&Key::from([i]), &Value::from([run; 60]))
+                        .unwrap();
+                }
+            }
+            tree.flush().unwrap();
+        }
+        assert!(tree.merge.is_some());
+        let model = contents(&tree);
+        let inputs: Vec<u64> = tree.levels[0].run_ids.clone();
+        let view = tree.read_view().unwrap();
+        let same = |when: &str| {
+            for i in 0..100u8 {
+                let got = view.get(&Key::from([i])).unwrap();
+                let want = model.get([i].as_slice());
+                assert_eq!(
+                    got.as_ref().map(|v| v.as_ref()),
+                    want.map(|v| &v[..]),
+                    "{when}"
+                );
+            }
+            let all = view.range(&Key::from([]), &Key::from([0xff; 2])).unwrap();
+            let all: Contents = all
+                .map(|(k, v)| (k.as_ref().to_vec(), v.as_ref().to_vec()))
+                .collect();
+            assert!(all == model, "{when}");
+        };
+        same("during the merge");
+        while tree.merge.is_some() {
+            tree.insert(&Key::from([1]), &Value::from([7; 9])).unwrap();
+        }
+        assert!(inputs.iter().all(|id| !tree.runs.contains_key(id)));
+        assert!(inputs
+            .iter()
+            .all(|id| !tree.active_dir.join(format!("run-{id:06}.data")).exists()));
+        same("after it");
+        for round in 0..40u8 {
+            for i in 0..20 {
+                tree.insert(&Key::from([i]), &Value::from([round; 60]))
+                    .unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        same("after more merges");
+    }
+
+    /// A batch that owes more than one call may do leaves the rest to the next calls.
+    #[test]
+    fn a_large_batch_does_the_merge_work_of_4096_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            memtable_size: 10_000_000,
+            ..slow_merges()
+        };
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
+        for run in 0..2u8 {
+            for i in 0..1000u32 {
+                let key = [&i.to_be_bytes()[..], &[run]].concat();
+                tree.insert(&Key::new(key), &Value::from([run; 91]))
+                    .unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        let least = 2 * 1000 * 96 / (WRITES_OF_MOST_WORK + 200);
+        let value = Value::from([1; 91]);
+        let batch: Vec<_> = (0..10_000u32)
+            .map(|i| (Key::from(i.to_be_bytes()), value.clone()))
+            .collect();
+        tree.apply_batch(&batch, &[]).unwrap();
+        assert!(tree.merge_work > 1_000_000, "the rest is owed");
+        let mut calls = 1;
+        while tree.levels[0].num_runs() > 0 {
+            tree.delete(&Key::from([1])).unwrap();
+            calls += 1;
+        }
+        assert!(calls >= least, "{calls} calls, at least {least}");
+    }
+
+    /// The worst case for the number of runs: a store that is closed after every few
+    /// writes, so that the merge with the large run is lost each time. With 64 runs the
+    /// next write does it to the end, and not the save before the store is closed.
+    #[test]
+    fn runs_have_a_limit_when_every_large_merge_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || LsmConfig {
+            size_ratio: 4,
+            merge_work_per_write: 100,
+            ..slow_merges()
+        };
+        let mut tree = LsmTree::open(dir.path(), config()).unwrap();
+        for i in 0..20_000u32 {
+            tree.memtable
+                .insert(Key::from(i.to_be_bytes()), Value::from([1; 93]));
+        }
+        tree.flush().unwrap();
+        let (mut most, mut ended) = (0, 0);
+        for stop in 0..300u32 {
+            let runs = tree.runs.len();
+            for i in 0..4 {
+                tree.insert(
+                    &Key::from((stop * 4 + i).to_be_bytes()),
+                    &Value::from([2; 20]),
+                )
+                .unwrap();
+            }
+            if runs >= 64 {
+                assert!(tree.runs.len() < 8, "{} runs", tree.runs.len());
+                ended += 1;
+            }
+            if tree.runs.len() < 62 {
+                tree.flush().unwrap();
+            } else {
+                tree.save_snapshot("stop", "stop").unwrap();
+            }
+            drop(tree);
+            tree = LsmTree::open(dir.path(), config()).unwrap();
+            most = most.max(tree.runs.len());
+        }
+        // As many as that only if the large merge is lost each time, and if no save does it.
+        assert_eq!(most, 64);
+        assert!(ended >= 1, "no merge done to the end");
+    }
+
+    /// A write does its piece of a merge and no more, so that a merge takes as many
+    /// writes as its size asks for.
+    #[test]
+    fn no_write_does_more_than_its_piece_of_a_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            merge_work_per_write: 500,
+            ..slow_merges()
+        };
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
+        for run in 0..2u32 {
+            for i in 0..2000u32 {
+                tree.memtable
+                    .insert(Key::from((i * 2 + run).to_be_bytes()), Value::from([1; 93]));
+            }
+            tree.flush().unwrap();
+        }
+        // 4,000 entries of 104 bytes; the flush did 64 writes' work.
+        let left = 4000 * 104 - 64 * 500;
+        let each = 500 + 5 * 16;
+        let mut writes = 0;
+        while tree.levels[0].num_runs() > 0 {
+            tree.insert(&Key::from([9; 4]), &Value::from([1])).unwrap();
+            writes += 1;
+        }
+        let least = left / each;
+        // The rest are the keys of the filter, at 64 bytes, and its files.
+        let most = (left + 4000 * 64 + 20_000) / each + 3 * WRITES_OF_LEAST_WORK;
+        assert!(
+            (least..most).contains(&writes),
+            "{least} <= {writes} < {most}"
+        );
+    }
+
+    /// The merges keep up with the flushes, be the values of no size or large: the
+    /// flush that fills level 0 again finds the merge before it done.
+    #[test]
+    fn merges_keep_up_with_flushes() {
+        for (size, count, memtable_size) in [
+            (0, 60_000u32, 6_000),
+            (200, 15_000, 80_000),
+            (12_000, 1_500, 400_000),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = LsmConfig {
+                memtable_size,
+                fsync: false,
+                page_size: 4096,
+                ..quiet_config()
+            };
+            let mut tree = LsmTree::open(dir.path(), config).unwrap();
+            let (mut most, mut at_work) = (0, 0);
+            let value = Value::new(vec![7; size]);
+            for n in 0..count {
+                let key = n.wrapping_mul(0x9e37_79b1).to_be_bytes();
+                tree.insert(&Key::from(key), &value).unwrap();
+                most = most.max(tree.runs.len());
+                at_work += usize::from(tree.merge.is_some());
+            }
+            let flushes = tree.timings().flush.read().count;
+            assert!(flushes > 20, "values of {size}: {flushes} flushes");
+            assert!(
+                at_work > 0,
+                "values of {size}: no merge took several writes"
+            );
+            assert!(tree.levels[0].num_runs() <= 5);
+            assert!(most <= 14, "values of {size}: {most} runs");
+        }
+    }
+
+    /// A write that did a part of a merge is a stall only if it took long, one that
+    /// flushed always is.
+    #[test]
+    fn a_short_part_of_a_merge_is_no_stall() {
+        use crate::timing::STALL;
+        let dir = tempfile::tempdir().unwrap();
+        let tree = LsmTree::open(dir.path(), quiet_config()).unwrap();
+        let count = || tree.timings().stall.read().count;
+        let short = STALL - std::time::Duration::from_millis(1);
+        tree.record_stall(short, None, &Compacted::default());
+        assert_eq!(count(), 0);
+        tree.record_stall(STALL, None, &Compacted::default());
+        assert_eq!(count(), 1);
+        tree.record_stall(short, Some(Flushed::default()), &Compacted::default());
+        assert_eq!(count(), 2);
+    }
+
     /// Each completed flush and each completed compaction is counted once, with
     /// its duration, on the tree and for the process; an empty flush is none.
     /// With a size ratio of 4 the fourth flush sets off the first compaction.
@@ -4076,6 +4750,7 @@ mod stress_tests {
             bloom_filter_bits_per_key: 10,
             size_ratio: 4,
             page_size: 4096,
+            merge_work_per_write: 4 * 1024,
             fsync: false,
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -4281,6 +4956,7 @@ mod mainnet_scale_tests {
             size_ratio: 4,
             page_size: 65536,
             fsync: true,
+            ..LsmConfig::default()
         }
     }
 
@@ -4596,6 +5272,12 @@ mod levelling_tests {
     #[test]
     fn small_flushes_over_a_large_base_rewrite_it_rarely() {
         let dir = tempfile::tempdir().unwrap();
+        // Which runs are merged is asked here, not how fast. Flushes as small as these
+        // would come several to a merge, so each does its merges to the end.
+        let config = || LsmConfig {
+            merge_work_per_write: usize::MAX,
+            ..config()
+        };
         let mut tree = LsmTree::open(dir.path(), config()).unwrap();
         let mut model: BTreeMap<u64, u64> = BTreeMap::new();
         let base_size = 20_000u64;

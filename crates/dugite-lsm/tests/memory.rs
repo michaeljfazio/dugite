@@ -84,6 +84,8 @@ fn compacted(entries: u32) -> (tempfile::TempDir, LsmTree, usize) {
 fn config() -> LsmConfig {
     LsmConfig {
         fsync: false,
+        // The flush that sets a compaction off does all of it.
+        merge_work_per_write: usize::MAX,
         ..LsmConfig::default()
     }
 }

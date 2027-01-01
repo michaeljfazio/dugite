@@ -83,6 +83,14 @@ impl SsTableReader {
     pub fn pages(&self) -> Result<Pages<'_>> {
         Ok(Pages {
             reader: self,
+            at: self.start()?,
+        })
+    }
+
+    /// Before the first page of the file: for a reader of the pages that cannot
+    /// borrow this.
+    pub fn start(&self) -> Result<PagePosition> {
+        Ok(PagePosition {
             file_len: self.file.metadata()?.len(),
             offset: 0,
             crc: None,
@@ -93,7 +101,7 @@ impl SsTableReader {
     /// included, once the last page is read ([`Pages::file_crc`]).
     pub fn pages_with_crc(&self) -> Result<Pages<'_>> {
         let mut pages = self.pages()?;
-        pages.crc = Some(crc32fast::Hasher::new());
+        pages.at.crc = Some(crc32fast::Hasher::new());
         Ok(pages)
     }
 
@@ -111,6 +119,18 @@ impl SsTableReader {
 /// See [`SsTableReader::pages`].
 pub struct Pages<'a> {
     reader: &'a SsTableReader,
+    at: PagePosition,
+}
+
+impl Pages<'_> {
+    /// The CRC32 of the file. Only right after the last page.
+    pub fn file_crc(self) -> u32 {
+        self.at.crc.map_or(0, crc32fast::Hasher::finalize)
+    }
+}
+
+/// How far the pages of a file have been read.
+pub struct PagePosition {
     file_len: u64,
     /// Where the next page starts.
     offset: u64,
@@ -118,31 +138,27 @@ pub struct Pages<'a> {
     crc: Option<crc32fast::Hasher>,
 }
 
-impl Pages<'_> {
-    /// The CRC32 of the file. Only right after the last page.
-    pub fn file_crc(self) -> u32 {
-        self.crc.map_or(0, crc32fast::Hasher::finalize)
-    }
-
+impl PagePosition {
     /// Add the bytes from `from` to `to`, which hold no entries, to the CRC.
-    fn add_padding(&mut self, mut from: u64, to: u64) -> Result<()> {
+    fn add_padding(&mut self, reader: &SsTableReader, mut from: u64, to: u64) -> Result<()> {
         let Some(crc) = self.crc.as_mut() else {
             return Ok(());
         };
-        let mut buf = vec![0u8; self.reader.page_size];
+        let mut buf = vec![0u8; reader.page_size];
         while from < to {
             let n = (to - from).min(buf.len() as u64) as usize;
-            read_exact_at(&self.reader.file, &mut buf[..n], from)?;
+            read_exact_at(&reader.file, &mut buf[..n], from)?;
             crc.update(&buf[..n]);
             from += n as u64;
         }
         Ok(())
     }
 
-    fn read_next(&mut self) -> Result<Option<Page>> {
+    /// Read the next page of `reader`, which is the one this is a position of.
+    pub fn read_next(&mut self, reader: &SsTableReader) -> Result<Option<Page>> {
         let SsTableReader {
             file, page_size, ..
-        } = self.reader;
+        } = reader;
         if self.offset >= self.file_len {
             return Ok(None);
         }
@@ -177,7 +193,7 @@ impl Pages<'_> {
         self.offset += (actual_size.div_ceil(*page_size) * page_size) as u64;
         if let Some(crc) = self.crc.as_mut() {
             crc.update(&buf);
-            self.add_padding(read_to, self.offset.min(self.file_len))?;
+            self.add_padding(reader, read_to, self.offset.min(self.file_len))?;
         }
         Ok(Some(page))
     }
@@ -187,7 +203,7 @@ impl Iterator for Pages<'_> {
     type Item = Result<Page>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.read_next().transpose()
+        self.at.read_next(self.reader).transpose()
     }
 }
 
