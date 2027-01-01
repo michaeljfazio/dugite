@@ -380,16 +380,14 @@ async fn an_output_of_a_pooled_tx_counts_as_an_unspent_input() {
     assert!(
         !failures
             .iter()
-            .any(|e| matches!(e, E::ConwayMempoolFailure { .. })),
+            .any(|e| matches!(e, E::ConwayMempoolFailure { .. } | E::AllInputsAreSpent)),
         "{failures:?}"
     );
 
     mempool.remove_tx_with_reason(&parent, dugite_mempool::MempoolRemoveReason::Evicted);
     for bytes in [&child, &half] {
         match validator.validate_tx(conway(), bytes) {
-            Err(E::ConwayMempoolFailure { text }) => {
-                assert_eq!(text, dugite_tx_admission::ALL_INPUTS_SPENT_TEXT)
-            }
+            Err(E::AllInputsAreSpent) => {}
             other => panic!("expected all inputs spent, got {other:?}"),
         }
     }
@@ -640,11 +638,9 @@ fn failures(e: dugite_network::TxValidationError) -> Vec<dugite_network::TxValid
     }
 }
 
-/// `ConwayMempoolFailure`, alone, with the text written out.
+/// The MEMPOOL rule's first failure, alone.
 fn all_inputs_are_spent() -> Vec<dugite_network::TxValidationError> {
-    vec![dugite_network::TxValidationError::ConwayMempoolFailure {
-        text: "All inputs are spent. Transaction has probably already been included".into(),
-    }]
+    vec![dugite_network::TxValidationError::AllInputsAreSpent]
 }
 
 /// A tx over two inputs of 5 ada: 9.75 ada out and 0.25 ada fee, or `more` of the fee.
@@ -766,7 +762,7 @@ async fn before_conway_the_inputs_a_pooled_tx_spent_are_named() {
     assert_eq!(named, [vec![a.to_string(), b.to_string()]], "{all:?}");
     assert!(
         !all.iter()
-            .any(|e| matches!(e, E::ConwayMempoolFailure { .. })),
+            .any(|e| matches!(e, E::ConwayMempoolFailure { .. } | E::AllInputsAreSpent)),
         "{all:?}"
     );
 }

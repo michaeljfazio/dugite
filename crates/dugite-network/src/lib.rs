@@ -306,9 +306,10 @@ pub fn tx_too_slow_text(elapsed: std::time::Duration, tx_id: &[u8; 32], era_inde
     )
 }
 
-/// The HFC era index of Conway: the one era whose ledger can carry a rejection of the mempool's
-/// own (`mkEraMkMempoolApplyTxError`, `Shelley/Eras.hs` L219-220; `Nothing` for every earlier
-/// era, L184-212, and for Dijkstra, L230).
+/// The HFC era index of Conway: the first era whose ledger can carry a rejection of the mempool's
+/// own (`mkEraMkMempoolApplyTxError` of ouroboros-consensus-cardano 12.0.1, `Shelley/Eras.hs`
+/// L309-310: `ConwayMempoolFailure`, and L323-324: Dijkstra's `MempoolFailure`; `Nothing` for every
+/// earlier era).
 pub const CONWAY_ERA_INDEX: u16 = 6;
 
 /// What one timed judgement of a tx took, and whose tx it was.
@@ -549,9 +550,10 @@ fn timeout_outcome<V: TxValidator + ?Sized>(
     if !hard_exceeded && !soft_exceeded {
         return TimeoutOutcome::InTime;
     }
-    // Only a Conway ledger can phrase the soft rejection.
+    // A ledger before Conway cannot phrase the soft rejection.
     let soft_error = || {
-        (validator.ledger_era_id() == Some(CONWAY_ERA_INDEX)).then(|| {
+        let era = validator.ledger_era_id();
+        era.is_some_and(|era| era >= CONWAY_ERA_INDEX).then(|| {
             TxValidationError::ConwayMempoolFailure {
                 text: tx_too_slow_text(timing.elapsed, &timing.tx_id, tx_era),
             }
@@ -989,6 +991,11 @@ pub struct JudgedCapacity {
 /// (L267-297, `mkMempoolApplyTxError`); that carrier, LEDGER tag 7, is the one Haskell itself
 /// uses for a mempool-level refusal.
 pub const MEMPOOL_FULL_TEXT: &str = "MempoolFull: the transaction does not fit in the mempool";
+
+/// Conway's text for [`TxValidationError::AllInputsAreSpent`] (cardano-ledger 12.0.1
+/// `Conway/Rules/Mempool.hs`).
+pub const ALL_INPUTS_SPENT_TEXT: &str =
+    "All inputs are spent. Transaction has probably already been included";
 
 /// Transaction validation errors returned to N2C/N2N clients.
 ///
@@ -2036,10 +2043,16 @@ pub enum TxValidationError {
 
     /// `ConwayMempoolFailure Text` (LEDGER tag 7) with Haskell's OWN text: a
     /// mempool-only refusal (`Conway/Rules/Mempool.hs`), as opposed to the generic
-    /// fallback dugite sends for a failure it could not type.
+    /// fallback dugite sends for a failure it could not type. In Dijkstra it is `MempoolFailure
+    /// Text` (MEMPOOL tag 2), which only the mempool's soft timeout raises.
     ConwayMempoolFailure {
         text: String,
     },
+
+    /// No spending input of the tx is in the UTxO: Dijkstra's `AllInputsAreSpent` (MEMPOOL tag 3),
+    /// without a field. Conway has no constructor for it and sends a `ConwayMempoolFailure` with
+    /// [`ALL_INPUTS_SPENT_TEXT`].
+    AllInputsAreSpent,
 
     /// Multiple validation errors collected.
     Multiple(Vec<TxValidationError>),

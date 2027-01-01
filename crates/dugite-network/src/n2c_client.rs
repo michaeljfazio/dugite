@@ -1742,9 +1742,13 @@ pub(crate) fn decode_reject_reason(decoder: &mut minicbor::Decoder<'_>) -> Optio
         ));
     }
     let _ = decoder.array().ok()?;
-    let _era_idx = decoder.u8().ok()?;
+    let era_idx = decoder.u8().ok()?;
     let reasons = read_list_entries(decoder, |decoder| {
-        let reason = decode_conway_pred_failure(decoder);
+        let reason = if era_idx > crate::CONWAY_ERA_INDEX as u8 {
+            decode_dijkstra_mempool_failure(decoder)
+        } else {
+            decode_conway_pred_failure(decoder)
+        };
         Some(reason.unwrap_or_else(|| "(undecodable error)".to_string()))
     })?;
     if reasons.is_empty() {
@@ -1810,6 +1814,20 @@ fn read_list_entries<'b>(
         out.push(text.unwrap_or_else(|| "?".to_string()));
     }
     Some(out)
+}
+
+/// `DijkstraMempoolPredFailure` (cardano-ledger 12.0.1 `Dijkstra/Rules/Mempool.hs`).
+fn decode_dijkstra_mempool_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
+    let start = decoder.position();
+    decoder.array().ok()?;
+    match decoder.u8().ok()? {
+        2 => Some(decoder.str().ok()?.to_string()),
+        3 => Some(crate::ALL_INPUTS_SPENT_TEXT.to_string()),
+        _ => {
+            decoder.set_position(start);
+            decode_conway_pred_failure(decoder)
+        }
+    }
 }
 
 /// Decode a single `ConwayLedgerPredFailure` from the CBOR stream.
@@ -2432,6 +2450,20 @@ mod tests {
 
     fn shown(bytes: &[u8]) -> Option<String> {
         decode_reject_reason(&mut minicbor::Decoder::new(bytes))
+    }
+
+    /// The two failures that are MEMPOOL's own in Dijkstra: the first as cardano-node 12.0.1 sent
+    /// it, the second `Sum MempoolFailure 2 !> To text` (`Dijkstra/Rules/Mempool.hs`).
+    #[test]
+    fn a_rejection_of_dijkstras_mempool_rule_is_shown() {
+        assert_eq!(
+            shown(&[0x81, 0x82, 0x07, 0x81, 0x81, 0x03]).unwrap(),
+            "All inputs are spent. Transaction has probably already been included"
+        );
+        assert_eq!(
+            shown(&[0x81, 0x82, 0x07, 0x81, 0x82, 0x02, 0x62, b'n', b'o']).unwrap(),
+            "no"
+        );
     }
 
     /// Every refusal with a list or a set names all of its entries, however many there are.

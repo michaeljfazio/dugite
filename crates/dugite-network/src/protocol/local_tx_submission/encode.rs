@@ -1727,6 +1727,9 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::ConwayMempoolFailure { text } => {
             encode_mempool_fallback(enc, text);
         }
+        TxValidationError::AllInputsAreSpent => {
+            encode_mempool_fallback(enc, crate::ALL_INPUTS_SPENT_TEXT);
+        }
 
         // ── Fallback for all unmapped variants ──
         // ConwayMempoolFailure (Ledger tag 7): [7, "descriptive text"]
@@ -2349,10 +2352,16 @@ fn encode_pool_failure(
 }
 
 /// A failure whose content Dijkstra has in another form, with nothing written and `false` if `err`
-/// is not one: those of its POOL rule and those of a script context.
+/// is not one: that of spent inputs, those of its POOL rule and those of a script context.
 fn encode_dijkstra_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxValidationError) -> bool {
     use crate::ContextTranslationError as C;
     let context = match err {
+        // MEMPOOL's own, so without the level of `LedgerFailure` (`Dijkstra/Rules/Mempool.hs`).
+        TxValidationError::AllInputsAreSpent => {
+            enc.array(1).expect("infallible");
+            enc.u8(3).expect("infallible");
+            return true;
+        }
         TxValidationError::BadTranslation { error } => error.clone(),
         TxValidationError::ByronTxOutInContext { source } => C::ByronTxOutInContext(source.clone()),
         TxValidationError::ReferenceInputsNotDisjointFromInputs { inputs } => {
@@ -3416,6 +3425,24 @@ mod tests {
         };
         let reply = encode_apply_tx_err(&err, DIJKSTRA_ERA_ID);
         assert!(hex::encode(&reply).starts_with("818207818202"), "{reply:?}");
+    }
+
+    /// What cardano-node 12.0.1 answers in Dijkstra to a transaction whose inputs are all spent,
+    /// after the tag of `MsgRejectTx`; and Conway's answer, which has the text.
+    #[test]
+    fn the_refusal_of_spent_inputs_has_the_form_of_its_era() {
+        let reply = |era| {
+            hex::encode(encode_apply_tx_err(
+                &TxValidationError::AllInputsAreSpent,
+                era,
+            ))
+        };
+        assert_eq!(reply(DIJKSTRA_ERA_ID), "818207818103");
+        let text = "All inputs are spent. Transaction has probably already been included";
+        assert_eq!(
+            reply(CONWAY_ERA_ID),
+            format!("8182068182077844{}", hex::encode(text))
+        );
     }
 
     /// `InvalidMetadata` carries NO payload upstream — `Sum InvalidMetadata 8`
