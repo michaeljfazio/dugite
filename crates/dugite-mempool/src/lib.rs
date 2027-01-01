@@ -2190,6 +2190,11 @@ impl Mempool {
     ///
     /// What does not fit the block goes into the endorser block, if it has one.
     ///
+    /// `accept` also decides about the txs that need an output of one it refused. Until the pool
+    /// is synced with a block it has the txs of that block, and with them refused the output can
+    /// be on the chain all the same (`computeSnapshot`, `Mempool/Impl/Common.hs` L532-551, asks
+    /// nothing but the ledger state).
+    ///
     /// No candidate is judged once `is_over`: the block takes what was accepted by then.
     pub fn choose_for_block(
         &self,
@@ -2211,15 +2216,6 @@ impl Mempool {
         };
         let mut filling = capacity::Filling::new(block, endorser_block);
         let mut seen = std::collections::HashSet::new();
-        // Txs left out below (refused by `accept`, e.g. TTL expired at the
-        // forge slot). A tx needing one of their outputs as a spending,
-        // collateral or reference input ([`Transaction::all_inputs`]) is left out too:
-        // that input does not exist without its parent. Haskell's forge
-        // snapshot reapplies the pool at the forge
-        // slot in order (`computeSnapshot`, `Mempool/Impl/Common.hs` L532-551),
-        // which drops such a descendant the same way.
-        let mut left_out: HashSet<TransactionHash> = HashSet::new();
-
         // Take FIFO prefix (oldest first) that fits within block capacity.
         // Skip tombstoned entries. A live hash is listed once (re-admission moves it to the
         // end); the `seen` set guards against a ghost entry left by a removal racing the
@@ -2237,16 +2233,7 @@ impl Mempool {
             // Clone the entry out so the map shard is not held across `accept`.
             let entry = self.txs.get(tx_hash).map(|e| e.clone());
             if let Some(entry) = entry {
-                if entry
-                    .tx
-                    .all_inputs()
-                    .any(|i| left_out.contains(&i.transaction_id))
-                {
-                    left_out.extend(output_ids(&entry.tx));
-                    continue;
-                }
                 let Some(ref_scripts_bytes) = accept(&entry.tx) else {
-                    left_out.extend(output_ids(&entry.tx));
                     continue;
                 };
                 let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&entry.tx);
@@ -2266,7 +2253,8 @@ impl Mempool {
         filling.chosen
     }
 
-    /// The block of [`Self::choose_for_block`] alone, with its limits one by one.
+    /// The block of [`Self::choose_for_block`] alone, with its limits one by one. `accept` does
+    /// not judge the inputs here: a tx that needs an output of one left out is left out too.
     #[allow(clippy::too_many_arguments)]
     pub fn get_txs_for_block_filtered(
         &self,
@@ -2276,8 +2264,18 @@ impl Mempool {
         max_block_ex_steps: u64,
         max_block_ref_scripts: u64,
         is_over: &dyn Fn() -> bool,
-        accept: impl FnMut(&Arc<Transaction>) -> Option<u64>,
+        mut accept: impl FnMut(&Arc<Transaction>) -> Option<u64>,
     ) -> Vec<Transaction> {
+        let mut left_out: HashSet<TransactionHash> = HashSet::new();
+        let accept = |tx: &Arc<Transaction>| {
+            let mut inputs = tx.all_inputs();
+            let has_inputs = !inputs.any(|i| left_out.contains(&i.transaction_id));
+            let accepted = if has_inputs { accept(tx) } else { None };
+            if accepted.is_none() {
+                left_out.extend(output_ids(tx));
+            }
+            accepted
+        };
         let block = TxMeasure {
             bytes: max_size as u64,
             ex_mem: max_block_ex_mem,

@@ -2700,6 +2700,22 @@ pub(super) mod tests {
         assert_eq!(got, vec![other_h], "neither the parent nor {child_h:?}");
     }
 
+    /// Until the pool is synced with a block it has the transactions of that block. One of them no
+    /// longer applies, but the one that spends its output does.
+    #[test]
+    fn a_child_of_a_tx_on_the_chain_is_not_left_out() {
+        let mut ls = ledger();
+        let parent = tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000);
+        let child = tx(0x03, outpoint(0x01, 0), 9_400_000, 600_000);
+        let child_h = child.hash;
+        ls.utxo.utxo_set.remove(&outpoint(0xA1, 0)).expect("funded");
+        let made = parent.body.outputs[0].clone();
+        ls.utxo.utxo_set.insert(outpoint(0x01, 0), made);
+        let pool = pool(vec![parent, child]);
+        let got = snapshot(&pool, &ls, ls.first_slot_of_epoch(4) + 10);
+        assert_eq!(got, vec![child_h]);
+    }
+
     /// The snapshot at the forging slot of a pool holding a parent whose TTL expired at that
     /// slot, then a tx that spends an on-chain output and uses an output of the parent in the
     /// way `wire` sets up.
