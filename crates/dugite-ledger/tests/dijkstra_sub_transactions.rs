@@ -207,18 +207,22 @@ fn sub_transactions_spend_and_create_under_their_own_ids() {
 }
 
 #[test]
-fn no_level_sees_what_another_level_creates() {
+fn no_level_can_use_what_another_level_creates() {
     let created = TransactionInput {
         transaction_id: Hash32::from_bytes([0xE0; 32]),
         index: 0,
     };
     let spent = |sub: &mut SubTransaction| sub.inputs.push(created.clone());
     let read = |sub: &mut SubTransaction| sub.reference_inputs.push(created.clone());
-    refused_in_sub("a sub spends it", "BadInputsUTxO", |w| {
+    // It is in the UTxO that SUBUTXO asks (`Dijkstra/Rules/SubUtxo.hs` L247-248), and not in the
+    // original one that UTXO asks for the inputs of every level (`Rules/Utxo.hs` L369-375).
+    let after = refused("a sub spends it", "BadInputsUTxO", |w| {
         w.sub(&[], nothing);
         w.sub(&[], spent);
     });
-    refused_in_sub("a sub reads it", "BadInputsUTxO", |w| {
+    let error = after.mempool().unwrap_err();
+    assert!(!error.contains("in sub-transaction"), "{error}");
+    refused("a sub reads it", "BadInputsUTxO", |w| {
         w.sub(&[], nothing);
         w.sub(&[], read);
     });
@@ -329,6 +333,19 @@ fn the_top_level_names_bad_inputs_twice() {
         w.sub(&[], |sub| sub.inputs.push(other.clone()));
     });
     assert_eq!(all, [named(&[&gone, &other])]);
+    // What a sub-transaction only reads is asked for there alone: SUBUTXO has no such check
+    // (`Dijkstra/Rules/SubUtxo.hs` L247-248), whatever the tag says.
+    for valid in [true, false] {
+        let read = refused("a sub reads what is not there", "BadInputsUTxO", |w| {
+            w.sub(&[], |sub| sub.reference_inputs.push(gone.clone()));
+            if !valid {
+                w.phase_2_invalid();
+            }
+        });
+        let error = read.mempool().unwrap_err();
+        assert!(error.contains(&named(&[&gone])), "{error}");
+        assert!(!error.contains("in sub-transaction"), "{error}");
+    }
 }
 
 /// `SubUtxoSpec`, "spending a collateral input in a sub-tx in a phase-2 invalid transaction".
@@ -342,7 +359,7 @@ fn accepted_spends_the_collateral_of_a_sub() {
 #[test]
 fn the_rules_for_one_body_hold_for_each() {
     type Edit = fn(&mut SubTransaction);
-    let cases: [(&str, &str, Edit); 12] = [
+    let cases: [(&str, &str, Edit); 11] = [
         ("starts later", "not yet valid", |s| {
             s.validity_interval_start = Some(SlotNo(2))
         }),
@@ -350,9 +367,6 @@ fn the_rules_for_one_body_hold_for_each() {
         ("spends nothing", "No inputs", |s| s.inputs.clear()),
         ("spends what is not there", "BadInputsUTxO", |s| {
             s.inputs.push(txin(0x99))
-        }),
-        ("reads what is not there", "BadInputsUTxO", |s| {
-            s.reference_inputs.push(txin(0x99))
         }),
         ("creates too little", "Output too small", |s| {
             s.outputs.push(output(key_cred(PAYER), 1))

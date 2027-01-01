@@ -2194,9 +2194,10 @@ pub enum ValidationError {
         /// Whether the tokens balance.
         tokens_agree: bool,
     },
-    /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0): `inputs` of a sub-transaction that one before
-    /// it has spent (cardano-ledger 12.0.1 `Dijkstra/Rules/SubUtxo.hs`, `validateBadInputsUTxO`).
-    #[error("SubBadInputsUTxO {{{}}} (spent by a sub-transaction before)", .inputs.join(", "))]
+    /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0): `inputs` a sub-transaction spends that are not
+    /// in the UTxO those before it leave (cardano-ledger 12.0.1 `Dijkstra/Rules/SubUtxo.hs`,
+    /// `validateBadInputsUTxO`).
+    #[error("SubBadInputsUTxO {{{}}} (not there, or spent by a sub-transaction before)", .inputs.join(", "))]
     SubBadInputsUTxO {
         /// The offending inputs, `txid#index`.
         inputs: Vec<String>,
