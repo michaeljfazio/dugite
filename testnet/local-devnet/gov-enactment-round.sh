@@ -135,6 +135,9 @@ ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
 # cardano-cli also fetches the DRep metadata, so the server runs before 05a.
 . ./tx-zoo/lib/tx-zoo-common.sh
 . ./lib/gov-votes.sh
+# Every transaction here spends the largest output of one wallet, so the one before has to be in
+# a block. At f=0.5 a fixed wait of 6 s is too short for about one transaction in sixty.
+settle() { zoo_wait_mempool_quiet 90 "$LD_RELAY_SOCK" >/dev/null || echo "  the relay's mempool is not empty after 90s"; sleep 1; }
 set +e
 zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
 . ./lib/ledger-state-parity.sh
@@ -394,7 +397,7 @@ else
 fi
 fi
 
-sleep 10
+settle
 
 step "2. TreasuryWithdrawals — vote (DRep + CC; SPOs are DISALLOWED here)"
 if vote_all "${TW_TXID}#0" tw "drep,cc"; then
@@ -402,7 +405,7 @@ if vote_all "${TW_TXID}#0" tw "drep,cc"; then
 else
     bad "vote submission failed — the round cannot distinguish 'not ratified' from 'never voted'"
 fi
-sleep 10
+settle
 
 # ─────────────────────────────────────────────────────────────────────────────
 step "2b. Act 3 (#1039) — propose 3 TreasuryWithdrawals doomed to EXPIRE"
@@ -497,7 +500,7 @@ if [ "${A3_ARMED:-0}" = "1" ]; then
         gov_evidence act3 return-addr-registration FAIL "see $A3_DIR/reg.err"
         A3_ARMED=0
     fi
-    sleep 8
+    settle
 
     if [ "$A3_ARMED" = "1" ]; then
         for i in 1 2 3; do
@@ -524,20 +527,21 @@ if [ "${A3_ARMED:-0}" = "1" ]; then
                 gov_evidence act3 "propose-$i" PASS "$T#0"
             else
                 bad "Act 3 action $i proposal failed: $(tail -2 "$A3_DIR/a3-$i.err" | tr '\n' ' ')"
-                gov_evidence act3 "propose-$i" FAIL "see err"
+                cp "$A3_DIR/a3-$i.err" "$GOV_EVIDENCE_DIR/" # the next setup.sh empties state/
+                gov_evidence act3 "propose-$i" FAIL "see a3-$i.err"
                 A3_TXIDS+=("")
             fi
-            sleep 6
+            settle
         done
         # Losing votes for a3a + a3b now (epoch E); a3c waits for epoch E+1.
         [ -n "${A3_TXIDS[0]:-}" ] && { vote_cast "${A3_TXIDS[0]}#0" a3a "cc:yes,drep:no" \
             && gov_evidence act3 vote-a3a PASS "cc:yes,drep:no" \
             || gov_evidence act3 vote-a3a FAIL "vote_cast failed"; }
-        sleep 4
+        settle
         [ -n "${A3_TXIDS[1]:-}" ] && { vote_cast "${A3_TXIDS[1]}#0" a3b "cc:no,drep:yes" \
             && gov_evidence act3 vote-a3b PASS "cc:no,drep:yes" \
             || gov_evidence act3 vote-a3b FAIL "vote_cast failed"; }
-        sleep 4
+        settle
     fi
 fi
 
@@ -614,7 +618,7 @@ if [ "$ACT2_ARMED" = "1" ]; then
             | jq -r 'if type=="object" then .txhash else . end' | tr -d '"[:space:]')
         ok "NewConstitution proposed: ${ACT2_TXID:0:16}…#0 (guardrails=${GUARD_HASH_GOT:0:16}…)"
         gov_evidence act2 propose PASS "$ACT2_TXID#0"
-        sleep 8
+        settle
         # NewConstitution: DRep + CC only (SPOs disallowed).
         if vote_all "${ACT2_TXID}#0" act2 "drep,cc"; then
             ok "Act 2 votes submitted"
