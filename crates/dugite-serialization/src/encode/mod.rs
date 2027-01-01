@@ -42,7 +42,8 @@ pub use protocol_params::{
 };
 pub use script::{
     compute_script_data_hash, compute_script_data_hash_from_cbor, compute_script_integrity_hash,
-    encode_native_script, encode_script_ref,
+    encode_native_script, encode_script_ref, script_integrity_bytes,
+    script_integrity_bytes_from_cbor,
 };
 pub use transaction::{
     compute_transaction_hash, compute_transaction_hash_from_tx, encode_account_balance_intervals,

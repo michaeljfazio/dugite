@@ -719,8 +719,8 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::ScriptDataHashMismatch { expected, actual } => {
             encode_utxow_failure(enc, 13, |enc| {
                 // supplied (declared in the tx body), then expected (recomputed).
-                encode_strict_maybe_bytes(enc, Some(actual.as_str()));
-                encode_strict_maybe_bytes(enc, Some(expected.as_str()));
+                encode_strict_maybe_bytes(enc, actual.as_deref());
+                encode_strict_maybe_bytes(enc, expected.as_deref());
             });
         }
 
@@ -747,28 +747,11 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                 encode_strict_maybe_bytes(enc, supplied.as_deref());
                 encode_strict_maybe_bytes(enc, expected.as_deref());
                 // y: StrictMaybe ByteString.
-                encode_strict_maybe_bytes(enc, expected_bytes.as_deref());
-            });
-        }
-
-        // Utxow tag 13: ScriptIntegrityHashMismatch — unexpected hash present
-        TxValidationError::UnexpectedScriptDataHash => {
-            encode_utxow_failure(enc, 13, |enc| {
-                // supplied = SJust (some hash, but we don't have it — encode as present-but-unknown)
-                // expected = SNothing
-                // Since we lack the actual hash bytes, fall back:
-                enc.array(0).expect("infallible"); // supplied unknown
-                enc.array(0).expect("infallible"); // expected nothing
-            });
-        }
-
-        // Utxow tag 13: ScriptIntegrityHashMismatch — required hash missing
-        TxValidationError::MissingScriptDataHash => {
-            encode_utxow_failure(enc, 13, |enc| {
-                // supplied = SNothing (tx didn't include hash)
-                enc.array(0).expect("infallible");
-                // expected = SJust (some hash, but we don't have bytes)
-                enc.array(0).expect("infallible");
+                match expected_bytes {
+                    Some(bytes) => enc.array(1).and_then(|enc| enc.bytes(&bytes.0)),
+                    None => enc.array(0),
+                }
+                .expect("infallible");
             });
         }
 
@@ -4833,8 +4816,8 @@ mod tests {
         let expected_hex = "aa".repeat(32);
         let actual_hex = "bb".repeat(32);
         let err = TxValidationError::ScriptDataHashMismatch {
-            expected: expected_hex,
-            actual: actual_hex,
+            expected: Some(expected_hex),
+            actual: Some(actual_hex),
         };
         let bytes = encode_apply_tx_err(&err, 6);
 
@@ -6150,8 +6133,8 @@ mod tests {
     #[test]
     fn script_integrity_pv10_is_tag_13_flattened() {
         let err = TxValidationError::ScriptDataHashMismatch {
-            expected: "aa".repeat(32),
-            actual: "bb".repeat(32),
+            expected: Some("aa".repeat(32)),
+            actual: Some("bb".repeat(32)),
         };
         let mut buf = Vec::new();
         let mut enc = Encoder::new(&mut buf);
@@ -6203,7 +6186,6 @@ mod tests {
         // ... expected ...
         assert_eq!(buf[40], 0x81);
         assert_eq!(&buf[43..75], [0xaau8; 32], "expected second");
-        // third field: SNothing, since dugite has no preimage.
         assert_eq!(buf[75], 0x80, "StrictMaybe ByteString SNothing = array(0)");
     }
 
@@ -6212,8 +6194,8 @@ mod tests {
     #[test]
     fn script_integrity_pv10_and_pv11_forms_differ() {
         let pv10 = TxValidationError::ScriptDataHashMismatch {
-            expected: "aa".repeat(32),
-            actual: "bb".repeat(32),
+            expected: Some("aa".repeat(32)),
+            actual: Some("bb".repeat(32)),
         };
         let pv11 = TxValidationError::ScriptIntegrityHashMismatchUTXOW {
             supplied: Some("bb".repeat(32)),

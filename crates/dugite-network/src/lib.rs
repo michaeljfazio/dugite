@@ -1234,13 +1234,11 @@ pub enum TxValidationError {
         max_steps: u64,
     },
     ScriptDataHashMismatch {
-        /// The hash computed from the transaction.
-        expected: String,
-        /// The hash that the transaction declares.
-        actual: String,
+        /// The hash computed from the transaction, if it has anything to hash.
+        expected: Option<String>,
+        /// The hash that the transaction declares, if it does.
+        actual: Option<String>,
     },
-    UnexpectedScriptDataHash,
-    MissingScriptDataHash,
     DuplicateInput {
         input: String,
     },
@@ -1793,17 +1791,15 @@ pub enum TxValidationError {
     /// inversion (there, only the unreachable PV>=11 arms existed).
     ///
     /// `expected_bytes` is Haskell's `originalBytes <$> scriptIntegrity`: the
-    /// script-integrity **preimage**, not a hash. dugite's Phase-1 error carries
-    /// only hashes, so this is `None` (`SNothing`) — structurally valid and
-    /// decodable, omitting a diagnostic. Plumbing the preimage span out of
-    /// Phase-1 is a larger change and deliberately does not gate the tag fix.
+    /// script-integrity **preimage**, not a hash: `None` where there is nothing to hash.
     ScriptIntegrityHashMismatchUTXOW {
         /// Hex-encoded hash the transaction body declared, if any.
         supplied: Option<String>,
         /// Hex-encoded hash recomputed from the script context, if any.
         expected: Option<String>,
-        /// Hex-encoded script-integrity preimage bytes, if known.
-        expected_bytes: Option<String>,
+        /// The script-integrity preimage. Its `Debug`, and so the `Display` of this error, tells
+        /// the length only.
+        expected_bytes: Option<dugite_primitives::transaction::ScriptIntegrityBytes>,
     },
     /// `HardForkApplyTxErrWrongEra` — the submitted transaction's era does not
     /// match the ledger's current era (#1047).

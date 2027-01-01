@@ -1129,18 +1129,42 @@ pub fn convert_validation_error_at_pv(
     // and the two differ in tag AND payload shape (13 flattens the Mismatch via
     // ToGroup; 18 nests it and adds a third field). dugite emitted 13 at every
     // PV, which is wrong on preview/PV11 — the #978 inversion.
-    // The ledger calls the hash that the transaction declares `expected`, and the one it computes
-    // `actual`; Haskell's `mismatchSupplied` is the declared one.
-    if let VE::ScriptDataHashMismatch { expected, actual } = &e {
+    // `expectedScriptIntegrity` is `originalBytes <$> scriptIntegrity` (cardano-ledger 12.0.1
+    // `Alonzo/Rules/Utxow.hs` L278-298).
+    if let Some((declared, computed, preimage)) = script_integrity_mismatch(&e) {
         return TxValidationError::ScriptIntegrityHashMismatchUTXOW {
-            supplied: Some(expected.clone()),
-            expected: Some(actual.clone()),
-            // Haskell's `originalBytes <$> scriptIntegrity` — the preimage, not a
-            // hash. dugite's Phase-1 error carries only hashes, so SNothing.
-            expected_bytes: None,
+            supplied: declared,
+            expected: computed,
+            expected_bytes: preimage.cloned(),
         };
     }
     convert_validation_error(e)
+}
+
+/// The three ways in which the declared integrity hash is not the one of the transaction, as
+/// Haskell's `Mismatch` has them: the hash that the transaction declares, the one it should, and
+/// what that is the hash of.
+fn script_integrity_mismatch(
+    e: &dugite_ledger::validation::ValidationError,
+) -> Option<(
+    Option<String>,
+    Option<String>,
+    Option<&dugite_ledger::validation::ScriptIntegrityBytes>,
+)> {
+    use dugite_ledger::validation::ValidationError as VE;
+    match e {
+        // The ledger calls the declared hash `expected`, and the one it computes `actual`.
+        VE::ScriptDataHashMismatch {
+            expected,
+            actual,
+            preimage,
+        } => Some((Some(expected.clone()), Some(actual.clone()), Some(preimage))),
+        VE::UnexpectedScriptDataHash { declared } => Some((Some(declared.clone()), None, None)),
+        VE::MissingScriptDataHash { computed, preimage } => {
+            Some((None, Some(computed.clone()), Some(preimage)))
+        }
+        _ => None,
+    }
 }
 
 /// Convert a ledger `ValidationError` into the network-facing `TxValidationError`.
@@ -1151,6 +1175,9 @@ pub fn convert_validation_error(
     e: dugite_ledger::validation::ValidationError,
 ) -> TxValidationError {
     use dugite_ledger::validation::ValidationError as VE;
+    if let Some((actual, expected, _)) = script_integrity_mismatch(&e) {
+        return TxValidationError::ScriptDataHashMismatch { expected, actual };
+    }
     match e {
         VE::NoInputs => TxValidationError::NoInputs,
         VE::BadInputsUTxO(inputs) => TxValidationError::BadInputsUTxO {
@@ -1259,15 +1286,9 @@ pub fn convert_validation_error(
             max_mem,
             max_steps,
         },
-        VE::ScriptDataHashMismatch { expected, actual } => {
-            // The names mean the opposite here: see `convert_validation_error_at_pv`.
-            TxValidationError::ScriptDataHashMismatch {
-                expected: actual,
-                actual: expected,
-            }
-        }
-        VE::UnexpectedScriptDataHash => TxValidationError::UnexpectedScriptDataHash,
-        VE::MissingScriptDataHash => TxValidationError::MissingScriptDataHash,
+        VE::ScriptDataHashMismatch { .. }
+        | VE::UnexpectedScriptDataHash { .. }
+        | VE::MissingScriptDataHash { .. } => unreachable!("returned above"),
         VE::DuplicateInput(input) => TxValidationError::DuplicateInput { input },
         VE::NativeScriptFailed { hashes } => TxValidationError::NativeScriptFailed {
             script_hashes: hashes,
@@ -3411,6 +3432,61 @@ mod tests {
         let mapped = enrich_validation_errors(errors, &tx, &OneUtxo, 10);
         assert_eq!(mapped.len(), 1);
         assert!(matches!(&mapped[0], TxValidationError::ScriptFailed { .. }));
+    }
+
+    /// `checkScriptIntegrityHash` (cardano-ledger 12.0.1 `Alonzo/Rules/Utxow.hs` L278-298) has one
+    /// failure for a wrong hash, one that should not be there and one that is not: below version 11
+    /// `PPViewHashesDontMatch mismatch` (tag 13), from it on `ScriptIntegrityHashMismatch mismatch
+    /// (originalBytes <$> scriptIntegrity)` (tag 18).
+    #[test]
+    fn every_integrity_hash_failure_has_the_form_of_its_version() {
+        use dugite_ledger::validation::ScriptIntegrityBytes;
+        use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
+        let (declared, computed) = ("aa".repeat(32), "bb".repeat(32));
+        let (a, b) = (format!("815820{declared}"), format!("815820{computed}"));
+        for version in [10, 11] {
+            let preimage = || ScriptIntegrityBytes(vec![0xa0, 0xa0]);
+            let wrong = VE::ScriptDataHashMismatch {
+                expected: declared.clone(),
+                actual: computed.clone(),
+                preimage: preimage(),
+            };
+            let unexpected = VE::UnexpectedScriptDataHash {
+                declared: declared.clone(),
+            };
+            let missing = VE::MissingScriptDataHash {
+                computed: computed.clone(),
+                preimage: preimage(),
+            };
+            for (error, mismatch, bytes) in [
+                (wrong, format!("{a}{b}"), "8142a0a0"),
+                (unexpected, format!("{a}80"), "80"),
+                (missing, format!("80{b}"), "8142a0a0"),
+            ] {
+                let error = convert_validation_error_at_pv(error, version);
+                // A log line says how many bytes there are, and a client gets them.
+                let has_bytes = version >= 11 && bytes != "80";
+                for logged in [
+                    format!("{error:?}"),
+                    format!("{error:#?}"),
+                    error.to_string(),
+                ] {
+                    let logged = logged.to_lowercase();
+                    assert!(
+                        !logged.contains("a0a0") && !logged.contains("160"),
+                        "{logged}"
+                    );
+                    assert_eq!(logged.contains("2 bytes"), has_bytes, "{logged}");
+                }
+                let reply = hex::encode(encode_apply_tx_err(&error, 6));
+                let expected = if version < 11 {
+                    format!("8201830d{mismatch}")
+                } else {
+                    format!("8201831282{mismatch}{bytes}")
+                };
+                assert!(reply.ends_with(&expected), "{version}: {reply}");
+            }
+        }
     }
 
     /// #979 acceptance criterion 4 — the PV inversion.

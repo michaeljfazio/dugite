@@ -10,6 +10,21 @@ use crate::value::{AssetName, Lovelace, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The bytes of a transaction's `ScriptIntegrity`, whose hash the body declares: the redeemers, the
+/// datums and the cost models in use. A client is told them with a wrong hash
+/// (`expectedScriptIntegrity`, cardano-ledger 12.0.1 `Alonzo/Rules/Utxow.hs` L288).
+///
+/// Whoever submits the transaction chooses most of them, so a log gets their number only: `Debug`
+/// prints no more, in every error that holds them.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ScriptIntegrityBytes(pub Vec<u8>);
+
+impl std::fmt::Debug for ScriptIntegrityBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} bytes", self.0.len())
+    }
+}
+
 /// A reference to a specific output from a previous transaction
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TransactionInput {

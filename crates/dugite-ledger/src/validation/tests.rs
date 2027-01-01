@@ -3733,7 +3733,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash)),
+                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash { .. })),
             "Expected UnexpectedScriptDataHash for an unused reference script; got: {errors:?}"
         );
     }
@@ -9866,7 +9866,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash)),
+                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash { .. })),
             "Expected UnexpectedScriptDataHash even though the spending input carries an \
              unused script_ref; got: {errors:?}"
         );
@@ -9921,7 +9921,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash)),
+                .any(|e| matches!(e, ValidationError::UnexpectedScriptDataHash { .. })),
             "Expected UnexpectedScriptDataHash when no ref-scripts exist; got: {errors:?}"
         );
     }

@@ -4298,7 +4298,7 @@ mod tests {
         assert!(
             errors.iter().any(|e| matches!(
                 e,
-                ValidationError::MissingScriptDataHash
+                ValidationError::MissingScriptDataHash { .. }
                     | ValidationError::ScriptDataHashMismatch { .. }
             )),
             "expected MissingScriptDataHash or ScriptDataHashMismatch, got {errors:?}"
