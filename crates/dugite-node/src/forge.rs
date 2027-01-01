@@ -3,7 +3,7 @@ use dugite_crypto::kes::KesHotKey;
 use dugite_crypto::keys::{TextEnvelope, TextEnvelopeError};
 use dugite_crypto::leios::VotingKey;
 use dugite_primitives::block::{
-    Block, BlockHeader, DijkstraBlockCerts, EbReferencesAnnouncement, OperationalCert,
+    Block, BlockHeader, DijkstraBlockCerts, EbReferencesAnnouncement, LeiosCert, OperationalCert,
     ProtocolVersion, VrfOutput,
 };
 use dugite_primitives::era::Era;
@@ -426,10 +426,13 @@ pub fn forge_block(
         epoch_nonce,
         transactions,
         None,
+        None,
     )
 }
 
-/// [`forge_block`], and its header announces this endorser block. Only a Dijkstra header can.
+/// [`forge_block`], and the block has this certificate of the endorser block that the one before
+/// it announced, and announces this one itself. Only a Dijkstra block can. With a certificate it
+/// has no transactions: those of the endorser block take their place.
 #[allow(clippy::too_many_arguments)]
 pub fn forge_announcing_block(
     creds: &BlockProducerCredentials,
@@ -439,10 +442,17 @@ pub fn forge_announcing_block(
     prev_hash: Hash32,
     epoch_nonce: &Hash32,
     transactions: Vec<Transaction>,
+    certificate: Option<LeiosCert>,
     announcement: Option<EbReferencesAnnouncement>,
 ) -> Result<(Block, Vec<u8>)> {
-    if announcement.is_some() && config.era < Era::Dijkstra {
-        anyhow::bail!("a header of {:?} announces no endorser block", config.era);
+    if (announcement.is_some() || certificate.is_some()) && config.era < Era::Dijkstra {
+        anyhow::bail!(
+            "a block of {:?} announces and certifies no endorser block",
+            config.era
+        );
+    }
+    if certificate.is_some() && !transactions.is_empty() {
+        anyhow::bail!("a block that certifies an endorser block has no transactions of its own");
     }
     if config.protocol_version.major < config.oldest_header_major {
         anyhow::bail!(
@@ -459,11 +469,13 @@ pub fn forge_announcing_block(
         dugite_crypto::vrf::generate_vrf_proof(&creds.vrf_skey, &vrf_seed)
             .map_err(|e| anyhow::anyhow!("VRF proof generation failed: {e}"))?;
 
-    // A Dijkstra block that certifies no endorser block, as cardano-node forges it without a
-    // certificate of the one that the block before announced (`prepareTxRB`,
-    // ouroboros-consensus 12.0.1 `NodeKernel/Forge.hs`), and without a Peras certificate
-    // (`fbPerasCert = Nothing`). Its body is hashed and measured as one piece.
-    let dijkstra = (config.era == Era::Dijkstra).then(DijkstraBlockCerts::default);
+    // cardano-node makes no Peras certificate (`fbPerasCert = Nothing`, ouroboros-consensus 12.0.1
+    // `NodeKernel/Forge.hs`). The body of a Dijkstra block is hashed and measured as one piece.
+    let certifies = certificate.is_some();
+    let dijkstra = (config.era == Era::Dijkstra).then(|| DijkstraBlockCerts {
+        leios: certificate,
+        ..DijkstraBlockCerts::default()
+    });
     let (body_hash, body_size) = match &dijkstra {
         Some(certs) => {
             let body = dugite_serialization::encode_dijkstra_block_body(&transactions, certs);
@@ -540,10 +552,10 @@ pub fn forge_announcing_block(
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         leios: None,
     };
-    // Dijkstra's header also says that the body has no Leios certificate, and which endorser block
-    // is announced, if any.
+    // Dijkstra's header also says whether the body has a Leios certificate, and which endorser
+    // block is announced, if any.
     let header = match &dijkstra {
-        Some(_) => dugite_serialization::into_dijkstra_header(header, false, announcement),
+        Some(_) => dugite_serialization::into_dijkstra_header(header, certifies, announcement),
         None => header,
     };
 

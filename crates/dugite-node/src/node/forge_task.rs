@@ -10,8 +10,14 @@
 //! As cardano-node does in every era, unless `PreparedForging` in the configuration is false
 //! (`pncPreparedForging = Just True`, cardano-node 12.0.1 `Configuration/POM.hs` L859), it looks
 //! one slot ahead, and chooses the transactions of a block before its slot begins. If the tip is
-//! another one by then, it chooses again, in a tenth of a second. The certificate, the KES period
-//! and all else belong to the slot in which the block is signed.
+//! another one by then, it chooses again, in a tenth of a second. The operational certificate, the
+//! KES period and all else belong to the slot in which the block is signed.
+//!
+//! # Endorser blocks
+//!
+//! Only a block that was prepared announces or certifies one. Which one it certifies is decided
+//! with its predecessor: the one that this announced. So a certificate never gets into a block on
+//! another predecessor.
 //!
 //! # One block for one slot
 //!
@@ -29,25 +35,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dugite_consensus::EraHistory;
-use dugite_ledger::state::ledger_view::LedgerView;
+use dugite_ledger::eras::endorser_block::EndorserBlockSource;
+use dugite_ledger::state::ledger_view::{EndorsedState, LedgerView};
 use dugite_ledger::validation::Phase2Basis;
 use dugite_ledger::LedgerState;
 use dugite_mempool::{Chosen, Mempool};
-use dugite_primitives::block::{Block, Point, ProtocolVersion};
+use dugite_primitives::block::{Block, LeiosCert, Point, ProtocolVersion};
 use dugite_primitives::hash::TransactionHash;
+use dugite_primitives::leios::LeiosPoint;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::Transaction;
+use dugite_storage::EndorserBlocks;
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use tracing::{debug, error, info};
 
 use super::connection_lifecycle::FetchedBlock;
+use super::endorser_blocks::Stored;
 use super::forge_check::{BuiltOn, Elected, ForgeContext, ForgeMode, LeadershipChecks};
 use super::forge_clock::SlotSignal;
-use super::forge_snapshot::{forge_snapshots, horizon_at, select_time, SELECT_FOR};
+use super::forge_snapshot::{forge_snapshots, horizon_at, select_time, Room, SELECT_FOR};
 use super::forging_control::{ForgingControl, ForgingSession};
 use super::leios::own::OwnEndorserBlock;
 use super::leios::LeiosNet;
 use super::pool_sync::PoolSync;
+use super::visible_chain::TipLedger;
 
 /// What the run loop stores and applies, in the order in which it came.
 #[derive(Debug)]
@@ -83,6 +94,16 @@ struct Prepared {
     transactions: Vec<Transaction>,
     /// The one that the block announces.
     endorser_block: Option<OwnEndorserBlock>,
+    /// The endorser block that the block certifies. It has no transactions of its own then.
+    certificate: Option<(LeiosPoint, LeiosCert)>,
+}
+
+/// An endorser block that a block of ours certifies.
+struct Certified {
+    point: LeiosPoint,
+    certificate: LeiosCert,
+    /// The ledger with its transactions. `None`: the slot began before that was made.
+    after: Option<Box<EndorsedState>>,
 }
 
 /// How long the transactions of a block are looked for.
@@ -117,6 +138,9 @@ pub(crate) struct Forger {
     /// An epoch change takes this much longer.
     #[cfg(test)]
     pub(super) tick_takes: Duration,
+    /// Runs before an endorser block is applied to a copy of the ledger.
+    #[cfg(test)]
+    pub(super) before_applying: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(super) panics: Arc<super::linked_task::PanicForTest>,
 }
@@ -147,6 +171,8 @@ impl Forger {
             #[cfg(test)]
             tick_takes: Duration::ZERO,
             #[cfg(test)]
+            before_applying: None,
+            #[cfg(test)]
             panics: Arc::default(),
         }
     }
@@ -168,14 +194,21 @@ impl Forger {
     /// so a tx whose TTL has expired there is left out, and so is every tx spending its outputs.
     /// Those after them are for an endorser block, if it is chosen ahead: the block of a slot that
     /// has begun announces none (`Measure.zero` in `forge`).
+    ///
+    /// `certified`: the ledger of `on` with the endorser block that the block certifies. All
+    /// transactions are for the endorser block that it announces then.
     async fn choose(
         &self,
         on: &BuiltOn,
         slot: SlotNo,
         is_tip: bool,
         limit: Limit<'_>,
+        certified: Option<&EndorsedState>,
     ) -> Option<Chosen> {
-        let mut base = on.view()?;
+        let mut base = match certified {
+            Some(after) => LedgerView::endorsed(on.state(), after)?,
+            None => on.view()?,
+        };
         let ledger = base.state();
         // That of the state built on, as it is before the change to the epoch of `slot`
         // (`horizon_at`).
@@ -208,6 +241,11 @@ impl Forger {
             Limit::SlotBegins(begins) => begins,
             Limit::Unprepared => &select_time,
         };
+        let room = match limit {
+            _ if certified.is_some() => Room::EndorserBlock,
+            Limit::SlotBegins(_) if self.leios.is_some() => Room::Both,
+            _ => Room::Block,
+        };
         Some(tokio::task::block_in_place(|| {
             forge_snapshots(
                 &self.mempool,
@@ -220,7 +258,7 @@ impl Forger {
                 // `NodeKernel/Forge.hs`).
                 usize::MAX,
                 &leaving,
-                matches!(limit, Limit::SlotBegins(_)) && self.leios.is_some(),
+                room,
                 is_over,
             )
         }))
@@ -261,6 +299,83 @@ impl Forger {
             .ok()
     }
 
+    /// What a block at `slot` on `tip` certifies, until `is_over` (`prepareBlock`): the endorser
+    /// block that `tip` announces, if a header may certify it at `slot`, if we have made its
+    /// certificate of the votes, if we have all of it, and if it applies to our ledger.
+    ///
+    /// The certificate does not wait for the ledger: if the slot begins first, the block has the
+    /// certificate and nothing else (`TraceEndorserBlockCutShort`). The applying ends on its own
+    /// then. cardano-node reads the endorser block before it looks at the time; here a slow disk
+    /// is no reason to be late either.
+    async fn certify(
+        &self,
+        tip: &Arc<TipLedger>,
+        slot: SlotNo,
+        is_over: &(dyn Fn() -> bool + Sync),
+    ) -> Option<Certified> {
+        let net = self.leios.as_ref()?;
+        let (point, certificate) = net.to_certify(&tip.state, slot)?;
+        let no_endorser_block = || {
+            info!(
+                target: "forge",
+                slot = slot.0,
+                endorser_block = %point,
+                "TraceNoEndorserBlock: we do not have all of the endorser block that we could \
+                 certify",
+            );
+        };
+        // The store can be writing for a while, and if it does not answer in time, nobody knows
+        // whether we could use a block with this certificate ourselves.
+        let store = Arc::clone(&net.store);
+        if until(is_over, move || store.is_complete(point)).await != Some(true) {
+            no_endorser_block();
+            return None;
+        }
+        let (stored, at) = (Stored(Arc::clone(&net.store)), Arc::clone(tip));
+        #[cfg(test)]
+        let before_applying = self.before_applying.clone();
+        let apply = move || {
+            #[cfg(test)]
+            before_applying.inspect(|run| run());
+            let Some(endorser_block) = stored.endorser_block(point)? else {
+                return Ok(None);
+            };
+            EndorsedState::of(&at.state, &endorser_block).map(|after| Some(Box::new(after)))
+        };
+        let after = match until(is_over, apply).await {
+            Some(Ok(Some(after))) => Some(after),
+            Some(Ok(None)) => {
+                no_endorser_block();
+                return None;
+            }
+            Some(Err(why)) => {
+                let why: String = why;
+                error!(
+                    target: "forge",
+                    slot = slot.0,
+                    endorser_block = %point,
+                    "TraceEndorserBlockNotApplicable: not certified: {why}",
+                );
+                return None;
+            }
+            None => {
+                info!(
+                    target: "forge",
+                    slot = slot.0,
+                    endorser_block = %point,
+                    "TraceEndorserBlockCutShort: the slot began before the ledger had the \
+                     endorser block that we certify, so our block announces none",
+                );
+                None
+            }
+        };
+        Some(Certified {
+            point,
+            certificate,
+            after,
+        })
+    }
+
     /// If the pool leads `slot`, which has not begun, choose the transactions of the block on
     /// the tip as it is now, until `is_over` (`prepareBlock`): none if the slot has begun after
     /// all. Without `PreparedForging` the node looks no slot ahead.
@@ -278,11 +393,19 @@ impl Forger {
             return;
         };
         let parent = tip.state.tip.point.clone();
-        let on = BuiltOn::Tip(tip);
         let started = std::time::Instant::now();
-        let chosen = self
-            .choose(&on, slot, true, Limit::SlotBegins(is_over))
-            .await;
+        let certified = self.certify(&tip, slot, is_over).await;
+        let certified_ms = started.elapsed().as_millis() as u64;
+        let on = BuiltOn::Tip(tip);
+        let limit = Limit::SlotBegins(is_over);
+        let chosen = match &certified {
+            Some(Certified { after: None, .. }) => Some(Chosen::default()),
+            Some(Certified { after, .. }) => {
+                self.choose(&on, slot, true, limit, after.as_deref()).await
+            }
+            None => self.choose(&on, slot, true, limit, None).await,
+        };
+        let certificate = certified.map(|c| (c.point, c.certificate));
         self.prepared = chosen.map(|chosen| {
             let Chosen {
                 block: transactions,
@@ -297,6 +420,8 @@ impl Forger {
                 %parent,
                 txs = transactions.len(),
                 for_endorser_block = endorser_block.as_ref().map_or(0, |made| made.transactions()),
+                certifies = certificate.as_ref().map(|(point, _)| point.to_string()),
+                certified_ms,
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "Prepared the block of a slot that is about to begin",
             );
@@ -305,6 +430,7 @@ impl Forger {
                 parent,
                 transactions,
                 endorser_block,
+                certificate,
             }
         });
     }
@@ -399,14 +525,29 @@ impl Forger {
         }
         // `forge` takes the prepared block if its slot and its predecessor are these.
         let fits = |p: &Prepared| p.slot == slot && p.parent == ledger.tip.point;
-        let (transactions, endorser_block, is_prepared) = match prepared.filter(fits) {
-            Some(prepared) => (prepared.transactions, prepared.endorser_block, true),
+        let (prepared, is_prepared) = match prepared.filter(fits) {
+            Some(prepared) => (prepared, true),
             None => {
                 let is_tip = matches!(mode, ForgeMode::ExtendTip);
-                let chosen = self.choose(&on, slot, is_tip, Limit::Unprepared).await?;
-                (chosen.block, None, false)
+                let chosen = self
+                    .choose(&on, slot, is_tip, Limit::Unprepared, None)
+                    .await?;
+                let prepared = Prepared {
+                    slot,
+                    parent: ledger.tip.point.clone(),
+                    transactions: chosen.block,
+                    endorser_block: None,
+                    certificate: None,
+                };
+                (prepared, false)
             }
         };
+        let Prepared {
+            transactions,
+            endorser_block,
+            certificate,
+            ..
+        } = prepared;
         debug!(
             target: "forge",
             slot = slot.0,
@@ -441,6 +582,7 @@ impl Forger {
         }
 
         // ── Step 9: Block.forgeBlock — TraceForgedBlock ───────────────────────
+        let (certifies, certificate) = certificate.unzip();
         match crate::forge::forge_announcing_block(
             session.credentials(),
             &config,
@@ -449,6 +591,7 @@ impl Forger {
             prev_hash,
             &epoch_nonce,
             transactions,
+            certificate,
             endorser_block.as_ref().map(OwnEndorserBlock::announcement),
         ) {
             Ok((block, bytes)) => {
@@ -472,6 +615,7 @@ impl Forger {
                     block_no = block_number.0,
                     block_hash = %block.header.header_hash.to_hex(),
                     txs = block.transactions.len(),
+                    certifies = certifies.map(|point| point.to_string()),
                     is_prepared,
                     "TraceForgedBlock",
                 );

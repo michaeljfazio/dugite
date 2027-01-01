@@ -26,6 +26,8 @@ use crate::node::leios::{LeiosNet, LeiosPeer};
 use crate::node::refetch_tests::wire_header;
 use crate::node::wire_header::WireHeader;
 
+#[path = "certifying_tests.rs"]
+mod certifying;
 #[path = "own_tests.rs"]
 mod own;
 #[path = "voting_tests.rs"]

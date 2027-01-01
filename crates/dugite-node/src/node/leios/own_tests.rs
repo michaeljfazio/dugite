@@ -15,12 +15,12 @@ use crate::node::leios::own::OwnEndorserBlock;
 const SIZE: usize = 300;
 
 /// A node that leads `slot`, with three transactions, one of which fits a block.
-struct Forging {
-    h: Harness,
-    net: Arc<LeiosNet>,
-    forger: Box<Forger>,
-    slot: SlotNo,
-    pooled: [Transaction; 3],
+pub(super) struct Forging {
+    pub(super) h: Harness,
+    pub(super) net: Arc<LeiosNet>,
+    pub(super) forger: Box<Forger>,
+    pub(super) slot: SlotNo,
+    pub(super) pooled: [Transaction; 3],
 }
 
 impl Forging {
@@ -29,7 +29,7 @@ impl Forging {
     }
 
     /// The first slot of `from` or later that the pool leads.
-    async fn of(
+    pub(super) async fn of(
         (mut h, net): (Harness, Arc<LeiosNet>),
         from: u64,
         change: fn(&mut DijkstraPParams),
@@ -60,7 +60,7 @@ impl Forging {
         }
     }
 
-    async fn forge(&mut self, is_ahead: bool) -> Block {
+    pub(super) async fn forge(&mut self, is_ahead: bool) -> Block {
         let forging = self.h.node.forging.clone();
         let session = forging.begin().await.expect("credentials");
         if is_ahead {
@@ -70,20 +70,20 @@ impl Forging {
         block.expect("we lead the slot")
     }
 
-    fn hashes(&self) -> [Hash32; 3] {
+    pub(super) fn hashes(&self) -> [Hash32; 3] {
         self.pooled.each_ref().map(|tx| tx.hash)
     }
 }
 
-fn hashes(transactions: &[Transaction]) -> Vec<Hash32> {
+pub(super) fn hashes(transactions: &[Transaction]) -> Vec<Hash32> {
     transactions.iter().map(|tx| tx.hash).collect()
 }
 
-fn bytes(block: &Block) -> Vec<u8> {
+pub(super) fn bytes(block: &Block) -> Vec<u8> {
     encode_block(block, &block.header.kes_signature)
 }
 
-fn announced(block: &Block) -> Option<LeiosPoint> {
+pub(super) fn announced(block: &Block) -> Option<LeiosPoint> {
     let announcement = block.header.leios.as_ref()?.eb_announcement?;
     Some(LeiosPoint {
         slot: block.slot(),
