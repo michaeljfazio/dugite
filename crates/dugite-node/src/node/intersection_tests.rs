@@ -13,7 +13,7 @@
 
 use super::connection_lifecycle::tests::{
     candidate_of, has_candidate, header_at, in_genesis_state, lifecycle_of, lifecycle_on,
-    metrics_of, set_active_slots_and_csj, spawn_chainsync,
+    metrics_of, pending_blocks, set_csj, show_our_chain, spawn_chainsync,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::empty_topology_tests::{counted_clock, with_hang_guard};
@@ -198,6 +198,15 @@ impl Us {
         assert_eq!(db.get_immutable_tip_point(), Some(point((n, hash(0, n)))));
     }
 
+    /// What is more than k deep is copied to the ImmutableDB. Returns its tip.
+    pub(super) async fn copy_to_immutable(&self) -> Option<Point> {
+        let mut db = self.db.write().await;
+        db.shown()
+            .flush_to_immutable_batch_retain(K, 1_000)
+            .unwrap();
+        db.get_immutable_tip_point()
+    }
+
     /// How the client ended.
     pub(super) async fn ended(&mut self) -> End {
         let end = tokio::time::timeout(Duration::from_secs(5), self.next_end());
@@ -328,7 +337,7 @@ impl Peer {
 
     /// Answer every request that is still open, for which an ending client waits,
     /// up to its `MsgDone`. `false`: it ended without one; [`Us::ended`] tells why.
-    async fn answer_all(&mut self, at: Wire) -> bool {
+    pub(super) async fn answer_all(&mut self, at: Wire) -> bool {
         loop {
             let message = tokio::time::timeout(Duration::from_millis(300), self.egress.recv());
             if let Ok(message) = message.await {
@@ -486,7 +495,7 @@ async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
         let mut us = Us::new(100, 0, (100, hash(0, 100)));
         in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
         let csj = CsjRegistry::new(true, 1_000);
-        set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+        set_csj(&mut us.lc, csj.clone());
         let dynamo = "192.0.2.18:3001".parse().unwrap();
         let its_client = csj.register(dynamo, false, WithOrigin::At(100));
         let jump = Wire::Specific(150, [0x33; 32]);
@@ -536,7 +545,7 @@ async fn a_jumper_is_searched_back_to_the_block_before_our_last_k() {
     let mut us = Us::new(100, 0, (100, hash(0, 100)));
     in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
     let csj = CsjRegistry::new(true, 1_000);
-    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    set_csj(&mut us.lc, csj.clone());
 
     let mut dynamo = us.follow();
     dynamo.offer().await;
@@ -679,23 +688,250 @@ async fn a_rollback_goes_to_a_point_of_the_peers_chain_or_ends_the_session() {
     }
 }
 
-/// Agree on our tip, take a header of the peer, and let it roll back to `to`. In the
-/// session our blocks up to `immutable` become immutable.
-async fn end_by_rolling_back(us: &mut Us, addr: SocketAddr, to: Wire, immutable: Option<u64>) {
+/// The slot of block `n` of a chain that is ours up to block 100 and has one block in
+/// 100 slots from there on.
+fn sparse_slot(n: u64) -> u64 {
+    n.min(100) + n.saturating_sub(100) * 100
+}
+
+/// Our block `n` on that chain.
+fn sparse(n: u64) -> Wire {
+    Wire::Specific(sparse_slot(n), *hash(0, n).as_bytes())
+}
+
+/// Our chain grows from block `from` to block `to`; nothing more becomes immutable.
+async fn grow(us: &Us, from: u64, to: u64, slot: fn(u64) -> u64) {
+    let mut db = us.db.write().await;
+    for n in from + 1..=to {
+        let (block, parent) = (hash(0, n), hash(0, n - 1));
+        db.add_block(
+            block,
+            SlotNo(slot(n)),
+            BlockNo(n),
+            parent,
+            b"block".to_vec(),
+        )
+        .unwrap();
+    }
+    db.shown();
+    assert_eq!(db.visible_tip().slot(), Some(SlotNo(slot(to))));
+    drop(db);
+    show_our_chain(&us.lc);
+}
+
+/// How far a peer may roll back is counted in blocks (`attemptRollback`,
+/// ouroboros-consensus 12.0.1 `Client.hs` L2120-2135). Here k blocks span 4,000 slots,
+/// and 2k/f are 1,600: a chain as sparse as after a network partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_of_k_blocks_may_span_any_number_of_slots() {
+    let past = Ok(ChainSyncClientResult::RolledBackPastIntersection);
+    for (to, is_taken) in [
+        (sparse(139), true),
+        (sparse(120), true),
+        // The block before our last k: k blocks back.
+        (sparse(100), true),
+        // The one before that, which is before our immutable tip too.
+        (ours(99), false),
+        // Not on the peer's chain.
+        (Wire::Specific(sparse_slot(120), [0xAB; 32]), false),
+    ] {
+        let mut us = Us::new(100, 60, (100, hash(0, 100)));
+        grow(&us, 100, 140, sparse_slot).await;
+        let immutable = us.copy_to_immutable().await;
+        assert_eq!(immutable, Some(point((100, hash(0, 100)))));
+        let mut peer = us.follow();
+        peer.offer().await;
+        peer.found(sparse(140), Wire::Specific(10_000, [0x77; 32]))
+            .await;
+        peer.roll_back(sparse(140)).await;
+        peer.header_in_slot(141, 4_200, Some(*hash(0, 140).as_bytes()))
+            .await;
+        peer.roll_back(to.clone()).await;
+        if !is_taken {
+            let done = peer.answer_all(sparse(140)).await;
+            assert_eq!((us.ended().await, done), (past.clone(), true), "{to:?}");
+            continue;
+        }
+        // Its own chain from there on.
+        let (slot, mut parent) = slot_and_hash(&to);
+        let number = 100 + slot.saturating_sub(100) / 100;
+        let mut its_blocks = vec![];
+        for n in 1..=3 {
+            parent = peer
+                .header_in_slot(number + n, slot + 10 * n, Some(parent))
+                .await;
+            its_blocks.push(parent);
+        }
+        assert!(us.goes_on().await, "{to:?}");
+        let is_followed = has_candidate(&us.lc, peer_addr()).await;
+        assert!(is_followed, "{to:?}: the peer is dropped");
+        let wanted = pending_blocks(&us.lc, peer_addr()).await;
+        assert_eq!(wanted, its_blocks, "{to:?}");
+    }
+}
+
+/// Our chain has grown by 20 blocks since the intersection, its immutable part not yet.
+/// Once a header has come since, the peer's chain starts at the block before our last k
+/// (`intersectsWithCurrentChain`, ouroboros-consensus 12.0.1 `Client.hs` L963-1012), and a
+/// rollback to before that ends the session.
+///
+/// Without such a header cardano-node takes the rollback (`rollBackward` does not look at
+/// our chain), and the next header has it look for a new intersection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_to_before_our_last_k_blocks_is_judged_by_the_last_header() {
+    let past = Ok(ChainSyncClientResult::RolledBackPastIntersection);
+    // Our last k blocks are 81 to 120. They were 61 to 100.
+    for (to, header_since) in [
+        (81, true),
+        (80, true),
+        (79, true),
+        (60, true),
+        (80, false),
+        (79, false),
+        (60, false),
+        (59, false),
+    ] {
+        let case = format!("to {to}, a header since: {header_since}");
+        let mut us = Us::new(100, 60, (100, hash(0, 100)));
+        let mut peer = us.follow();
+        peer.tip = 0;
+        peer.offer().await;
+        peer.found(ours(100), ours(100)).await;
+        peer.requested().await;
+        peer.roll_back(ours(100)).await;
+        peer.requested().await;
+        grow(&us, 100, 120, |n| n).await;
+        if header_since {
+            let parent = *hash(0, 100).as_bytes();
+            peer.header_in_slot(101, 130, Some(parent)).await;
+            peer.requested().await;
+        }
+        peer.roll_back(ours(to)).await;
+        if to < if header_since { 80 } else { 60 } {
+            assert_eq!(us.ended().await, past, "{case}");
+            assert!(!has_candidate(&us.lc, peer_addr()).await, "{case}");
+            continue;
+        }
+        peer.requested().await;
+        let parent = *hash(0, to).as_bytes();
+        let next = peer.header_in_slot(to + 1, 200, Some(parent)).await;
+        if to < 80 {
+            new_intersection(&us, &mut peer, 120, hash(0, 120)).await;
+        } else {
+            peer.requested().await;
+            let wanted = pending_blocks(&us.lc, peer_addr()).await;
+            assert_eq!(wanted, [next], "{case}");
+        }
+        assert!(us.goes_on().await, "{case}");
+    }
+
+    // The first rollback, to the intersection, is judged no other way.
+    let mut us = Us::new(100, 60, (100, hash(0, 100)));
+    let mut peer = us.follow();
+    peer.tip = 0;
+    peer.offer().await;
+    peer.found(ours(70), ours(70)).await;
+    peer.requested().await;
+    grow(&us, 100, 120, |n| n).await;
+    peer.roll_back(ours(70)).await;
+    peer.requested().await;
+    let parent = *hash(0, 70).as_bytes();
+    peer.header_in_slot(71, 200, Some(parent)).await;
+    new_intersection(&us, &mut peer, 120, hash(0, 120)).await;
+    assert!(us.goes_on().await);
+}
+
+/// The peer's last header has the client ask for a new intersection, and nothing is made of
+/// that header. The peer has our tip, block `tip`, and is followed from there on.
+async fn new_intersection(us: &Us, peer: &mut Peer, tip: u64, hash: Hash32) {
+    let at = Wire::Specific(tip, *hash.as_bytes());
+    assert_eq!(peer.offer().await.first(), Some(&at));
+    let wanted = pending_blocks(&us.lc, peer_addr()).await;
+    assert!(wanted.is_empty(), "{wanted:?}");
+    let candidate = us.registry.get(&peer_addr()).unwrap().fragment_snapshot();
+    assert_eq!(candidate.len(), 0);
+
+    peer.found(at.clone(), at.clone()).await;
+    peer.requested().await;
+    peer.roll_back(at).await;
+    peer.requested().await;
+    let parent = Some(*hash.as_bytes());
+    let next = peer.header_in_slot(tip + 1, 300, parent).await;
+    peer.requested().await;
+    let wanted = pending_blocks(&us.lc, peer_addr()).await;
+    assert_eq!(wanted, [next]);
+}
+
+/// The peer and we are on one fork, whose first block is nearly k deep. Another peer gives us
+/// a better one. We switch, and the first block of the new fork becomes immutable. Then the
+/// peer switches too, by a rollback to the last common block. That one is before our immutable
+/// tip by now, but the peer is on our chain, and is followed there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_switches_forks_after_us_is_followed() {
+    const FORK: u64 = 62;
+    for header_since in [false, true] {
+        let mut us = Us::new(100, 60, (100, hash(0, 100)));
+        let mut peer = us.follow();
+        peer.tip = 0;
+        peer.offer().await;
+        peer.found(ours(100), ours(100)).await;
+        peer.requested().await;
+        peer.roll_back(ours(100)).await;
+        peer.requested().await;
+        let parent = Some(*hash(0, 100).as_bytes());
+        let b101 = peer.header(101, parent).await;
+        peer.requested().await;
+
+        us.switch(FORK, 102).await;
+        // The common block is the one before our last k: a header on the old fork changes
+        // nothing.
+        if header_since {
+            peer.header(102, Some(b101)).await;
+            peer.requested().await;
+        }
+        for n in 103..=105 {
+            us.store(n, hash(7, n), hash(7, n - 1)).await;
+        }
+        let immutable = us.copy_to_immutable().await;
+        assert_eq!(immutable, Some(point((65, hash(7, 65)))), "test setup");
+
+        peer.roll_back(ours(FORK)).await;
+        peer.requested().await;
+        let parent = Some(*hash(0, FORK).as_bytes());
+        peer.header(FORK + 1, parent).await;
+        new_intersection(&us, &mut peer, 105, hash(7, 105)).await;
+        assert!(us.goes_on().await, "{header_since}");
+        let past = ChainSyncClientResult::RolledBackPastIntersection;
+        assert_eq!(metrics_of(&us.lc).chainsync_sessions_ended(past), 0);
+    }
+}
+
+/// Agree on our tip, block 100, take a header of the peer, and let it roll back to `to`.
+/// Before that header our chain grows up to block `len`, and what is more than k deep becomes
+/// immutable.
+async fn end_by_rolling_back(us: &mut Us, addr: SocketAddr, to: Wire, len: Option<u64>) {
     let mut peer = us.follow_at(addr);
     peer.offer().await;
-    if let Some(n) = immutable {
-        us.make_immutable(n).await;
-    }
     peer.found(ours(100), Wire::Specific(1_000, [0x77; 32]))
         .await;
     peer.roll_back(ours(100)).await;
+    if let Some(len) = len {
+        grow_and_copy(us, 100, len).await;
+    }
     peer.header_in_slot(101, 101, Some(*hash(0, 100).as_bytes()))
         .await;
     peer.roll_back(to.clone()).await;
     let done = peer.answer_all(ours(100)).await;
     let past = Ok(ChainSyncClientResult::RolledBackPastIntersection);
     assert_eq!((us.ended().await, done), (past, true), "{to:?}");
+}
+
+/// Our chain grows from block `from` to block `to`, and what is more than k deep becomes
+/// immutable.
+async fn grow_and_copy(us: &Us, from: u64, to: u64) {
+    grow(us, from, to, |n| n).await;
+    let immutable = Some(point((to - K, hash(0, to - K))));
+    assert_eq!(us.copy_to_immutable().await, immutable);
 }
 
 /// What an operator sees who is on the wrong chain: one warning for each session that
@@ -709,7 +945,7 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     // We offer our blocks from 60 on.
     let mut us = Us::new(100, 50, (100, hash(0, 100)));
     let addr = |i: usize| SocketAddr::from(([192, 0, 2, 100 + i as u8], 3001));
-    let lines_of = |addr: SocketAddr, immutable: u64, tip: u64| {
+    let lines_of = |addr: SocketAddr, (immutable, our_tip): (u64, u64), tip: u64| {
         let mut lines = logs.lines_with(&format!("peer_addr={addr} "));
         lines.retain(|l| l.contains("no longer following"));
         for line in &lines {
@@ -718,7 +954,7 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
                     "our_immutable_tip={} ",
                     point((immutable, hash(0, immutable)))
                 ),
-                format!("our_tip_block=100 peer_tip_slot={tip} peer_tip_block={tip} "),
+                format!("our_tip_block={our_tip} peer_tip_slot={tip} peer_tip_block={tip} "),
             ] {
                 assert!(format!("{line} ").contains(&part), "no {part} in {line}");
             }
@@ -732,18 +968,19 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     let points = [foreign(70), foreign(79), foreign(1), ours(59), Wire::Origin];
     for (i, to) in points.into_iter().enumerate() {
         end_by_rolling_back(&mut us, addr(i), to.clone(), None).await;
-        assert_eq!(lines_of(addr(i), 50, 1_000), [1, 0], "{to:?}");
+        assert_eq!(lines_of(addr(i), (50, 100), 1_000), [1, 0], "{to:?}");
     }
-    // One of its chain, which our immutable tip has passed since.
-    end_by_rolling_back(&mut us, addr(5), ours(70), Some(80)).await;
-    assert_eq!(lines_of(addr(5), 80, 1_000), [1, 0]);
+    // One of its chain that was before our last k blocks, 81 to 120, when its last header
+    // came.
+    end_by_rolling_back(&mut us, addr(5), ours(70), Some(120)).await;
+    assert_eq!(lines_of(addr(5), (80, 120), 1_000), [1, 0]);
 
     // `ForkTooDeep`.
     let deep = Ok(ChainSyncClientResult::ForkTooDeep);
     for (i, tip, lines) in [
         (10, 1_000, [1, 0]),
-        (12, 100, [1, 0]),
-        (13, 99, [0, 1]),
+        (12, 120, [1, 0]),
+        (13, 119, [0, 1]),
         (14, 30, [0, 1]),
     ] {
         let mut peer = us.follow_at(addr(i));
@@ -755,7 +992,7 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
         })
         .await;
         assert_eq!(us.ended().await, deep);
-        assert_eq!(lines_of(addr(i), 80, tip), lines, "tip {tip}");
+        assert_eq!(lines_of(addr(i), (80, 120), tip), lines, "tip {tip}");
     }
 
     // Our immutable tip passes the intersection: the peer is on our chain, and its
@@ -765,31 +1002,28 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     peer.found(ours(85), Wire::Specific(1_000, [0x77; 32]))
         .await;
     peer.requested().await;
-    us.make_immutable(90).await;
+    grow_and_copy(&us, 120, 130).await;
     peer.roll_back(ours(85)).await;
     assert!(us.goes_on().await);
-    assert_eq!(lines_of(addr(11), 90, 1_000), [0, 0]);
+    assert_eq!(lines_of(addr(11), (90, 130), 1_000), [0, 0]);
 
-    // The first rollback goes further back than the intersection, which is allowed, but
-    // to a block that our immutable tip has passed.
+    // The same with a first rollback that goes further back than the intersection.
     let mut peer = us.follow_at(addr(15));
     peer.offer().await;
     peer.found(ours(95), Wire::Specific(1_000, [0x77; 32]))
         .await;
     peer.requested().await;
-    us.make_immutable(93).await;
+    grow_and_copy(&us, 130, 133).await;
     peer.roll_back(ours(92)).await;
-    let done = peer.answer_all(ours(92)).await;
-    let past = Ok(ChainSyncClientResult::RolledBackPastIntersection);
-    assert_eq!((us.ended().await, done), (past, true));
-    assert_eq!(lines_of(addr(15), 93, 1_000), [1, 0]);
+    assert!(us.goes_on().await);
+    assert_eq!(lines_of(addr(15), (93, 133), 1_000), [0, 0]);
 
     let metrics = metrics_of(&us.lc).to_prometheus();
     for (reason, count) in [
         ("asked_to_terminate", 0),
         ("fork_too_deep", 4),
         ("no_more_intersection", 0),
-        ("rolled_back_past_intersection", 7),
+        ("rolled_back_past_intersection", 6),
         ("own_chain_stalled", 0),
     ] {
         let line =
@@ -1151,27 +1385,37 @@ async fn nothing_is_taken_unjudged_into_a_store_behind_the_ledger() {
 }
 
 /// A peer of a running node, played by hand on an accepted connection. It agrees on
-/// the node's tip `tip`. With `back_to` it rolls back to that point, for the whole
-/// session, after it has met the test twice at the barrier; without, it has nothing new. Returns once the session has ended, or after
-/// the first request that has to wait.
+/// the node's tip `tip`. With `back_to` it rolls back to that point, after it has met the
+/// test twice at the barrier. It sends `next` after that, if there is one, and answers all
+/// other requests with the same rollback. Without `back_to`, or once the node has asked for an
+/// intersection again, it has nothing new.
+///
+/// Returns once the session has ended, or after the first request that has to wait, with the
+/// number of times that the node has asked for an intersection.
 async fn play_server(
     listener: tokio::net::TcpListener,
     magic: u64,
     tip: Wire,
-    back_to: Option<(Wire, Arc<Barrier>)>,
-) -> (PeerConnection, MuxChannel) {
+    back_to: Option<(Wire, Arc<Barrier>, Option<Vec<u8>>)>,
+) -> (PeerConnection, MuxChannel, usize) {
     let (stream, addr) = listener.accept().await.unwrap();
     let conn = PeerConnection::accept(stream, addr, magic, false, false).await;
     let mut conn = conn.unwrap();
     let mut channel = conn.chainsync_server_channel.take().unwrap();
     let (tip_slot, tip_hash, tip_block_number) = (1_000_000, [0x77; 32], 1_000_000);
-    let mut to = tip.clone();
-    let mut asked = 0;
+    let roll_back_to = |point: &Wire| ChainSyncMessage::MsgRollBackward {
+        point: point.clone(),
+        tip_slot,
+        tip_hash,
+        tip_block_number,
+    };
+    let (mut searches, mut asked) = (0, 0);
     loop {
         let message = channel.recv().await.expect("the node is up");
         let reply = match decode_message(&message).unwrap() {
             ChainSyncMessage::MsgFindIntersect(points) => {
                 assert_eq!(points[0], tip);
+                (searches, asked) = (searches + 1, 0);
                 ChainSyncMessage::MsgIntersectFound {
                     point: tip.clone(),
                     tip_slot,
@@ -1179,33 +1423,54 @@ async fn play_server(
                     tip_block_number,
                 }
             }
-            ChainSyncMessage::MsgRequestNext if asked == 1 && back_to.is_none() => {
-                ChainSyncMessage::MsgAwaitReply
-            }
             ChainSyncMessage::MsgRequestNext => {
-                if let (1, Some((point, meet))) = (asked, &back_to) {
-                    meet.wait().await;
-                    meet.wait().await;
-                    to = point.clone();
-                }
-                let point = to.clone();
                 asked += 1;
-                ChainSyncMessage::MsgRollBackward {
-                    point,
-                    tip_slot,
-                    tip_hash,
-                    tip_block_number,
+                match (asked, &back_to) {
+                    (1, _) => roll_back_to(&tip),
+                    (_, Some((point, meet, next))) if searches == 1 => {
+                        if asked == 2 {
+                            meet.wait().await;
+                            meet.wait().await;
+                        }
+                        // More than the client asks for ahead of time.
+                        assert!(asked < 1_000, "the client goes on from {point:?}");
+                        match next {
+                            Some(header) if asked == 3 => ChainSyncMessage::MsgRollForward {
+                                header: header.clone(),
+                                tip_slot,
+                                tip_hash,
+                                tip_block_number,
+                            },
+                            _ => roll_back_to(point),
+                        }
+                    }
+                    _ => ChainSyncMessage::MsgAwaitReply,
                 }
             }
-            ChainSyncMessage::MsgDone => return (conn, channel),
+            ChainSyncMessage::MsgDone => return (conn, channel, searches),
             other => panic!("{other:?}"),
         };
         let waits = matches!(reply, ChainSyncMessage::MsgAwaitReply);
         channel.send(encode_message(&reply)).await.unwrap();
         if waits {
-            return (conn, channel);
+            return (conn, channel, searches);
         }
     }
+}
+
+/// Whether the node only asks for more headers, for a while.
+async fn goes_on_asking(channel: &mut MuxChannel, a_while: Duration) -> bool {
+    let other = async {
+        loop {
+            let message = channel.recv().await.expect("the node is up");
+            // The client asks for more headers ahead of time.
+            match decode_message(&message).unwrap() {
+                ChainSyncMessage::MsgRequestNext => {}
+                other => return other,
+            }
+        }
+    };
+    tokio::time::timeout(a_while, other).await.is_err()
 }
 
 /// Five peers of a running node roll back to an old block of our chain, below our
@@ -1216,19 +1481,27 @@ async fn play_server(
 /// The block is one that we never offered.
 #[test]
 fn peers_that_roll_back_below_our_immutable_tip_do_not_stop_the_node() {
-    five_peers_roll_back("rollbacks_below_the_immutable_tip", 6, 6, 3);
+    five_peers_roll_back("rollbacks_below_the_immutable_tip", 6, 6, 3, true);
 }
 
 /// The same with a block that we offered, and that our immutable tip has passed since:
-/// it is on the chain of each peer.
+/// it is on the chain of each peer. No session ends: the next header of each peer has the
+/// node ask it for a new intersection, and it has our tip.
 #[test]
 fn peers_that_roll_back_to_a_block_that_became_immutable_do_not_stop_the_node() {
-    five_peers_roll_back("rollbacks_to_a_new_immutable_block", 3, 8, 5);
+    five_peers_roll_back("rollbacks_to_a_new_immutable_block", 3, 8, 5, false);
 }
 
 /// Our node has nine blocks, `immutable` of them in the ImmutableDB, and `then` once the
-/// five peers have agreed on our tip. After that they roll back to block `back_to`.
-fn five_peers_roll_back(name: &'static str, immutable: usize, then: u64, back_to: usize) {
+/// five peers have agreed on our tip. After that they roll back to block `back_to`, which
+/// `ends` their sessions or not. If not, each sends the block after that one.
+fn five_peers_roll_back(
+    name: &'static str,
+    immutable: usize,
+    then: u64,
+    back_to: usize,
+    ends: bool,
+) {
     with_hang_guard(name, move || async move {
         const BLOCKS: u64 = 9;
         let mut h = Harness::new_with(PV, K, dugite_storage::StorageConfig::default()).await;
@@ -1282,6 +1555,7 @@ fn five_peers_roll_back(name: &'static str, immutable: usize, then: u64, back_to
         let magic = h.node.network_magic;
         let wire = |(slot, hash): (u64, Hash32)| Wire::Specific(slot, *hash.as_bytes());
         let (tip, old) = (wire(tip), wire(chain[back_to - 1].1));
+        let next = (!ends).then(|| super::refetch_tests::wire_header(&chain[back_to].0));
         let metrics = h.node.metrics.clone();
         let (chain_db, meet) = (h.node.chain_db.clone(), Arc::new(Barrier::new(6)));
         let new_immutable = point(chain[then as usize - 1].1);
@@ -1294,7 +1568,7 @@ fn five_peers_roll_back(name: &'static str, immutable: usize, then: u64, back_to
                     listener,
                     magic,
                     tip.clone(),
-                    Some((old.clone(), meet.clone())),
+                    Some((old.clone(), meet.clone(), next.clone())),
                 );
                 sessions.push(tokio::spawn(server));
             }
@@ -1311,26 +1585,26 @@ fn five_peers_roll_back(name: &'static str, immutable: usize, then: u64, back_to
             for session in sessions {
                 ended.push(session.await.unwrap());
             }
-            let (good, mut its_channel) = good.await.unwrap();
+            let (good, mut its_channel, _) = good.await.unwrap();
             // More than two rounds of the governor, which come every two seconds.
-            let more = tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let message = its_channel.recv().await.expect("the node is up");
-                    // The client asks for more headers ahead of time.
-                    match decode_message(&message).unwrap() {
-                        ChainSyncMessage::MsgRequestNext => {}
-                        other => return other,
-                    }
-                }
-            });
-            let more = more.await;
-            assert!(more.is_err(), "the good peer's session has ended: {more:?}");
+            let goes_on = goes_on_asking(&mut its_channel, Duration::from_secs(5)).await;
+            assert!(goes_on, "the good peer's session has ended");
             assert!(good.is_alive());
-            for (conn, _) in &ended {
+            for (conn, channel, searches) in &mut ended {
                 assert!(conn.is_alive(), "only the session ends");
+                assert_eq!(*searches, if ends { 1 } else { 2 });
+                if !ends {
+                    let goes_on = goes_on_asking(channel, Duration::from_millis(100)).await;
+                    assert!(goes_on, "the session from the new intersection has ended");
+                }
             }
+            let none_left = ChainSyncClientResult::NoMoreIntersection;
+            assert_eq!(metrics.chainsync_sessions_ended(none_left), 0);
             let past = ChainSyncClientResult::RolledBackPastIntersection;
-            assert_eq!(metrics.chainsync_sessions_ended(past), 5);
+            assert_eq!(
+                metrics.chainsync_sessions_ended(past),
+                if ends { 5 } else { 0 }
+            );
         };
         tokio::select! {
             biased;

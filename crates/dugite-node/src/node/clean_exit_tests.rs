@@ -12,8 +12,7 @@
 use super::client_error_tests::Log;
 use super::connection_lifecycle::tests::{
     announce_big_blocks, announce_block, has_candidate, header_at, lifecycle_on, remove_candidate,
-    rollbacks_counted, set_active_slots_and_csj, take_fetched_blocks,
-    use_up_the_deactivate_timeout,
+    rollbacks_counted, set_csj, take_fetched_blocks, use_up_the_deactivate_timeout,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, LifecycleError, PeerFailureKind};
 use super::local_root_duplex_tests::assert_gives_the_wait;
@@ -772,8 +771,7 @@ async fn a_rollback_past_the_intersection_leaves_the_peer_warm_for_three_minutes
     for (immutable, back_to) in [(50, 30), (0, 10)] {
         let mut us = Us::with_chain(OUR_LEN, immutable);
         let csj = crate::csj::CsjRegistry::new(true, 1000);
-        // One block per slot: more than 2k slots back is too far.
-        set_active_slots_and_csj(&mut us.lc, (1, 1), csj.clone());
+        set_csj(&mut us.lc, csj.clone());
         let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
         let outstanding = remote.stream_from_our_tip(10).await;
         assert!(outstanding > 2, "test setup: requests in flight");
@@ -1158,7 +1156,7 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_cold_and_keeps_the_other
     for at_tip in [false, true] {
         let mut us = Us::new();
         let csj = crate::csj::CsjRegistry::new(true, 1000);
-        set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+        set_csj(&mut us.lc, csj.clone());
         let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
         let mut other = us.pair_with(addr).await;
         if at_tip {
@@ -1719,7 +1717,7 @@ async fn a_peer_that_connects_again_from_the_same_port_starts_as_cold() {
             let case = format!("{was:?}, opened by us: {}", opened == Opened::ByUs);
             let mut us = Us::new();
             let csj = crate::csj::CsjRegistry::new(true, 1000);
-            set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+            set_csj(&mut us.lc, csj.clone());
             let (addr, mut new) = if was == Was::Warm {
                 let (addr, mut old) = us.warm_peer(opened).await;
                 (addr, us.reconnect(addr, &mut old).await)

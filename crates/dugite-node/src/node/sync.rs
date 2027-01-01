@@ -2616,6 +2616,14 @@ impl PeerHeaderChain {
         }
     }
 
+    /// Drop what is before `oldest`, the block before our last k (`splitAfterPoint
+    /// theirFrag (anchorPoint ourFrag')`, `Client.hs` L986).
+    fn start_at(&mut self, oldest: &CodecPoint) {
+        if let Some(at) = self.chain.iter().position(|p| p.point == *oldest) {
+            self.chain.drain(..at);
+        }
+    }
+
     /// Drop what is after `point`. `false`: it is not on this chain.
     fn roll_back(&mut self, point: &CodecPoint) -> bool {
         let at = self.chain.iter().rposition(|p| p.point == *point);
@@ -2751,19 +2759,20 @@ pub(crate) async fn seed_peer_headers(
     peer_headers.read_head(chain_db, byron_epoch_length).await;
 }
 
-/// A `MsgRollBackward` to `point`. `false`: it is neither one of the peer's headers
-/// nor one of our last k blocks up to the intersection.
+/// Roll the peer's chain back to `point` (`attemptRollback`). `false`: it is neither a
+/// header of the peer nor one of our last k blocks up to the intersection, as they were
+/// when its last header came ([`PeerHeaderChain::start_at`]).
 pub(crate) async fn roll_back_peer_headers(
     peer_headers: &mut PeerHeaderChain,
     chain_db: &dugite_storage::SharedChainDb,
     point: &CodecPoint,
     byron_epoch_length: u64,
 ) -> bool {
-    let on_chain = peer_headers.roll_back(point);
-    if on_chain {
+    let on_their_chain = peer_headers.roll_back(point);
+    if on_their_chain {
         peer_headers.read_head(chain_db, byron_epoch_length).await;
     }
-    on_chain
+    on_their_chain
 }
 
 /// Whether a ledger failure says something about the machine state the block was
@@ -3852,10 +3861,6 @@ pub(crate) async fn chainsync_client_task(
     // a dishonest peer and result in peer disconnection, matching Haskell's
     // `terminateAfterDrain RolledBackPastIntersection`.
     security_param: u64,
-    // Active slots coefficient from Shelley genesis (0.05 on mainnet/preview).
-    // Used to scale the rollback depth threshold from blocks to slots:
-    // with coeff=0.05, ~20 slots per block, so k blocks ≈ k*20 slots.
-    active_slots_coeff: (u64, u64),
     metrics: Arc<crate::metrics::NodeMetrics>,
     cancel: CancellationToken,
     // GSM event sender — emits PeerRegistered, BlockReceived, PeerTipUpdated,
@@ -4129,7 +4134,7 @@ pub(crate) async fn chainsync_client_task(
     shadow.anchor(&from_codec_point(&intersection));
     // The first MsgRollBackward after intersection is expected protocol
     // behavior — the server rolls the client back to the agreed intersection
-    // point before sending new headers. Skip the depth check for it.
+    // point before sending new headers. It is not counted as a rollback.
     let mut initial_rollback = true;
     // Hysteresis flag for `should_refill_pipeline`.  Set to true when
     // `pending_headers` reaches `PENDING_HEADERS_PAUSE`, cleared when it
@@ -4591,6 +4596,11 @@ pub(crate) async fn chainsync_client_task(
                             return Ok(ChainSyncClientResult::AskedToTerminate
                                 .with_outstanding(outstanding, limit));
                         };
+                        // Here and nowhere else: a rollback is judged by our chain as it
+                        // was when the last header came.
+                        if let Some(oldest) = our_chain.take_oldest() {
+                            peer_headers.start_at(&to_codec_point(&oldest));
+                        }
                         use super::header_wait::Gate;
                         match gate {
                             Gate::Ready { .. } => {}
@@ -5004,130 +5014,31 @@ pub(crate) async fn chainsync_client_task(
 
                         let prim_point = from_codec_point(&point);
 
-                        // ── k-block rollback limit (Haskell: terminateAfterDrain) ──
-                        //
-                        // The first MsgRollBackward after intersection is expected
-                        // protocol behavior — the server rolls the client back to
-                        // the agreed intersection point. Skip the depth check for it.
-                        //
-                        // For subsequent rollbacks, compute depth from the ChainDB
-                        // tip (NOT the ledger tip, which can diverge after Mithril
-                        // import or snapshot restore). The threshold accounts for
-                        // active_slots_coeff: with coeff=0.05, ~20 slots per block
-                        // on average, so k blocks ≈ k*20 slots. We use 2x that as
-                        // a safety margin.
-                        //
-                        // Haskell's `attemptRollback` returns `Nothing` when the
-                        // rollback point is before the anchored fragment's anchor
-                        // (deeper than k blocks), causing `ChainSyncClient` to call
-                        // `terminateAfterDrain RolledBackPastIntersection`.
+                        // `rollBackward` (ouroboros-consensus 12.0.1 `Client.hs`
+                        // L1577-1665) ends the client (`RolledBackPastIntersection`)
+                        // only where `attemptRollback` does not find the point on the
+                        // peer's chain as it knows it. It counts no slots: k blocks of a
+                        // sparse chain can span any number of them. And it does not look
+                        // at our chain: if that has left the point behind since the last
+                        // header, the next one has the client look for a new intersection
+                        // (`rollForward`, "sufficient to do this just here, and not on
+                        // MsgRollBack").
                         let is_initial = initial_rollback;
-                        let intersection_is_gone;
-                        {
-                            let immutable_tip = chain_db.read().await.get_immutable_tip_point();
-                            let immutable_slot = immutable_tip
-                                .as_ref()
-                                .and_then(|p| p.slot().map(|s| s.0))
-                                .unwrap_or(0);
-                            let peer_tip = (tip_slot, tip_block_number);
-
-                            // `attemptRollback` (`Client.hs` L1549-1583): only to a
-                            // header of the peer or to one of our last k blocks up
-                            // to the intersection. The headers after any other
-                            // point would extend a chain that we never saw.
-                            if !on_their_chain {
-                                report_another_chain(
-                                    peer_addr,
-                                    &format!("it rolled back to {prim_point}, not on its chain"),
-                                    &chain_db,
-                                    peer_tip,
-                                )
-                                .await;
-                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
-                                    .with_outstanding(outstanding, limit));
-                            }
-
-                            // The first rollback, to the agreed intersection: only
-                            // our own chain has moved past it. The next header has the
-                            // client look for a new one. Haskell compares the chains
-                            // there too, and not at a rollback (`rollForward`,
-                            // `Client.hs` L1476-1500, ouroboros-consensus 5.5.0.0).
-                            intersection_is_gone = rollback_slot < immutable_slot
-                                && is_initial
-                                && point == intersection;
-                            if intersection_is_gone {
-                                info!(
-                                    %peer_addr,
-                                    intersection = %prim_point,
-                                    immutable_slot,
-                                    "ChainSync: our immutable tip has passed the \
-                                     intersection; the peer's next header has us look for \
-                                     a new one"
-                                );
-                            }
-
-                            // Our immutable tip has passed the point. We could never
-                            // switch to what the peer sends next.
-                            if rollback_slot < immutable_slot && !intersection_is_gone {
-                                report_another_chain(
-                                    peer_addr,
-                                    &format!(
-                                        "it rolled back to {prim_point}, before our immutable tip"
-                                    ),
-                                    &chain_db,
-                                    peer_tip,
-                                )
-                                .await;
-                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
-                                    .with_outstanding(outstanding, limit));
-                            }
-
-                            if initial_rollback {
-                                initial_rollback = false;
-                                debug!(
-                                    %peer_addr,
-                                    rollback_slot,
-                                    immutable_slot,
-                                    "Skipping rollback depth check for initial \
-                                     post-intersection rollback",
-                                );
-                            } else {
-                                let chain_tip_slot = chain_db
-                                    .read()
-                                    .await
-                                    .visible_tip()
-                                    .slot()
-                                    .map(|s| s.0)
-                                    .unwrap_or(0);
-
-                                if chain_tip_slot > rollback_slot {
-                                    let depth_slots = chain_tip_slot - rollback_slot;
-                                    // Scale by active_slots_coeff: e.g. 0.05 → 20 slots/block.
-                                    // Use 2x safety margin → k * (1/coeff) * 2.
-                                    let slots_per_block =
-                                        active_slots_coeff.1.div_ceil(active_slots_coeff.0.max(1));
-                                    let threshold_slots = security_param
-                                        .saturating_mul(slots_per_block)
-                                        .saturating_mul(2);
-                                    if depth_slots > threshold_slots {
-                                        report_another_chain(
-                                            peer_addr,
-                                            &format!(
-                                                "it rolled back {depth_slots} slots, more \
-                                                 than {threshold_slots}"
-                                            ),
-                                            &chain_db,
-                                            peer_tip,
-                                        )
-                                        .await;
-                                        return Ok(
-                                            ChainSyncClientResult::RolledBackPastIntersection
-                                                .with_outstanding(outstanding, limit),
-                                        );
-                                    }
-                                }
-                            }
+                        if !on_their_chain {
+                            report_another_chain(
+                                peer_addr,
+                                &format!(
+                                    "it rolled back to {prim_point}, neither a header of its \
+                                     chain nor one of our last {security_param} blocks"
+                                ),
+                                &chain_db,
+                                (tip_slot, tip_block_number),
+                            )
+                            .await;
+                            return Ok(ChainSyncClientResult::RolledBackPastIntersection
+                                .with_outstanding(outstanding, limit));
                         }
+                        initial_rollback = false;
 
                         // Historicity: judge the OLDEST header this rollback
                         // rewinds (depth-0 rollbacks are never historical —
@@ -5160,15 +5071,14 @@ pub(crate) async fn chainsync_client_task(
                         // the rollback arm too — finding lop-historicity-03).
                         // The fragment starts at the intersection, or later at our
                         // immutable tip. A rollback before that, to one of our last
-                        // k blocks, starts it again there.
+                        // k blocks, starts it again there. If our chain has left that
+                        // point behind, `our_chain.intersects()` says so at the next
+                        // header, before anything is made of it.
                         {
                             let (rb_slot, rb_hash) = slot_and_hash(&point);
                             if !peer_state.on_roll_backward(rb_slot, &rb_hash) {
                                 peer_state.set_anchor(fragment_anchor_at(&point));
                                 our_chain.start_again();
-                            }
-                            if intersection_is_gone {
-                                our_chain.intersection_is_gone();
                             }
                         }
 
@@ -6511,83 +6421,6 @@ mod chainsync_task_tests {
             "header for block already in chain_db must be dropped"
         );
         assert_eq!(headers.len(), 2);
-    }
-
-    // -----------------------------------------------------------------------
-    // k-block rollback limit logic tests
-    // -----------------------------------------------------------------------
-    //
-    // The chainsync_client_task checks:
-    //   depth_slots = ledger_slot - rollback_slot
-    //   if depth_slots > security_param * 2 → disconnect peer
-    //
-    // These tests exercise the threshold arithmetic directly so we can verify
-    // the boundary conditions without spinning up a full peer connection.
-
-    /// Compute the rollback depth in slots and compare against the threshold.
-    /// Returns `true` if the rollback EXCEEDS the k-limit (should disconnect).
-    fn rollback_exceeds_k_limit(ledger_slot: u64, rollback_slot: u64, security_param: u64) -> bool {
-        if ledger_slot > rollback_slot {
-            let depth_slots = ledger_slot - rollback_slot;
-            let threshold = security_param.saturating_mul(2);
-            depth_slots > threshold
-        } else {
-            false
-        }
-    }
-
-    /// A shallow rollback (1 slot) must never trigger the limit.
-    #[test]
-    fn test_k_rollback_shallow_ok() {
-        // Mainnet k=2160
-        assert!(!rollback_exceeds_k_limit(1000, 999, 2160));
-        // Preview k=432
-        assert!(!rollback_exceeds_k_limit(1000, 999, 432));
-    }
-
-    /// Rollback to exactly the threshold boundary: depth == 2k (not over).
-    #[test]
-    fn test_k_rollback_at_boundary_ok() {
-        let k: u64 = 432; // preview
-        let ledger_slot = k * 2; // exactly at threshold
-        let rollback_slot = 0;
-        // depth = 2k, threshold = 2k → NOT > → ok
-        assert!(!rollback_exceeds_k_limit(ledger_slot, rollback_slot, k));
-    }
-
-    /// Rollback one slot beyond the threshold must trigger the limit.
-    #[test]
-    fn test_k_rollback_one_over_limit() {
-        let k: u64 = 432;
-        let ledger_slot = k * 2 + 1; // one over
-        let rollback_slot = 0;
-        // depth = 2k+1 > threshold=2k → must disconnect
-        assert!(rollback_exceeds_k_limit(ledger_slot, rollback_slot, k));
-    }
-
-    /// Rolling back to the same slot as the ledger tip is never an error.
-    #[test]
-    fn test_k_rollback_same_slot_ok() {
-        assert!(!rollback_exceeds_k_limit(1000, 1000, 432));
-    }
-
-    /// Rolling back to a LATER slot (peer confusion / no-op) is not an error.
-    #[test]
-    fn test_k_rollback_ahead_of_ledger_ok() {
-        // rollback_slot > ledger_slot should not trigger the limit.
-        assert!(!rollback_exceeds_k_limit(1000, 2000, 432));
-    }
-
-    /// Mainnet k=2160: a 5000-slot deep rollback exceeds 2*2160=4320.
-    #[test]
-    fn test_k_rollback_mainnet_deep_exceeds() {
-        assert!(rollback_exceeds_k_limit(10_000, 5_000, 2160));
-    }
-
-    /// Mainnet k=2160: a 4000-slot rollback is within 2*2160=4320.
-    #[test]
-    fn test_k_rollback_mainnet_within_limit() {
-        assert!(!rollback_exceeds_k_limit(10_000, 6_001, 2160));
     }
 }
 
