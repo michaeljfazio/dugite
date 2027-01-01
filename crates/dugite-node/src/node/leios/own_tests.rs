@@ -298,14 +298,16 @@ async fn a_block_that_competes_in_its_slot_announces_what_was_prepared() {
 /// judges its own header by the tip alone, and sends it.
 #[tokio::test(flavor = "multi_thread")]
 async fn far_from_the_last_final_block_only_the_block_itself_announces() {
-    // 3k/f is 30 slots here.
-    for (from, heard) in [(22, 1), (45, 0)] {
+    // 3k/f is 30 slots here. The pool leads every second slot, other ones in each run, so each
+    // slot is counted from the block before, and has many to choose from.
+    for (to_tip, to_ours, heard) in [(4, 0, 1), (17, 30, 0)] {
         let (mut h, net) = net_with(5, 100).await;
         let Point::Specific(first, hash) = h.ledger_tip_point().await else {
             panic!("a block");
         };
-        let tip = h.next(18, 2, hash, PLAIN).await;
+        let tip = h.next(first.0 + to_tip, 2, hash, PLAIN).await;
         let tip = h.deliver(&tip).await;
+        let from = (first.0 + to_ours).max(tip.slot().0 + 1);
         let node = &h.node;
         node.header_shadow.publish(&*node.ledger_state.read().await);
         let mut f = Forging::of((h, net), from, |_| ()).await;
