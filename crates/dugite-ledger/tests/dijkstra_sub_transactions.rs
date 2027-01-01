@@ -289,6 +289,48 @@ fn a_phase_2_invalid_transaction_leaves_nothing_of_its_sub_transactions() {
     accepted_spends_the_collateral_of_a_sub();
 }
 
+/// UTXO asks for the inputs of every level in the UTxO before the transaction, and for those the
+/// top level spends in the one the sub-transactions leave (cardano-ledger 12.0.1
+/// `Dijkstra/Rules/Utxo.hs` L369-378), each with a failure of its own.
+#[test]
+fn the_top_level_names_bad_inputs_twice() {
+    let created = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xE0; 32]),
+        index: 0,
+    };
+    let (gone, other) = (txin(0x77), txin(0x78));
+    let told = |edit: &dyn Fn(&mut World)| {
+        let world = refused("bad inputs", "BadInputsUTxO", |w| {
+            w.sub(&[], nothing);
+            edit(w);
+        });
+        let error = world.mempool().unwrap_err();
+        let failures = error.split("; ");
+        failures
+            .filter_map(|f| f.strip_prefix("BadInputsUTxO: inputs not found in UTxO set: "))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let named = |inputs: &[&TransactionInput]| {
+        let names: Vec<_> = inputs.iter().map(|i| i.to_string()).collect();
+        names.join(", ")
+    };
+    let spends = |input: &TransactionInput| {
+        let input = input.clone();
+        move |w: &mut World| w.body().inputs.push(input.clone())
+    };
+    // Not there at all: twice. Spent by the sub-transaction: after it. Created by it: before.
+    assert_eq!(told(&spends(&gone)), [named(&[&gone]), named(&[&gone])]);
+    assert_eq!(told(&spends(&input_of(0))), [named(&[&input_of(0)])]);
+    assert_eq!(told(&spends(&created)), [named(&[&created])]);
+    // What a level only reads, and what a sub-transaction spends, is asked for before.
+    let all = told(&|w| {
+        w.body().reference_inputs.push(gone.clone());
+        w.sub(&[], |sub| sub.inputs.push(other.clone()));
+    });
+    assert_eq!(all, [named(&[&gone, &other])]);
+}
+
 /// `SubUtxoSpec`, "spending a collateral input in a sub-tx in a phase-2 invalid transaction".
 fn accepted_spends_the_collateral_of_a_sub() {
     judge_new("a sub names the collateral input", OK, |w| {

@@ -2182,20 +2182,12 @@ pub enum ValidationError {
         /// Whether the tokens balance.
         tokens_agree: bool,
     },
-    /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0) or `BadInputsUTxO` for an
-    /// input another level of the same batch spent: `inputs` are not in the
-    /// UTxO named by `against`.
-    ///
-    /// Reference: cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:250-253` and
-    /// `Rules/Utxo.hs:392-396`.
-    #[error("{rule} {{{}}} (not in {against})", .inputs.join(", "))]
-    DijkstraBatchBadInputs {
-        /// `SubBadInputsUTxO` or `BadInputsUTxO`.
-        rule: &'static str,
+    /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0): `inputs` of a sub-transaction that one before
+    /// it has spent (cardano-ledger 12.0.1 `Dijkstra/Rules/SubUtxo.hs`, `validateBadInputsUTxO`).
+    #[error("SubBadInputsUTxO {{{}}} (spent by a sub-transaction before)", .inputs.join(", "))]
+    SubBadInputsUTxO {
         /// The offending inputs, `txid#index`.
         inputs: Vec<String>,
-        /// Which UTxO the inputs were checked against.
-        against: &'static str,
     },
     /// Haskell `StakeKeyHasNonZeroAccountBalanceDELEG`: a stake deregistration
     /// is rejected when the reward account holds a non-zero balance.
@@ -3029,7 +3021,7 @@ impl ValidationError {
             | Self::PVCannotFollowPPUP { .. } => true,
             Self::NoInputs
             | Self::BadInputsUTxO(..)
-            | Self::DijkstraBatchBadInputs { .. }
+            | Self::SubBadInputsUTxO { .. }
             | Self::WithdrawalKeyNotAnAccount { .. }
             | Self::FeeTooSmall { .. }
             | Self::OutputTooSmall { .. }

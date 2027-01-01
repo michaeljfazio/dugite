@@ -1433,12 +1433,8 @@ pub fn convert_validation_error(
         VE::ValueNotConservedInLegacyMode { .. } => TxValidationError::ScriptFailed {
             reason: e.to_string(),
         },
-        VE::DijkstraBatchBadInputs {
-            rule,
-            inputs,
-            against,
-        } => TxValidationError::ScriptFailed {
-            reason: format!("{rule} {{{}}} (not in {against})", inputs.join(", ")),
+        VE::SubBadInputsUTxO { .. } => TxValidationError::ScriptFailed {
+            reason: e.to_string(),
         },
         VE::ConwayIncompleteWithdrawals { incomplete } => {
             TxValidationError::IncompleteWithdrawals {
@@ -2254,9 +2250,8 @@ mod tests {
                 "Dijkstra UTXO; Dijkstra-only, no TxValidationError arm yet",
             ),
             (
-                "DijkstraBatchBadInputs",
-                "Dijkstra SubBadInputsUTxO / batch BadInputsUTxO (#1507); Dijkstra-only, \
-                 no TxValidationError arm yet",
+                "SubBadInputsUTxO",
+                "Dijkstra SUBUTXO; Dijkstra-only, no TxValidationError arm yet",
             ),
             // `ScriptFailed` was here as "the generic failure itself" until
             // #1053. It is now the ONLY ledger error meaning "phase-2 evaluation

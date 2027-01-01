@@ -458,13 +458,11 @@ fn the_reason_of_a_dijkstra_refusal_is_compared() {
     assert!(matches!(verdict(&vector), Verdict::Diverges(_)));
 }
 
-/// A KNOWN GAP of dugite, which this comparison found; both refuse. For an input that is not in the
-/// UTxO, cardano-ledger tells `BadInputsUTxO` twice, of the UTxO before and after the
-/// sub-transactions, and `ValueNotConservedUTxO`, to which the input adds nothing
-/// (`Dijkstra/Rules/Utxo.hs` L375-402). dugite tells the first only. When it tells them all, this
-/// test has to expect [`Verdict::SameReject`].
+/// For an input that is not in the UTxO, cardano-ledger tells `BadInputsUTxO` twice, of the UTxO
+/// before and after the sub-transactions, and `ValueNotConservedUTxO`, to which the input adds
+/// nothing (`Dijkstra/Rules/Utxo.hs` L375-402).
 #[test]
-fn a_spent_input_is_told_shorter_than_by_cardano_ledger() {
+fn a_spent_input_is_told_as_by_cardano_ledger() {
     let state = State::read(snapshot!("31"));
     let (slot, tx) = in_blocks(&[34]).remove(0);
     let id = [head(2, 32), tx.input[..32].to_vec()].concat();
@@ -473,10 +471,7 @@ fn a_spent_input_is_told_shorter_than_by_cardano_ledger() {
     let value = of_utxo(&[head(0, 6), mismatch(0, tx.coin + tx.fee)]);
     let mut vector = ledger_vector(&state.after(&tx), slot, &tx);
     vector.failures_cbor = Some(list(&[bad_inputs.clone(), bad_inputs, value]));
-    diverges(
-        &vector,
-        "REASON_DIFFERS dugite=1.0.1 haskell=1.0.1+1.0.1+1.0.6 pre=none",
-    );
+    assert_eq!(verdict(&vector), Verdict::SameReject);
 }
 
 /// The order of the failures is judged in Dijkstra only: Conway's has another reason.

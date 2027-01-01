@@ -33,7 +33,10 @@ pub(crate) use accounts::{apply_direct_deposits, check_direct_deposits, check_in
 #[cfg(test)]
 pub(crate) use batch::after;
 pub(crate) use batch::{as_transaction, is_asked_of_the_batch};
-pub(super) use batch::{check_legacy_balance, judge_sub_transactions};
+pub(super) use batch::{
+    check_legacy_balance, inputs_gone_after_sub_transactions, inputs_of_sub_transactions,
+    judge_sub_transactions,
+};
 pub(super) use guards::check_guards;
 
 type Accounts = imbl::HashMap<Hash32, Lovelace>;

@@ -1984,6 +1984,10 @@ pub(super) fn run_phase1_rules(
     // sends one.
     //
     // The verdict is unchanged: any missing input rejects the transaction.
+    //
+    // Dijkstra asks twice (cardano-ledger 12.0.1 `Dijkstra/Rules/Utxo.hs` L369-378): for the
+    // inputs of every level in the original UTxO, then for the top level's in the one that the
+    // sub-transactions leave.
     let mut input_value: u128 = 0;
     let mut missing_inputs: std::collections::BTreeSet<
         &dugite_primitives::transaction::TransactionInput,
@@ -2008,10 +2012,21 @@ pub(super) fn run_phase1_rules(
             missing_inputs.insert(input);
         }
     }
+    let of_dijkstra = tx.era >= Era::Dijkstra && !is_sub;
+    if of_dijkstra {
+        let of_the_subs = super::dijkstra::inputs_of_sub_transactions(body);
+        missing_inputs.extend(of_the_subs.filter(|input| utxo_set.lookup(input).is_none()));
+    }
     if !missing_inputs.is_empty() {
         errors.push(ValidationError::BadInputsUTxO(
             missing_inputs.into_iter().cloned().collect(),
         ));
+    }
+    if of_dijkstra {
+        let gone = super::dijkstra::inputs_gone_after_sub_transactions(tx, utxo_set);
+        if !gone.is_empty() {
+            errors.push(ValidationError::BadInputsUTxO(gone));
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2065,8 +2080,7 @@ pub(super) fn run_phase1_rules(
     // whole batch's, as `ValueNotConservedUTxO` carries them (`Utxo.hs:333-338`):
     // `outputs` is produced minus the fee, so `outputs + fee` is produced.
     //
-    // Before it, in Haskell's order: the sub-transactions (SUBLEDGERS) and the top level's
-    // double-spend test, both in `dijkstra::batch`.
+    // Before it, in Haskell's order: the sub-transactions (SUBLEDGERS), in `dijkstra::batch`.
     //
     // A phase-2-invalid Dijkstra transaction only pays its collateral, and nothing asks whether
     // the rest of it balances (cardano-ledger 12.0.1 `Rules/Utxo.hs:386-401`; Conway checks both).
