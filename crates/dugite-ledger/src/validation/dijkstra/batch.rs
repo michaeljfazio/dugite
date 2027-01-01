@@ -20,7 +20,7 @@
 //! - PlutusV1 to V3 cannot run in it at all (`TxInfo.hs:530-541`), and what runs, runs with the
 //!   scripts of the top level, once every level has passed.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use dugite_primitives::credentials::Credential;
@@ -30,7 +30,7 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{
     Certificate, GovAction, GovActionId, NativeScript, PoolParams, SubTransaction, Transaction,
-    TransactionInput,
+    TransactionBody, TransactionInput,
 };
 use dugite_primitives::value::Lovelace;
 use dugite_uplc::phase_two::ContextError;
@@ -95,8 +95,7 @@ pub(crate) fn is_asked_of_the_batch(error: &ValidationError) -> bool {
     )
 }
 
-/// SUBLEDGERS: judges the sub-transactions of `tx` one after another, and the inputs that the top
-/// level spends after them. Returns the state they leave, and what fails in any of them.
+/// SUBLEDGERS: judges the sub-transactions of `tx` one after another. Returns the state they leave, and what fails in any of them.
 ///
 /// Those of a phase-2-invalid transaction leave everything as it was.
 pub(in crate::validation) fn judge_sub_transactions(
@@ -116,7 +115,12 @@ pub(in crate::validation) fn judge_sub_transactions(
         let mut errors = Vec::new();
 
         // `Rules/SubUtxo.hs:236-240`; that they are in the original UTxO is asked of every level.
-        bad_inputs("SubBadInputsUTxO", &sub.inputs, &spent, &mut errors);
+        let gone: Vec<String> = (sub.inputs.iter().filter(|input| spent.contains(input)))
+            .map(ToString::to_string)
+            .collect();
+        if !gone.is_empty() {
+            errors.push(ValidationError::SubBadInputsUTxO { inputs: gone });
+        }
         if tx.is_valid {
             spent.extend(&sub.inputs);
         }
@@ -168,29 +172,43 @@ pub(in crate::validation) fn judge_sub_transactions(
         };
         failures.extend(errors.into_iter().map(in_the_sub));
     }
-    // `Rules/Utxo.hs:374-376`: the top level's inputs are in the UTxO the sub-transactions leave.
-    bad_inputs("BadInputsUTxO", &tx.body.inputs, &spent, &mut failures);
     (state, failures)
 }
 
-fn bad_inputs(
-    rule: &'static str,
-    inputs: &[TransactionInput],
-    spent: &HashSet<&TransactionInput>,
-    errors: &mut Vec<ValidationError>,
-) {
-    let gone: Vec<String> = inputs
-        .iter()
-        .filter(|input| spent.contains(input))
-        .map(ToString::to_string)
-        .collect();
-    if !gone.is_empty() {
-        errors.push(ValidationError::DijkstraBatchBadInputs {
-            rule,
-            inputs: gone,
-            against: "the UTxO after the sub-transactions before it",
-        });
+/// What the sub-transactions spend and read, `allSubTxInputs` (cardano-ledger 12.0.1
+/// `Dijkstra/TxBody.hs` L1555-1562).
+pub(in crate::validation) fn inputs_of_sub_transactions(
+    body: &TransactionBody,
+) -> impl Iterator<Item = &TransactionInput> {
+    let subs = body.sub_transactions.iter();
+    subs.flat_map(|sub| sub.inputs.iter().chain(&sub.reference_inputs))
+}
+
+/// The inputs the top level spends that are not in the UTxO the sub-transactions leave. Each takes
+/// out what it spends and then puts in its outputs (`updateUTxOAndInstantStake`,
+/// `Shelley/Rules/Utxo.hs` L618-633), unless the transaction is phase-2 invalid.
+pub(in crate::validation) fn inputs_gone_after_sub_transactions(
+    tx: &Transaction,
+    utxo: &dyn UtxoLookup,
+) -> Vec<TransactionInput> {
+    let mut changed: HashMap<TransactionInput, bool> = HashMap::new();
+    for sub in tx.body.sub_transactions.iter().filter(|_| tx.is_valid) {
+        changed.extend(sub.inputs.iter().map(|input| (input.clone(), false)));
+        changed.extend((0..sub.outputs.len() as u32).map(|index| {
+            let transaction_id = sub.tx_id;
+            let output = TransactionInput {
+                transaction_id,
+                index,
+            };
+            (output, true)
+        }));
     }
+    let is_there = |input: &&TransactionInput| match changed.get(input) {
+        Some(there) => *there,
+        None => utxo.lookup(input).is_some(),
+    };
+    let gone: BTreeSet<_> = tx.body.inputs.iter().filter(|i| !is_there(i)).collect();
+    gone.into_iter().cloned().collect()
 }
 
 /// `ValueNotConservedInLegacyMode` (`Rules/Utxo.hs:401-410`): a top level that runs PlutusV1 to V3
