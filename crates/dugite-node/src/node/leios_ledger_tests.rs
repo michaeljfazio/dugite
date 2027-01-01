@@ -339,6 +339,118 @@ fn the_mempool_has_room_for_an_endorser_block_if_a_quorum_is_possible() {
     assert_eq!(without(|s| s.mark = None), (one, TxMeasure::default()));
 }
 
+/// Blocks of cardano-node that certify, forged again with their certificates: the body is the same,
+/// and so is what the header says of it.
+#[test]
+fn a_certifying_block_has_the_body_that_cardano_node_makes() {
+    use crate::forge::{forge_announcing_block, BlockProducerConfig};
+    use dugite_primitives::transaction::Transaction;
+    let (creds, _) = super::era_tag_tests::pool_credentials();
+    let forge = |real: &Block, era, transactions: Vec<Transaction>| {
+        let config = BlockProducerConfig {
+            protocol_version: real.header.protocol_version,
+            oldest_header_major: 12,
+            era,
+            ..Default::default()
+        };
+        forge_announcing_block(
+            &creds,
+            &config,
+            real.slot(),
+            real.block_number(),
+            *real.prev_hash(),
+            &dugite_primitives::hash::Hash32::ZERO,
+            transactions,
+            real.dijkstra.as_ref().unwrap().leios.clone(),
+            real.header.leios.as_ref().unwrap().eb_announcement,
+        )
+    };
+    let chain = chain();
+    for (slot, _) in CERTIFIED {
+        let real = chain.iter().find(|block| block.slot().0 == slot).unwrap();
+        let (ours, cbor) = forge(real, Era::Dijkstra, Vec::new()).unwrap();
+        let read = dugite_serialization::decode_block(&cbor).unwrap();
+        assert!(read.dijkstra.as_ref().unwrap().leios.is_some(), "control");
+        assert_eq!(read.dijkstra, real.dijkstra);
+        assert_eq!(ours.header.body_hash, real.header.body_hash);
+        assert_eq!(ours.header.body_size, real.header.body_size);
+        let said = |block: &Block| {
+            let leios = block.header.leios.as_ref().unwrap();
+            (leios.contains_leios_cert, leios.eb_announcement)
+        };
+        assert_eq!(said(&read), said(real));
+        dugite_consensus::leios::block_matches_header(&read, &cbor).unwrap();
+
+        let own = vec![Transaction::empty_with_hash(real.header.body_hash)];
+        forge(real, Era::Dijkstra, own).expect_err("a certificate and transactions");
+        forge(real, Era::Conway, Vec::new()).expect_err("no certificate before Dijkstra");
+    }
+}
+
+/// The forger's copy of the ledger with an endorser block is the ledger with it, from a UTxO set in
+/// memory and from one in a store. The ledger itself stays as it is.
+#[test]
+fn a_copy_with_an_endorser_block_is_the_ledger_with_it() {
+    use dugite_ledger::state::ledger_view::{EndorsedState, LedgerView};
+    use dugite_ledger::UtxoLookup;
+    let _support = support_dijkstra();
+    let mut ledger = import(SNAPSHOTS[0]);
+    let chain = chain();
+    // The store does not keep the bytes of an output.
+    let plain = |mut output: dugite_primitives::transaction::TransactionOutput| {
+        output.raw_cbor = None;
+        output
+    };
+    for ((_, files), announced_at) in CERTIFIED.into_iter().zip([40, 64, 71]) {
+        apply_up_to(
+            &mut ledger,
+            &chain,
+            announced_at,
+            BlockValidationMode::ApplyOnly,
+        );
+        let endorser_block = endorsed(files);
+        let mut stored = ledger.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let store = dugite_ledger::utxo_store::UtxoStore::open(dir.path().join("utxo")).unwrap();
+        stored.attach_utxo_store(store).unwrap();
+        let before = outputs(&ledger);
+
+        let mut after = ledger.clone();
+        let mode = BlockValidationMode::ApplyOnly;
+        let diff = after.apply_endorser_block(&endorser_block, mode).unwrap();
+        assert!(
+            !diff.inserts.is_empty() && !diff.deletes.is_empty(),
+            "control"
+        );
+        let inputs: Vec<_> = ledger.utxo.utxo_set.iter().into_iter().collect();
+        let inputs = inputs.into_iter().map(|(input, _)| input);
+        let inputs = inputs.chain(diff.inserts.iter().map(|(input, _)| input.clone()));
+        let inputs: Vec<_> = inputs.collect();
+        for of in [&ledger, &stored] {
+            let of = of.clone_for_mempool();
+            let endorsed = EndorsedState::of(&of, &endorser_block).unwrap();
+            let view = LedgerView::endorsed(&of, &endorsed).expect("it is of this ledger");
+            assert!(!view.is_parent());
+            for input in &inputs {
+                let output = after.utxo.utxo_set.lookup(input);
+                assert_eq!(view.contains(input), output.is_some(), "{input:?}");
+                assert_eq!(
+                    view.lookup(input).map(plain),
+                    output.map(plain),
+                    "{input:?}"
+                );
+            }
+            let (state, after) = (view.state(), after.clone_for_mempool());
+            assert_eq!(format!("{:?}", state.certs), format!("{:?}", after.certs));
+            assert_eq!(format!("{:?}", state.gov), format!("{:?}", after.gov));
+            assert_eq!(state.last_eb_announcement, after.last_eb_announcement);
+            assert!(LedgerView::endorsed(&import(SNAPSHOTS[0]), &endorsed).is_none());
+        }
+        assert_eq!(outputs(&ledger), before);
+        assert_eq!(outputs(&stored), before);
+    }
+}
+
 type Change = fn(&mut LedgerState, &mut EndorserBlock);
 
 fn dijkstra(ledger: &mut LedgerState) -> &mut dugite_primitives::dijkstra_params::DijkstraPParams {

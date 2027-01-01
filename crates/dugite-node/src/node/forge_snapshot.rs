@@ -569,8 +569,6 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
 /// It ends when `is_over` says so, which is asked before each tx. What it has by then goes into
 /// the block.
 ///
-/// `with_endorser_block`: the txs after those of the block are for the endorser block that it
-/// announces, as many of them as fit that, if `base` allows one at `forge_slot`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forge_snapshots(
     mempool: &dugite_mempool::Mempool,
@@ -580,7 +578,7 @@ pub(crate) fn forge_snapshots(
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
     leaving: &HashSet<TransactionHash>,
-    with_endorser_block: bool,
+    room: Room,
     is_over: &dyn Fn() -> bool,
 ) -> Chosen {
     let ls = base.state();
@@ -595,9 +593,22 @@ pub(crate) fn forge_snapshots(
         recorded_basis,
         max_count,
         leaving,
-        with_endorser_block,
+        room,
         is_over,
     )
+}
+
+/// What [`forge_snapshots`] takes transactions for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Room {
+    /// For a block that announces no endorser block.
+    Block,
+    /// Those after the ones of the block are for the endorser block that it announces, as many of
+    /// them as fit that, if the ledger allows one at the slot.
+    Both,
+    /// The block certifies an endorser block and has none of its own. All are for the endorser
+    /// block that it announces.
+    EndorserBlock,
 }
 
 /// The block of [`forge_snapshots`] when it announces no endorser block.
@@ -621,7 +632,7 @@ pub(crate) fn forge_snapshot(
         recorded_basis,
         max_count,
         leaving,
-        false,
+        Room::Block,
         is_over,
     )
     .block
@@ -651,7 +662,7 @@ fn snapshot_at(
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
     leaving: &HashSet<TransactionHash>,
-    with_endorser_block: bool,
+    room: Room,
     is_over: &dyn Fn() -> bool,
 ) -> Chosen {
     let ls = base.state();
@@ -665,7 +676,7 @@ fn snapshot_at(
         forge_slot,
         recorded_basis,
         max_count,
-        with_endorser_block,
+        room,
         is_over,
         |tx, view, params, rerun| {
             if leaving.contains(&tx.hash) {
@@ -717,7 +728,7 @@ fn forge_snapshot_by(
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     max_count: usize,
-    with_endorser_block: bool,
+    room: Room,
     is_over: &dyn Fn() -> bool,
     verdict: impl FnMut(
         &Transaction,
@@ -730,10 +741,15 @@ fn forge_snapshot_by(
     let ls = base.state();
     let recorded_basis = recorded_basis.filter(|_| !base.is_parent());
     let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
-    let capacity = block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0));
-    let endorser_block = with_endorser_block
-        .then(|| endorser_block_room(ls, forge_slot))
-        .flatten();
+    let capacity = match room {
+        // `Measure.zero` in `prepareBlock`.
+        Room::EndorserBlock => TxMeasure::default(),
+        _ => block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0)),
+    };
+    let endorser_block = match room {
+        Room::Block => None,
+        _ => endorser_block_room(ls, forge_slot),
+    };
     let (chosen, dropped) = select(
         mempool,
         forge_slot,
@@ -1008,7 +1024,7 @@ pub(super) mod tests {
             Some(&basis),
             500,
             &Default::default(),
-            false,
+            Room::Block,
             &|| false,
         )
         .block
@@ -2614,7 +2630,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 Some(&basis),
                 500,
-                false,
+                Room::Block,
                 &|| false,
                 |_, _, _, rerun| {
                     seen.push(rerun);
@@ -2652,7 +2668,7 @@ pub(super) mod tests {
                 SlotNo(slot),
                 recorded,
                 500,
-                false,
+                Room::Block,
                 &|| false,
                 |_, _, params, rerun| {
                     calls.push((params.protocol_version_major, rerun));
@@ -2790,7 +2806,7 @@ pub(super) mod tests {
             SlotNo(ls.first_slot_of_epoch(4) + 10),
             Some(&basis),
             500,
-            false,
+            Room::Block,
             &|| false,
             |_, _, _, _| Ok(0),
         )
@@ -2930,7 +2946,7 @@ pub(super) mod tests {
                 recorded,
                 500,
                 &Default::default(),
-                false,
+                Room::Block,
                 &|| false,
             )
             .block

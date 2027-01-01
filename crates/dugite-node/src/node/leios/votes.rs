@@ -134,7 +134,12 @@ impl Votes {
     }
 
     /// `false`: there is one, or our last final block is past its slot.
-    fn keep(&self, header: Hash32, slot: SlotNo, certificate: LeiosCert) -> bool {
+    pub(in crate::node) fn keep(
+        &self,
+        header: Hash32,
+        slot: SlotNo,
+        certificate: LeiosCert,
+    ) -> bool {
         let mut certificates = self.certificates.lock();
         let new =
             certificates.pruned_at <= Some(slot) && !certificates.by_header.contains_key(&header);

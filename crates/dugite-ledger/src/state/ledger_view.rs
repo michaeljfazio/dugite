@@ -4,13 +4,16 @@
 //! takes a forker at `bcPrevPoint` and reads both the state and the tables from it
 //! (ouroboros-consensus 5.5.0.0 `NodeKernel/Forge.hs` L81-115, L462-476). Usually that is the live
 //! ledger. In a slot battle it is the state BEFORE the newest block, and the live UTxO is the one
-//! AFTER it. [`LedgerView`] is the only thing the forger's selection takes, and it cannot be built
-//! from a state and a UTxO that do not belong together.
+//! AFTER it. Before a block that certifies an endorser block it is the live ledger with the
+//! transactions of that one applied. [`LedgerView`] is the only thing the forger's selection takes,
+//! and it cannot be built from a state and a UTxO that do not belong together.
 
 use super::LedgerState;
 use crate::ledger_seq::LedgerSeq;
+use crate::state::BlockValidationMode;
 use crate::utxo::{UtxoLookup, UtxoSet};
 use dugite_primitives::block::Point;
+use dugite_primitives::leios::EndorserBlock;
 use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
 use std::collections::HashMap;
 
@@ -52,11 +55,41 @@ impl ParentState {
     }
 }
 
+/// The ledger state after the endorser block that the last block announces, which the next block
+/// certifies, and what that changes in the UTxO.
+pub struct EndorsedState {
+    /// It has no UTxO set of its own, as that of [`ParentState`].
+    state: LedgerState,
+    /// `Some`: a transaction made this output. `None`: one spent it.
+    changed: HashMap<TransactionInput, Option<TransactionOutput>>,
+}
+
+impl EndorsedState {
+    /// `applyEndorserBlock` on the state that `ledger` is a copy of
+    /// ([`LedgerState::clone_for_mempool`]), and nothing is validated. `ledger` does not change.
+    pub fn of(ledger: &LedgerState, endorser_block: &EndorserBlock) -> Result<Self, String> {
+        let mut state = ledger.clone_for_mempool();
+        state.keep_outputs_named_by(endorser_block);
+        let diff = state.apply_endorser_block(endorser_block, BlockValidationMode::ApplyOnly)?;
+        state.utxo.utxo_set = UtxoSet::absent();
+        // What one transaction made and another one spent is in both lists.
+        let made = diff
+            .inserts
+            .into_iter()
+            .map(|(i, output)| (i, Some(output)));
+        let mut changed: HashMap<_, _> = made.collect();
+        changed.extend(diff.deletes.into_iter().map(|(input, _)| (input, None)));
+        Ok(EndorsedState { state, changed })
+    }
+}
+
 /// A ledger state with its own UTxO, read through [`UtxoLookup`].
 pub struct LedgerView<'a> {
     state: &'a LedgerState,
     live: &'a UtxoSet,
-    undone: Option<&'a HashMap<TransactionInput, Option<TransactionOutput>>>,
+    /// What is different from `live`.
+    changed: Option<&'a HashMap<TransactionInput, Option<TransactionOutput>>>,
+    is_parent: bool,
 }
 
 impl<'a> LedgerView<'a> {
@@ -65,8 +98,19 @@ impl<'a> LedgerView<'a> {
         LedgerView {
             state: ledger,
             live: &ledger.utxo.utxo_set,
-            undone: None,
+            changed: None,
+            is_parent: false,
         }
+    }
+
+    /// `ledger` after the endorser block of `endorsed`. `None` unless that was made from it.
+    pub fn endorsed(ledger: &'a LedgerState, endorsed: &'a EndorsedState) -> Option<Self> {
+        (ledger.tip.point == endorsed.state.tip.point).then_some(LedgerView {
+            state: &endorsed.state,
+            live: &ledger.utxo.utxo_set,
+            changed: Some(&endorsed.changed),
+            is_parent: false,
+        })
     }
 
     /// `ledger` before its newest block. `None` unless `parent` undoes exactly that block.
@@ -74,7 +118,8 @@ impl<'a> LedgerView<'a> {
         (ledger.tip.point == parent.newest).then_some(LedgerView {
             state: &parent.state,
             live: &ledger.utxo.utxo_set,
-            undone: Some(&parent.undone),
+            changed: Some(&parent.undone),
+            is_parent: true,
         })
     }
 
@@ -85,21 +130,21 @@ impl<'a> LedgerView<'a> {
 
     /// Whether this is the state before the newest block and not the live ledger.
     pub fn is_parent(&self) -> bool {
-        self.undone.is_some()
+        self.is_parent
     }
 }
 
 impl UtxoLookup for LedgerView<'_> {
     fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
-        match self.undone.and_then(|undone| undone.get(input)) {
-            Some(before) => before.clone(),
+        match self.changed.and_then(|changed| changed.get(input)) {
+            Some(output) => output.clone(),
             None => UtxoSet::lookup(self.live, input),
         }
     }
 
     fn contains(&self, input: &TransactionInput) -> bool {
-        match self.undone.and_then(|undone| undone.get(input)) {
-            Some(before) => before.is_some(),
+        match self.changed.and_then(|changed| changed.get(input)) {
+            Some(output) => output.is_some(),
             None => UtxoSet::contains(self.live, input),
         }
     }

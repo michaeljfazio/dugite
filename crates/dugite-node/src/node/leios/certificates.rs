@@ -1,4 +1,5 @@
-//! The certificates of stored blocks, by which the store keeps an endorser block and we fetch it.
+//! The certificates of stored blocks, by which the store keeps an endorser block and we fetch it,
+//! and those for blocks of ours.
 //!
 //! cardano-node verifies the certificate of a block when the block arrives, by the ledger view that
 //! its header was judged by, and only a verified one makes it fetch the endorser block
@@ -8,9 +9,13 @@
 
 use std::time::Duration;
 
+use dugite_ledger::LedgerState;
+use dugite_primitives::block::LeiosCert;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::leios::{Certifiable, LeiosPoint};
+use dugite_primitives::time::SlotNo;
 use dugite_storage::CertifyingBlock;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::fetching::blocking;
 use super::LeiosNet;
@@ -77,11 +82,56 @@ impl LeiosNet {
     }
 }
 
+impl LeiosNet {
+    /// The endorser block that a block of ours at `slot` on `ledger` may certify, and its
+    /// certificate, which we made of the votes (`certifiableTip` and `getLeiosCert` in
+    /// `prepareBlock`, `NodeKernel/Forge.hs`). The rule is that for the headers of peers.
+    pub(in crate::node) fn to_certify(
+        &self,
+        ledger: &LedgerState,
+        slot: SlotNo,
+    ) -> Option<(LeiosPoint, LeiosCert)> {
+        let limits = ledger.leios_header_limits_at(slot.0)?;
+        let announced = ledger.last_eb_announcement?;
+        let Certifiable::AnnouncedAt(at) = ledger.certifiable_at(slot) else {
+            debug!(
+                target: "forge",
+                slot = slot.0,
+                announced = announced.slot.0,
+                "TraceNotCertifiable: the epoch has changed since the last block",
+            );
+            return None;
+        };
+        let earliest = limits.earliest_certification(at);
+        if slot < earliest {
+            debug!(
+                target: "forge",
+                slot = slot.0,
+                announced = at.0,
+                earliest = earliest.0,
+                "TraceNotCertifiable: the last block announced its endorser block too recently",
+            );
+            return None;
+        }
+        let point = LeiosPoint {
+            slot: at,
+            hash: announced.announcement.hash,
+        };
+        let certificate = self.votes.certificate(&announced.header_hash);
+        if certificate.is_none() {
+            info!(
+                target: "forge",
+                slot = slot.0,
+                endorser_block = %point,
+                "TraceNoLeiosCert: too few votes came in time for the endorser block of the last \
+                 block",
+            );
+        }
+        Some((point, certificate?))
+    }
+}
+
 /// Judges the certificate for the block with this header.
 pub(crate) type Judge = Box<
-    dyn FnOnce(
-            &Hash32,
-            &dugite_primitives::block::LeiosCert,
-        ) -> Result<(), dugite_crypto::leios::CertificateError>
-        + Send,
+    dyn FnOnce(&Hash32, &LeiosCert) -> Result<(), dugite_crypto::leios::CertificateError> + Send,
 >;

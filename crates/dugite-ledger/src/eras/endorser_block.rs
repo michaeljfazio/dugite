@@ -3,11 +3,13 @@
 //!
 //! An endorser block is applied to the ledger state after the block that announces it, before the
 //! slot of the next block does anything to it. The state's slot, epoch and parameters are those of
-//! the announcing block. Two callers do that:
+//! the announcing block. Three callers do that:
 //!
 //! - Before a block that certifies it, `applyEndorserBlockNoValidation` (`Dijkstra/Block.hs`
 //!   L149-170). A quorum has judged the transactions, so they are applied as the endorser block
 //!   has them. Only the endorser block itself has to be the announced one.
+//! - Before a block of ours that certifies it, in the same way, on a copy of the state
+//!   ([`crate::state::ledger_view::EndorsedState`]).
 //! - Before a vote, with every check, on a copy of the state ([`BeforeVote`]).
 
 use std::sync::Arc;
@@ -77,6 +79,19 @@ impl LedgerState {
         Ok(diff)
     }
 
+    /// Leave nothing in the UTxO set but the outputs that the transactions name, as far as they
+    /// are there before the first one. For a copy, whose set may be one that cannot change.
+    pub(crate) fn keep_outputs_named_by(&mut self, endorser_block: &EndorserBlock) {
+        let mut outputs = UtxoSet::new();
+        let transactions = endorser_block.transactions.iter();
+        for input in transactions.flat_map(|tx| tx.all_inputs()) {
+            if let Some(output) = self.utxo.utxo_set.lookup(input) {
+                outputs.insert(input.clone(), output);
+            }
+        }
+        self.utxo.utxo_set = outputs;
+    }
+
     /// The limits of EBLEDGERS on all transactions together. It checks them after each
     /// transaction. No transaction has a negative share, so the last check decides.
     fn check_limits(&self, block: &Block, txs_size: u64) -> Result<(), String> {
@@ -139,15 +154,7 @@ impl BeforeVote {
         if state.tip.point.slot() != Some(announced.slot) {
             return Err(invalid("EbAnnouncementSlotMismatch".into()));
         }
-        // The outputs that the transactions name, as far as they are there before the first one.
-        let mut outputs = UtxoSet::new();
-        let transactions = endorser_block.transactions.iter();
-        for input in transactions.flat_map(|tx| tx.all_inputs()) {
-            if let Some(output) = state.utxo.utxo_set.lookup(input) {
-                outputs.insert(input.clone(), output);
-            }
-        }
-        state.utxo.utxo_set = outputs;
+        state.keep_outputs_named_by(endorser_block);
         let mut block = as_block(&announced, endorser_block);
         state
             .check_limits(&block, endorser_block.transactions_size)
