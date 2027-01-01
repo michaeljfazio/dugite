@@ -55,6 +55,7 @@ The configuration file uses PascalCase keys (matching the cardano-node conventio
 | `DiffusionMode` | string | `"InitiatorAndResponder"` | Controls inbound connection acceptance. `"InitiatorAndResponder"` (default): for relays and block producers, accepts inbound N2N connections. `"InitiatorOnly"`: outbound only (no listening port opened), for a node that only follows the chain. Not for a block producer: relays cannot fetch its blocks, and the node logs a warning when it has forging keys |
 | `PeerSharing` | boolean/null | `null` | Enable the peer sharing mini-protocol. When `null` (default), peer sharing is automatically disabled for block producers (when `--shelley-kes-key` is provided) and enabled for relays (cardano-node's default: off when any protocol key file is given). Set explicitly to override. It is also one of the three inputs of the Genesis HAA association mode: with peer sharing off, no ledger peers and no bootstrap peers, the node trusts only its `trustable` local roots (see [Genesis support](../architecture/genesis-support.md)) |
 | `ConsensusMode` | string | `"PraosMode"` | `"PraosMode"` (default) or `"GenesisMode"` (trustless bulk sync) — the values a real cardano-node config actually uses (verified against cardano-node 11.0.1, which rejects any other spelling). `"Praos"` / `"Genesis"` are accepted as dugite-only legacy aliases. The `--consensus-mode` CLI flag, taking `praos` or `genesis`, overrides this field |
+| `PreparedForging` | boolean | `true` | cardano-node's (12.0), for block producers. When `true`, the node chooses the transactions of a block one slot before a slot it leads, and makes the block as soon as the slot begins. If another block is adopted in between, it chooses them again on that one. When `false`, it chooses them when the slot has begun, and its blocks certify and announce no endorser block. It applies at startup only |
 | `ExperimentalHardForksEnabled` | boolean | `false` | cardano-node's. Read, and decides nothing: since cardano-node 12.0 the highest protocol version of a node is fixed in the program. In dugite it is 11 for now: it signals `ProtVer 11 0` in forged headers and stops following a chain that goes to version 12 |
 | `StartAsNonProducingNode` | boolean | `false` | When `true` the node does not forge, even with block-producer credentials. The credentials are still loaded and checked. As in cardano-node, it applies at startup only: a SIGHUP enables forging if the credential files are in place, whatever this says. See [Standby Producers](./block-producer.md#standby-producers-switching-forging-with-sighup) |
 
@@ -481,7 +482,7 @@ How the envelope maps onto the fields above:
 | Envelope | Read as |
 |----------|---------|
 | `Configuration.Protocol.*` | the genesis files and hashes, `RequiresNetworkMagic`, `StartAsNonProducingNode`, `CheckpointsFile`/`CheckpointsFileHash` |
-| `Configuration.Consensus.*` | `ConsensusMode`, `LowLevelGenesisOptions` |
+| `Configuration.Consensus.*` | `ConsensusMode`, `LowLevelGenesisOptions`, `PreparedForging` |
 | `Configuration.Network.DeadlineTargetNumberOf*` | `TargetNumberOf*` |
 | `Configuration.Network.*` (other keys) | `SyncTargetNumberOf*`, `MinBigLedgerPeersForTrustedState`, `DiffusionMode`, `PeerSharing`, `ProtocolIdleTimeout`, `TimeWaitTimeout`, `TxSubmissionInitDelay`, `EgressPollInterval`, `ChainSyncIdleTimeout`; `AcceptedConnectionsLimit` with `HardLimit`/`SoftLimit`/`Delay` |
 | `Configuration.Testing.*` | `ExperimentalHardForksEnabled`, `Test<Era>HardForkAtEpoch` |
@@ -511,7 +512,7 @@ An envelope is **refused** at startup, as cardano-node refuses it, when:
 - `Configuration.Protocol` lacks any of the five genesis files or the hash of any
   of them, or `RequiresNetworkMagic` is not `RequiresNoMagic`/`RequiresMagic`;
 - `ConsensusMode` is not `PraosMode`/`GenesisMode`, or `LowLevelGenesisOptions`
-  is given without `GenesisMode`;
+  is given without `GenesisMode`, or `PreparedForging` is not a boolean;
 - `Network.TxSubmissionLogic` is neither `"V1"` nor `{ "V2": { … } }`, or one of the two
   settings of `V2` is not 1 to 65535;
 - `Leios.AnnouncementAgeLimits` does not have `Send` and `Receive`, neither negative and

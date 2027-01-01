@@ -168,7 +168,7 @@ async fn a_check_that_waits_shows_its_delay() {
 }
 
 /// The forger's task with the real slot clock: slots that begin while a check waits have none
-/// of their own, and are counted.
+/// of their own, but for the one after it, and are counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn slots_that_begin_while_the_forger_waits_are_counted() {
     let (h, tip) = forging_node().await;
@@ -214,7 +214,7 @@ async fn slots_that_begin_while_the_forger_waits_are_counted() {
     }
     assert_eq!(missed(&h), 0, "control");
     let db = h.node.chain_db.write().await;
-    tokio::time::sleep(Duration::from_millis(3500)).await;
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     drop(db);
     tokio::time::sleep(Duration::from_millis(1300)).await;
     let (checks, missed) = (leader_checks(&h), missed(&h));

@@ -14337,7 +14337,7 @@ impl Node {
             self.metrics.clone(),
             &self.consensus,
         );
-        forge_task::Forger::new(
+        let mut forger = forge_task::Forger::new(
             self.forging.clone(),
             context,
             self.mempool.clone(),
@@ -14345,7 +14345,13 @@ impl Node {
             self.era_history.clone(),
             self.ledger_halt.subscribe(),
             self.config.node_protocol_version(),
-        )
+        );
+        forger.prepares = self.config.prepares_blocks();
+        #[cfg(test)]
+        {
+            forger.panics = self.panic_for_test.clone();
+        }
+        forger
     }
 }
 

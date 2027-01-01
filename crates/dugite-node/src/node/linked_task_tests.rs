@@ -128,6 +128,30 @@ fn a_panic_in_the_block_runner_stops_the_node() {
     });
 }
 
+/// The whole node: a panic in the forger, in the middle of a check and with the credentials in
+/// its hands, ends `run` with the cause.
+#[test]
+fn a_panic_in_the_forger_stops_the_node() {
+    with_hang_guard("forger_panics", || async {
+        let (mut h, target) = node_without_peers(|_| {}).await;
+        h.enable_forging().await;
+        let panics = h.node.panic_for_test.clone();
+        let run = async {
+            tokio::time::timeout(Duration::from_secs(60), h.node.run())
+                .await
+                .expect("the node runs on without its forger")
+        };
+        let (ended, ()) = tokio::join!(run, async {
+            once_up(|| UnixStream::connect(&target.socket)).await;
+            panics.forger.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(
+            ended.unwrap_err().to_string(),
+            "the task 'forging' panicked: test: the forger"
+        );
+    });
+}
+
 /// The whole node: a ChainSync client that panics while it changes what all
 /// clients share stops the node. Its own clean-up, which uses the same lock as
 /// it unwinds, does not abort the process first.

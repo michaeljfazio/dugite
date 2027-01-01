@@ -159,7 +159,7 @@ As in cardano-node, every `SIGHUP` re-reads the credential files, the BLS key fi
 
 To demote a producer, move, rename or delete one of the files, send `SIGHUP`, and wait for `block forging is disabled` in the log. From that line on the node runs no leadership check and forges no block, one in progress included. To promote a standby, put the files in place and send `SIGHUP`. A rotated KES key and certificate are picked up the same way.
 
-Nor does the node make a block in the slot in which it starts, because it may have made one in that slot before. cardano-node checks that slot again.
+Nor does the node make a block in the slot in which it starts, because it may have made one in that slot before. cardano-node checks that slot again. It does not know the slots of its last run beyond that one: if you set the clock of the machine back, wait until it has passed the time at which the node stopped before you start the node, or it can make a second block in a slot.
 
 `dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. A block of its own that the node refuses, or cannot store, is an `ERROR` in the log and counts in `dugite_forge_failures_total`; the node goes on with the next slot. The blocks that its own header or ledger rules refused also count in `dugite_forged_blocks_refused_total`, apart from the headers of peers.
 

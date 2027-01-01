@@ -866,9 +866,13 @@ fn read_consensus(configuration: &Map<String, Value>, flat: &mut Map<String, Val
     if consensus.contains_key("LowLevelGenesisOptions") && mode != Some("GenesisMode") {
         bail!("LowLevelGenesisOptions is only valid when ConsensusMode is GenesisMode");
     }
+    // A `null` is refused here, and is as good as no key in the flat form (`.:?`).
+    if let Some(other) = consensus.get("PreparedForging").filter(|v| !v.is_boolean()) {
+        bail!("Consensus.PreparedForging: expected a boolean, got {other}");
+    }
     copy_keys(
         consensus,
-        &["ConsensusMode", "LowLevelGenesisOptions"],
+        &["ConsensusMode", "LowLevelGenesisOptions", "PreparedForging"],
         flat,
     );
     Ok(())
@@ -1259,6 +1263,24 @@ mod tests {
             e.contains("only valid when ConsensusMode is GenesisMode"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn prepared_forging_is_a_boolean_in_its_section() {
+        for body in [
+            json!({ "Protocol": protocol(), "Consensus": { "PreparedForging": false } }),
+            // Flat under `Configuration`, as in an older file.
+            json!({ "Protocol": protocol(), "PreparedForging": false }),
+        ] {
+            let read = read_envelope(&envelope(body)).unwrap();
+            assert_eq!(read.flat["PreparedForging"], false);
+        }
+        for other in [json!(1), json!("false"), Value::Null] {
+            let e = err(envelope(json!({
+                "Protocol": protocol(), "Consensus": { "PreparedForging": other }
+            })));
+            assert!(e.contains("PreparedForging: expected a boolean"), "{e}");
+        }
     }
 
     /// `Migrate.hs` `moveDijkstraGenesis`: formats 2 to 4 have the Dijkstra genesis under

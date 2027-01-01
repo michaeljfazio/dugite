@@ -109,6 +109,19 @@ impl Task {
         }
     }
 
+    /// As the run loop does it: the copy of the ledger is made before the forger goes on.
+    async fn process(&mut self, own: OwnBlock) {
+        let (held, _) = tokio::sync::oneshot::channel();
+        let OwnBlock { block, processed } = own;
+        let own = OwnBlock {
+            block,
+            processed: held,
+        };
+        self.h.node.apply_own_block(own).await;
+        self.h.node.copy_ledger_for_forger().await;
+        drop(processed);
+    }
+
     async fn no_block(&mut self) {
         let next = tokio::time::timeout(QUIET, self.blocks.recv()).await;
         assert!(next.is_err(), "{next:?}");
@@ -189,6 +202,39 @@ async fn the_task_waits_for_what_becomes_of_its_block() {
     t.stop.send_replace(true);
     let ended = tokio::time::timeout(SOON, &mut t.task).await;
     ended.expect("the task ends").expect("without a panic");
+}
+
+/// Our block took three slots to process, as the first of an epoch can, and we lead the slot after
+/// it too. Its block is made late, on the one before, and has no transactions: there was no time to
+/// choose any. The slots between it and the current one are lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_slot_after_a_slow_block_of_ours_is_not_lost() {
+    let (h, tip) = producer().await;
+    let mut leads = leader_slot(&h, tip + 2).await;
+    while leader_slot(&h, leads + 1).await != leads + 1 {
+        leads = leader_slot(&h, leads + 1).await;
+    }
+    h.node.copy_ledger_for_forger().await;
+    let mut t = Task::of(h);
+    t.in_slot(leads - 1);
+    t.slot(leads);
+    let own = t.own_block().await;
+    let first = own.block.clone();
+    assert_eq!(first.slot(), SlotNo(leads));
+    let checks = t.checks();
+    pooled(&t.h, 1);
+    t.slot(leads + 3);
+    t.process(own).await;
+
+    let late = t.own_block().await;
+    assert_eq!(late.block.slot(), SlotNo(leads + 1));
+    assert_eq!(late.block.prev_hash(), first.hash());
+    assert_eq!(txs(&late.block), []);
+    assert_eq!(t.checks(), checks + 1);
+    t.process(late).await;
+    t.checked(checks + 2).await;
+    // Slot `leads + 2` alone.
+    assert_eq!(count(&t.h.node.metrics.forge_slots_missed_total), 1);
 }
 
 /// Two blocks for one slot stay impossible over a restart: the process before may have made one
@@ -281,6 +327,30 @@ async fn a_prepared_block_is_taken_on_its_own_predecessor_only() {
     }
 }
 
+/// With `PreparedForging` false the transactions are chosen when the slot has begun, and one that
+/// came just before it is in the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_prepared_forging_nothing_is_chosen_before_the_slot() {
+    for prepares in [true, false] {
+        let (mut h, tip) = producer().await;
+        h.node.config.prepared_forging = Some(prepares);
+        let first = pooled(&h, 1);
+        let leads = leader_slot(&h, tip + 1).await;
+        h.node.copy_ledger_for_forger().await;
+        let forging = h.node.forging.clone();
+        let session = forging.begin().await.expect("credentials");
+        let forger = h.node.forger();
+        forger.prepare(&session, SlotNo(leads), &|| false).await;
+        let second = pooled(&h, 2);
+        let ours = h.node.forger().forge(&session, SlotNo(leads)).await;
+        let ours = txs(&ours.expect("we lead the slot"));
+        match prepares {
+            true => assert_eq!(ours, [first], "control"),
+            false => assert_eq!(ours, [first, second]),
+        }
+    }
+}
+
 /// What was prepared for one slot goes into no other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepared_block_is_for_its_slot_only() {
@@ -307,9 +377,9 @@ async fn preparing_ends_when_the_slot_begins() {
     h.node.copy_ledger_for_forger().await;
     let forging = h.node.forging.clone();
     let session = forging.begin().await.expect("credentials");
-    // Asked once at the start, and before each transaction.
+    // Asked before each transaction.
     let asked = AtomicU64::new(0);
-    let begins = || asked.fetch_add(1, Ordering::SeqCst) == 3;
+    let begins = || asked.fetch_add(1, Ordering::SeqCst) >= 2;
     let forger = h.node.forger();
     forger.prepare(&session, SlotNo(leads), &begins).await;
     let ours = h.node.forger().forge(&session, SlotNo(leads)).await;

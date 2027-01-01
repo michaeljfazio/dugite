@@ -198,6 +198,9 @@ pub fn reload_partition(old: &NodeConfig, new: &NodeConfig) -> ReloadPlan {
     check_restart_required!(experimental_hard_forks_enabled);
     check_restart_required!(start_as_non_producing_node);
     check_restart_required!(consensus_mode);
+    if old.prepares_blocks() != new.prepares_blocks() {
+        plan.ignored.push("prepared_forging");
+    }
 
     plan
 }
