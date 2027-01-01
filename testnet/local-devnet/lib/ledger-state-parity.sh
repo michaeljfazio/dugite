@@ -47,6 +47,12 @@ lsp_record() { # <epoch> <phase> <verdict> <block> <hash> <note>
         >> "$LSP_DIR/samples.tsv"
 }
 
+# The deposits of the pools in the genesis file: the one difference that the comparison knows, in
+# epoch 0 only. Without a genesis file nothing is known.
+lsp_genesis_pool_deposits() {
+    jq '(.staking.pools // {} | length) * .protocolParams.poolDeposit' "${LD_GENESIS:-}/shelley-genesis.json" 2>/dev/null || echo 0
+}
+
 # lsp_sample <epoch> <phase> — one line in samples.tsv, whatever happens.
 lsp_sample() {
     local epoch="$1" phase="$2" dir="$LSP_DIR/e$1-$2" i a b e block hash dpid drc crc rc red
@@ -72,7 +78,7 @@ lsp_sample() {
             || { why="cardano-node's query failed, code $crc"; continue; }
         [ "$drc" = 0 ] && [ -s "$dir/dugite" ] \
             || { why="dugite's query failed, code $drc"; donly=$((donly + 1)); continue; }
-        python3 "$LSP_COMPARE" sample "$dir/dugite" "$dir/cardano-node" > "$dir/fields.tsv" 2>&1; rc=$?
+        python3 "$LSP_COMPARE" sample "$dir/dugite" "$dir/cardano-node" "$(lsp_genesis_pool_deposits)" > "$dir/fields.tsv" 2>&1; rc=$?
         python3 "$LSP_COMPARE" red "$dir/cardano-node" > "$dir/red.tsv" 2>&1; red=$?
         case $rc in
             0) lsp_record "$epoch" "$phase" PASS "$block" "$hash" "" ;;

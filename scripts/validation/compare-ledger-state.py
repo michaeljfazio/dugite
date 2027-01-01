@@ -134,6 +134,10 @@ def load(path: str) -> bytes:
         b = bytes.fromhex(text.decode())
     if head(b, 0)[:2] != (4, 7):
         raise Unreadable("not a NewEpochState (an array of 7)")
+    if head(b, at(b, (1,)))[0] != 0:
+        raise Unreadable(
+            "the layout of cardano-node 11, which has no slot before the epoch"
+        )
     if end(b, 0) != len(b):
         raise Unreadable(f"{len(b) - end(b, 0)} bytes left over")
     return b
@@ -141,7 +145,11 @@ def load(path: str) -> bytes:
 
 # ---- The fields --------------------------------------------------------------
 
-LS = (3, 1)  # esLState
+# The layout of cardano-node 12.0.1, the same in Conway and Dijkstra (cardano-ledger 12.0.1,
+# Shelley/LedgerState/Types.hs L396-406 NewEpochState, L507-513 LedgerState): the slot of the last
+# TICK comes first, the pool distribution is gone, and the last announcement of an endorser block
+# is behind the UTxO state.
+LS = (4, 1)  # esLState
 VSTATE = (*LS, 0, 0)
 GOV = (*LS, 1, 3)  # ConwayGovState
 PULSER = (*GOV, 6)
@@ -152,10 +160,11 @@ ENACT = (*RATIFY, 0)  # EnactState
 # name: (path, kind). map, seq and opt: the number of entries; num: the number
 # itself; val: a record or a value that is never empty.
 FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
-    "epoch": ((0,), "val"),
-    "blocks-made-before": ((1,), "map"),
-    "blocks-made": ((2,), "map"),
-    "treasury,reserves": ((3, 0), "val"),
+    "last-tick-slot": ((0,), "num"),
+    "epoch": ((1,), "val"),
+    "blocks-made-before": ((2,), "map"),
+    "blocks-made": ((3,), "map"),
+    "treasury,reserves": ((4, 0), "val"),
     "DReps": ((*VSTATE, 0), "map"),
     "committee-state": ((*VSTATE, 1), "map"),
     "dormant-epochs": ((*VSTATE, 2), "num"),
@@ -190,10 +199,10 @@ FIELDS: dict[str, tuple[tuple[int, ...], str]] = {
     "ratify.delayed": ((*RATIFY, 3), "val"),
     "instant-stake": ((*LS, 1, 4), "val"),
     "donation": ((*LS, 1, 5), "num"),
-    "snapshots": ((3, 2), "val"),
-    "non-myopic": ((3, 3), "val"),
-    "reward-update": ((4,), "opt"),
-    "pool-distribution": ((5,), "val"),
+    "last-endorser-block-announcement": ((*LS, 2), "opt"),
+    "snapshots": ((4, 2), "val"),
+    "non-myopic": ((4, 3), "val"),
+    "reward-update": ((5,), "opt"),
     "stashed-AVVM": ((6,), "val"),
 }
 
@@ -309,7 +318,32 @@ def report(rows) -> None:
         print("\t".join(row))
 
 
-def sample(dugite: str, cardano: str) -> int:
+def genesis_pool_deposits(
+    a: bytes, b: bytes, rows: list[tuple[str, str, str, str]], amount: int
+) -> list[tuple[str, str, str, str]]:
+    """The one difference that is known: `deposited` in epoch 0.
+
+    cardano-node gives the pools of the genesis file a deposit, but adds it to the pot only at
+    the first boundary (cardano-ledger 12.0.1, Shelley/Transition.hs L555-569 and
+    Conway/Rules/Epoch.hs L357). dugite's reply has it from the start. Everything else has to be
+    equal: dugite's reply with cardano-node's number in it is cardano-node's reply."""
+    epoch, path = FIELDS["epoch"][0], FIELDS["deposited"][0]
+    p, q = at(a, path), at(b, path)
+    numbers = [head(a, at(a, epoch)), head(b, at(b, epoch)), head(a, p), head(b, q)]
+    if amount <= 0 or any(n[0] != 0 for n in numbers):
+        return rows
+    (_, e1, _), (_, e2, _), (_, x, _), (_, y, _) = numbers
+    same = a[:p] + b[q : end(b, q)] + a[end(a, p) :] == b
+    if (e1, e2) != (0, 0) or x - y != amount or not same:
+        return rows
+    note = f"dugite has the deposits of the genesis pools, {amount}, before the first boundary"
+    return [
+        ("KNOWN", r[1], r[2], note) if r[1] in ("deposited", "whole-reply") else r
+        for r in rows
+    ]
+
+
+def sample(dugite: str, cardano: str, pool_deposits: int = 0) -> int:
     try:
         b = load(cardano)
         compare(b, b)  # the paths fit this reply
@@ -317,7 +351,8 @@ def sample(dugite: str, cardano: str) -> int:
         report([("UNREADABLE", "cardano-node", "-", f"{type(e).__name__}: {e}")])
         return 3
     try:
-        rows = compare(load(dugite), b)
+        a = load(dugite)
+        rows = genesis_pool_deposits(a, b, compare(a, b), pool_deposits)
     except READ_ERRORS as e:
         note = f"dugite's reply cannot be read, cardano-node's can: {type(e).__name__}: {e}"
         report([("FAIL", "whole-reply", "-", note)])
@@ -398,8 +433,10 @@ def round_verdict(
         bad = [f"{r[1]} {r[2]}: {r[3]}" for r in rows if r[0] == "FAIL"]
         if verdict == "PASS" and not bad and rows:
             empty = " ".join(r[1] for r in rows if r[0] == "EMPTY")
+            known = [r[3] for r in rows if r[0] == "KNOWN"]
+            equal = f"equal except: {known[0]}" if known else "equal"
             detail = (
-                f"{where}: whole reply equal; empty on both sides: {empty or 'none'}"
+                f"{where}: whole reply {equal}; empty on both sides: {empty or 'none'}"
             )
             out.append(("PASS", name, detail))
         else:
@@ -433,8 +470,8 @@ def round_verdict(
 
 
 def command(argv: list[str]) -> int:
-    if len(argv) == 3 and argv[0] == "sample":
-        return sample(argv[1], argv[2])
+    if len(argv) in (3, 4) and argv[0] == "sample":
+        return sample(argv[1], argv[2], int(argv[3]) if len(argv) == 4 else 0)
     if len(argv) == 2 and argv[0] == "red":
         return red(argv[1])
     if len(argv) == 5 and argv[0] == "round" and argv[3] == "--need":
