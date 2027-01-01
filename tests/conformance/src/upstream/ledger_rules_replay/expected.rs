@@ -15,6 +15,9 @@
 //!   entry pins dugite's decode error text, the signal's SHA-256 and whether Haskell's
 //!   (in-memory) rule accepted the vector; its issue column is `-`.
 //!
+//! * an **import refused** (`IMPORT_REFUSED ...`): the vector's state is not one a chain gives, see
+//!   [`IMPORT_REFUSED_CONSTITUTION`]; its issue column is `-`.
+//!
 //! The gate fails on:
 //!
 //! * an **unknown id** — a divergence with no entry (a new regression, or a new
@@ -85,10 +88,20 @@ pub fn manifest_tag() -> Result<String, String> {
 /// checked against GitHub by `scripts/node-diversity/check-expected-issues.sh`
 /// (open, in this repository, titled as here), so a closed, missing or retitled
 /// issue fails the CI gate. Every issue [`issue_for`] can return is listed.
-pub const ISSUE_TITLES: &[(u64, &str)] = &[(
-    1197,
-    "ledger: mark snapshot keeps delegations of zero-stake credentials",
-)];
+pub const ISSUE_TITLES: &[(u64, &str)] = &[
+    (
+        1197,
+        "ledger: mark snapshot keeps delegations of zero-stake credentials",
+    ),
+    (
+        2296,
+        "n2c: some failures of a refused transaction are told as text, not as cardano-node's own failure",
+    ),
+    (
+        2297,
+        "n2c: script collection errors are left out of a rejection when another rule failed first",
+    ),
+];
 
 /// The vectors whose signal the Haskell WIRE decoder refuses, and why. The only vectors
 /// that may be recorded as a decode rejection; regeneration refuses any other decode
@@ -115,39 +128,14 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[(
 ///   Alonzo no rule checks metadata size (`validateAlonzoTxAuxData` checks scripts
 ///   only), so the wire decoder is the node's only guard.
 ///
+/// The sources cited are the same in cardano-ledger 12.0.1, whose vectors these are. Dijkstra
+/// refuses the metadata text as well.
+///
 /// Ids are positional and the ImpSpec is randomised (no seed), so a corpus bump can put
 /// another vector under an id. Each entry is therefore bound to what was reviewed: the
 /// corpus tag, the SHA-256 of the signal bytes, Haskell's rule verdict and the EXACT
 /// decode error text. [`decode_reject_check`] requires all of them.
 pub const DECODE_REJECT_VECTORS: &[DecodeRejectVector] = &[
-    DecodeRejectVector {
-        id: "LEDGER/test_6164",
-        corpus_tag: "conformance-corpus-v20261217-144327",
-        sig_sha256: "6f652f1b31bb10fc8643782c1004253bfc3dad548635f7f8c658d84c642b59bd",
-        rule: HaskellRule::Rejected,
-        error: DECODE_REJECT_PV13_ERROR,
-    },
-    DecodeRejectVector {
-        id: "LEDGER/test_6168",
-        corpus_tag: "conformance-corpus-v20261217-144327",
-        sig_sha256: "cdd2e247947fea109efdbe156395534b2599df7a94f47ab0774af4767d8e494e",
-        rule: HaskellRule::Rejected,
-        error: DECODE_REJECT_PV13_ERROR,
-    },
-    // Metadata label 1 is a 495-byte text string.
-    DecodeRejectVector {
-        id: "LEDGER/test_7998",
-        corpus_tag: "conformance-corpus-v20261217-144327",
-        sig_sha256: "64432baa5918a71ace08f9a899a863fe1b3582531272484247715c6e391751ef",
-        rule: HaskellRule::Accepted,
-        error: DECODE_REJECT_METADATUM_TEXT_ERROR,
-    },
-];
-
-/// The same of the vectors of cardano-node 12.0.1, which `manifest.toml` does not pin yet: when it
-/// does, they take the place of [`DECODE_REJECT_VECTORS`]. The sources cited there are the same in
-/// cardano-ledger 12.0.1 for Conway. The metadata text is refused in Dijkstra as well.
-pub const DECODE_REJECT_VECTORS_12_0_1: &[DecodeRejectVector] = &[
     DecodeRejectVector {
         id: "LEDGER/test_1355",
         corpus_tag: CORPUS_12_0_1,
@@ -179,8 +167,8 @@ pub const DECODE_REJECT_VECTORS_12_0_1: &[DecodeRejectVector] = &[
     },
 ];
 
-/// The release tag of the vectors of cardano-node 12.0.1.
-pub const CORPUS_12_0_1: &str = "conformance-corpus-v20261231-203432";
+/// The corpus the entries were reviewed on. Its ledger-rules vectors are of cardano-node 12.0.1.
+const CORPUS_12_0_1: &str = "conformance-corpus-v20261231-203432";
 
 const DECODE_REJECT_PV13_ERROR: &str =
     "CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12";
@@ -215,12 +203,7 @@ impl DecodeRejectVector {
 /// result is the one the pinned rule verdict, signal digest and error text produce.
 /// `Err` names what differs.
 pub fn decode_reject_check(id: &str, tag: &str, observed: &str) -> Result<(), String> {
-    let listed = if tag == CORPUS_12_0_1 {
-        DECODE_REJECT_VECTORS_12_0_1
-    } else {
-        DECODE_REJECT_VECTORS
-    };
-    let Some(v) = listed.iter().find(|v| v.id == id) else {
+    let Some(v) = DECODE_REJECT_VECTORS.iter().find(|v| v.id == id) else {
         return Err(format!(
             "the transaction does not decode and the vector is not one of the \
              DECODE_REJECT_VECTORS: {observed}"
@@ -243,6 +226,38 @@ pub fn decode_reject_check(id: &str, tag: &str, observed: &str) -> Result<(), St
     Ok(())
 }
 
+/// The one refusal of an imported state that may be recorded.
+///
+/// The ImpSpec of Dijkstra writes another constitution into the enact state by hand, for the
+/// guardrails script of its proposals. The enact state is then not the one that the DRep pulser
+/// carries, which no chain gives, and the production importer refuses it. Such a vector is not
+/// compared at all: it is recorded, so that their number cannot grow unseen, and any other refusal
+/// stays a harness error.
+pub const IMPORT_REFUSED_CONSTITUTION: &str = "import refused: applying the imported DRep \
+     pulser's plan produces a governance state that differs from the enact state it carries in: \
+     constitution";
+
+/// The observed result for a state the importer refuses.
+pub fn import_refused_observed(msg: &str) -> String {
+    format!("IMPORT_REFUSED {msg}")
+}
+
+/// Whether `observed` is the reviewed refusal of an import.
+pub fn import_refused_check(observed: &str) -> Result<(), String> {
+    if observed == import_refused_observed(IMPORT_REFUSED_CONSTITUTION) {
+        Ok(())
+    } else {
+        Err(format!("not the reviewed refusal of an import: {observed}"))
+    }
+}
+
+/// Whether a result carries no issue: both sides refuse, or nothing could be compared.
+fn has_no_issue(observed: &str) -> bool {
+    observed.starts_with("AGREED_REJECT")
+        || observed.starts_with("IMPORT_REFUSED")
+        || is_decode_reject(observed)
+}
+
 /// Whether `observed` is a decode-rejection result (either class).
 pub fn is_decode_reject(observed: &str) -> bool {
     observed.starts_with("DECODE_REJECT")
@@ -263,6 +278,10 @@ pub const CORPUS_COUNTS: &[(&str, &[EraCount])] = &[
     (
         "conformance-corpus-v20261217-144327",
         &[(Era::Conway, 7992, 559)],
+    ),
+    (
+        CORPUS_12_0_1,
+        &[(Era::Conway, 8365, 684), (Era::Dijkstra, 11235, 871)],
     ),
 ];
 
@@ -331,10 +350,10 @@ impl Expected {
                     n + 1
                 ));
             };
-            let agreed = obs.starts_with("AGREED_REJECT") || is_decode_reject(obs);
+            let agreed = has_no_issue(obs);
             if agreed && issue != "-" {
                 return Err(format!(
-                    "line {}: {id}: an agreed rejection has no issue",
+                    "line {}: {id}: an agreed rejection, or a state that cannot be imported, has no issue",
                     n + 1
                 ));
             }
@@ -383,6 +402,9 @@ impl Expected {
              # an entry without an issue. A DECODE_REJECT[_RULE_ACCEPTED] is the Haskell wire decoder's\n\
              # refusal of those exact signal bytes, which dugite shares; only the vectors named in\n\
              # expected.rs DECODE_REJECT_VECTORS may carry one, with the cardano-ledger source cited there.\n\
+             # IMPORT_REFUSED: the ImpSpec wrote a state by hand that no chain gives; nothing is compared.\n\
+             # REASON_DIFFERS: both refuse, the lists of failures differ (constructor tags; `text` is a\n\
+             # failure that dugite can only tell in words).\n\
              # Regenerate only to RECORD a reviewed change (see expected.rs).\n",
         );
         s.push_str(&format!("# corpus: {}\n", self.corpus_tag));
@@ -446,11 +468,19 @@ impl Expected {
 ///   an error until an issue is filed for it and a rule keyed by vector id is
 ///   added here (the observed result does not carry the transaction).
 ///
-/// `Ok(None)` for an `AGREED_REJECT` or `DECODE_REJECT` (no issue). `Err` for a result that fits
+/// * `#2296` and `#2297`: lists of failures that differ, see [`issue_for_reasons`]. A list with
+///   the same failures in another order has no issue.
+///
+/// `Ok(None)` for an `AGREED_REJECT`, `DECODE_REJECT` or `IMPORT_REFUSED` (no issue). `Err` for a result that fits
 /// none of these: regeneration then fails instead of inventing an issue.
 pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
-    if observed.starts_with("AGREED_REJECT") || is_decode_reject(observed) {
+    if has_no_issue(observed) {
         return Ok(None);
+    }
+    if let Some(lists) = observed.strip_prefix("REASON_DIFFERS ") {
+        return issue_for_reasons(lists)
+            .map(Some)
+            .ok_or_else(|| format!("{id}: no issue covers `{observed}`"));
     }
     // `#1197` covers a result only when EVERY class it differs in is one it
     // explains: a mark-snapshot delegation difference. Another class alongside
@@ -471,6 +501,43 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     Err(format!("{id}: no issue covers `{observed}`"))
 }
 
+/// The issues of two lists of failures, `dugite=<paths> haskell=<paths> pre=none #<digest>`.
+///
+/// What both sides tell with a tag is taken out first. Then there may be left, on our side, only
+/// text (`#2296`), and on Haskell's the failures it stands for. CollectErrors (`1.0.0`) beside
+/// other failures is missing with us because we stop after phase 1 (`#2297`). Anything else is
+/// unexplained: a failure of ours that Haskell does not have, or one of Haskell's that we do not
+/// tell at all.
+fn issue_for_reasons(lists: &str) -> Option<String> {
+    let of = |tag: &str| -> Option<Vec<&str>> {
+        let paths = lists.split_whitespace().find_map(|w| w.strip_prefix(tag))?;
+        Some(paths.split('+').collect())
+    };
+    let (ours, mut theirs) = (of("dugite=")?, of("haskell=")?);
+    if of("pre=")? != ["none"] {
+        return None;
+    }
+    let others = theirs.len() > 1;
+    let mut text = false;
+    for path in ours {
+        if path == "text" {
+            text = true;
+        } else {
+            theirs.remove(theirs.iter().position(|p| *p == path)?);
+        }
+    }
+    let collection = others && theirs.contains(&"1.0.0");
+    if collection {
+        theirs.retain(|p| *p != "1.0.0");
+    }
+    match (text, collection, theirs.is_empty()) {
+        (true, false, false) => Some("#2296".into()),
+        (true, true, false) => Some("#2296,#2297".into()),
+        (false, true, true) => Some("#2297".into()),
+        _ => None,
+    }
+}
+
 /// The entry to record for a vector's verdict, or `None` for a plain match. `Err`
 /// when a result fits no issue (regeneration then fails; it never invents one).
 pub fn entry_for(id: &str, verdict: &Verdict) -> Result<Option<Entry>, String> {
@@ -480,6 +547,13 @@ pub fn entry_for(id: &str, verdict: &Verdict) -> Result<Option<Entry>, String> {
         Verdict::DecodeReject(o) => {
             decode_reject_check(id, &manifest_tag()?, o)
                 .map_err(|e| format!("{id}: a harness error, never recorded: {e}"))?;
+            Ok(Some(Entry {
+                observed: o.clone(),
+                issue: "-".into(),
+            }))
+        }
+        Verdict::ImportRefused(o) => {
+            import_refused_check(o).map_err(|e| format!("{id}: a harness error: {e}"))?;
             Ok(Some(Entry {
                 observed: o.clone(),
                 issue: "-".into(),
@@ -559,25 +633,39 @@ pub fn gate(expected: &Expected, id: &str, verdict: &Verdict) -> Gate {
                 decode_reject_check(id, &expected.corpus_tag, o).expect_err("checked above"),
             )
         }
+        // The one reviewed refusal of an import is judged like any other result.
+        (Verdict::ImportRefused(o), _) if import_refused_check(o).is_err() => {
+            Gate::HarnessError(import_refused_check(o).expect_err("checked above"))
+        }
         (Verdict::Match | Verdict::SameReject, None) => Gate::Ok,
         (Verdict::Match | Verdict::SameReject, Some(r)) => Gate::NowMatches {
             recorded: r.clone(),
         },
-        (Verdict::Diverges(o) | Verdict::AgreedReject(o) | Verdict::DecodeReject(o), None) => {
-            Gate::Unknown {
-                observed: o.clone(),
-            }
-        }
-        (Verdict::Diverges(o) | Verdict::AgreedReject(o) | Verdict::DecodeReject(o), Some(r))
-            if o == r =>
-        {
-            Gate::Ok
-        }
-        (Verdict::Diverges(o) | Verdict::AgreedReject(o) | Verdict::DecodeReject(o), Some(r)) => {
-            Gate::Changed {
-                recorded: r.clone(),
-                observed: o.clone(),
-            }
-        }
+        (
+            Verdict::Diverges(o)
+            | Verdict::AgreedReject(o)
+            | Verdict::DecodeReject(o)
+            | Verdict::ImportRefused(o),
+            None,
+        ) => Gate::Unknown {
+            observed: o.clone(),
+        },
+        (
+            Verdict::Diverges(o)
+            | Verdict::AgreedReject(o)
+            | Verdict::DecodeReject(o)
+            | Verdict::ImportRefused(o),
+            Some(r),
+        ) if o == r => Gate::Ok,
+        (
+            Verdict::Diverges(o)
+            | Verdict::AgreedReject(o)
+            | Verdict::DecodeReject(o)
+            | Verdict::ImportRefused(o),
+            Some(r),
+        ) => Gate::Changed {
+            recorded: r.clone(),
+            observed: o.clone(),
+        },
     }
 }

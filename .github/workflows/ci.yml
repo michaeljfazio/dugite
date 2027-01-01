@@ -209,7 +209,8 @@ jobs:
       - name: Download upstream conformance fixtures
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo xtask download-upstream-fixtures
+        # The ledger-rules vectors take about 13 GiB unpacked.
+        run: cargo xtask download-upstream-fixtures && df -h /
 
       - name: Run the full UPLC evaluation conformance suite
         env:
@@ -347,7 +348,8 @@ jobs:
       - name: Download upstream conformance fixtures
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo xtask download-upstream-fixtures
+        # The ledger-rules vectors take about 13 GiB unpacked.
+        run: cargo xtask download-upstream-fixtures && df -h /
 
       # Run the conformance suite alongside the rest of the workspace so the
       # lines it covers in `dugite-crypto` (v13 VRF), `dugite-uplc` (builtins,

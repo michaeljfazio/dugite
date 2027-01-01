@@ -313,6 +313,8 @@ struct Tally {
     /// Listed decode rejections of a vector Haskell's in-memory rule ACCEPTED: the
     /// node's wire decoder refuses those bytes, so no rule result is compared.
     decode_reject_rule_accepted: usize,
+    /// The importer refuses the state the ImpSpec wrote by hand: nothing is compared.
+    import_refused: usize,
     harness_errors: usize,
     counts: Counts,
 }
@@ -560,6 +562,11 @@ fn run_checks(dir: &Path, selection: Selection) {
         .filter(|d| is_replayed_dir(d) == (selection == Selection::Replayed))
         .collect();
 
+    if test_cases.is_empty() && selection == Selection::DecodeOnly {
+        // The conformance suite of cardano-ledger 12.0.1 has no tests of single rules any more.
+        eprintln!("[ledger-rules] no vector of a rule that is only decoded");
+        return;
+    }
     if test_cases.is_empty() {
         eprintln!(
             "[ledger-rules] SKIP: no test-case directories found under {} \
@@ -651,12 +658,7 @@ fn run_checks(dir: &Path, selection: Selection) {
                     Verdict::AgreedReject(_) => t.agreed_reject += 1,
                     // An unlisted (or unreviewed) decode rejection is a harness error.
                     Verdict::DecodeReject(o) => {
-                        // Only the vectors of 12.0.1 are surveyed, which no manifest pins yet.
-                        let tag = if survey {
-                            expected::CORPUS_12_0_1.to_string()
-                        } else {
-                            expected::manifest_tag().unwrap_or_default()
-                        };
+                        let tag = expected::manifest_tag().unwrap_or_default();
                         if expected::decode_reject_check(&id, &tag, o).is_ok() {
                             if o.starts_with("DECODE_REJECT_RULE_ACCEPTED") {
                                 t.decode_reject_rule_accepted += 1
@@ -674,7 +676,10 @@ fn run_checks(dir: &Path, selection: Selection) {
                             .or_insert((0, id.clone()))
                             .0 += 1;
                     }
-                    Verdict::HarnessError(_) => t.harness_errors += 1,
+                    Verdict::ImportRefused(o) if expected::import_refused_check(o).is_ok() => {
+                        t.import_refused += 1
+                    }
+                    Verdict::ImportRefused(_) | Verdict::HarnessError(_) => t.harness_errors += 1,
                 }
                 // The entry to record; a harness error or a result that fits no
                 // issue is a failure (and blocks regeneration), never a placeholder.
@@ -740,7 +745,7 @@ fn run_checks(dir: &Path, selection: Selection) {
         );
         for (rule, t) in &tallies {
             eprintln!(
-                "[ledger-rules]   {rule}: applied {} · matched {} · same reject {} · agreed-reject {} · decode-reject {} · decode-reject (rule accepted, not compared) {} · diverged {} · harness errors {}",
+                "[ledger-rules]   {rule}: applied {} · matched {} · same reject {} · agreed-reject {} · decode-reject {} · decode-reject (rule accepted, not compared) {} · diverged {} · import refused (not compared) {} · harness errors {}",
                 t.applied,
                 t.matched,
                 t.same_reject,
@@ -748,6 +753,7 @@ fn run_checks(dir: &Path, selection: Selection) {
                 t.decode_reject,
                 t.decode_reject_rule_accepted,
                 t.diverged,
+                t.import_refused,
                 t.harness_errors
             );
             let c = t.counts;

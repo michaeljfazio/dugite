@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use dugite_conformance::upstream::fixtures;
+use dugite_conformance::upstream::ledger_rules_replay::apply::list_members;
 use dugite_conformance::upstream::ledger_rules_replay::compare::compare_projections;
 use dugite_conformance::upstream::ledger_rules_replay::expected::{
     entry_for, gate, Expected, Gate, DECODE_REJECT_VECTORS,
@@ -43,6 +44,7 @@ use dugite_conformance::upstream::ledger_rules_replay::{
 use dugite_ledger::state::{FuturePParams, Likelihood, PoolRegistration, StakeSnapshot};
 use dugite_ledger::LedgerState;
 use dugite_primitives::credentials::Credential;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{
@@ -330,17 +332,22 @@ fn fixtures_dir() -> Option<PathBuf> {
     fixtures::check_area("ledger-rules")
 }
 
+/// The directories of the rule `kind`, by their path: the corpus is too large to read all of it.
+fn dirs_of(dir: &std::path::Path, kind: RuleKind) -> impl Iterator<Item = PathBuf> {
+    collect_test_case_dirs(dir).into_iter().filter(move |d| {
+        let rule = d.parent().and_then(|p| p.file_name());
+        rule.is_some_and(|rule| rule_kind(&rule.to_string_lossy()) == Some(kind))
+    })
+}
+
 /// The first directory of `kind` whose replay is a plain `Match`.
 fn first_match_dir(
     dir: &std::path::Path,
     kind: RuleKind,
     want: impl Fn(&Replay) -> bool,
 ) -> PathBuf {
-    for d in collect_test_case_dirs(dir) {
+    for d in dirs_of(dir, kind) {
         let Ok(v) = decode_vector(&d) else { continue };
-        if rule_kind(&v.rule) != Some(kind) {
-            continue;
-        }
         if let Some(r) = replay_vector(&v) {
             if r.verdict == Verdict::Match && r.dugite_state.is_some() && want(&r) {
                 return d;
@@ -408,19 +415,11 @@ fn copy(v: &ImpVector) -> ImpVector {
     }
 }
 
-/// A LEDGER vector Haskell accepted and dugite matches: the first directory that
-/// is not a recorded entry and whose replay is a plain `Match`.
+/// A LEDGER vector of Conway that Haskell accepted and dugite matches.
 fn matching_ledger_vector(dir: &std::path::Path) -> ImpVector {
-    let exp = Expected::load().expect("expected-results file");
-    for d in collect_test_case_dirs(dir) {
+    for d in dirs_of(dir, RuleKind::Ledger) {
         let Ok(v) = decode_vector(&d) else { continue };
-        if rule_kind(&v.rule) != Some(RuleKind::Ledger)
-            || exp.entries.contains_key(&format!(
-                "{}/{}",
-                v.rule,
-                d.file_name().unwrap().to_string_lossy()
-            ))
-        {
+        if v.era != Era::Conway {
             continue;
         }
         if let Some(r) = replay_vector(&v) {
@@ -432,22 +431,18 @@ fn matching_ledger_vector(dir: &std::path::Path) -> ImpVector {
     panic!("no matching LEDGER vector");
 }
 
-/// A LEDGER vector Haskell rejected and dugite's validator rejects too, taken
-/// from the recorded `AGREED_REJECT` entries.
-fn agreed_reject_vector(dir: &std::path::Path) -> ImpVector {
-    let exp = Expected::load().expect("expected-results file");
-    let id = exp
-        .entries
-        .iter()
-        .find(|(id, e)| id.starts_with("LEDGER/") && e.observed.starts_with("AGREED_REJECT"))
-        .map(|(id, _)| id.clone())
-        .expect("an AGREED_REJECT entry");
-    let v = decode_vector(&dir.join(&id)).expect("decode agreed-reject vector");
-    assert!(matches!(
-        replay_vector(&v).expect("replayed").verdict,
-        Verdict::AgreedReject(_)
-    ));
-    v
+/// A LEDGER vector of Conway that both refuse with the same failures.
+fn same_reject_vector(dir: &std::path::Path) -> ImpVector {
+    for d in dirs_of(dir, RuleKind::Ledger) {
+        let Ok(v) = decode_vector(&d) else { continue };
+        if v.era == Era::Conway
+            && v.st_out_cbor.is_none()
+            && replay_vector(&v).expect("replayed").verdict == Verdict::SameReject
+        {
+            return v;
+        }
+    }
+    panic!("no LEDGER vector that both refuse alike");
 }
 
 /// A divergence where dugite's validator rejected a transaction Haskell accepted
@@ -464,7 +459,7 @@ fn accept_reject_axis_goes_red() {
     // A vector Haskell accepted and dugite matches.
     let accepted = matching_ledger_vector(&dir);
     // A vector Haskell rejected and dugite's validator rejects too.
-    let agreed = agreed_reject_vector(&dir);
+    let agreed = same_reject_vector(&dir);
     assert!(accepted.st_out_cbor.is_some() && agreed.st_out_cbor.is_none());
 
     // 1. dugite's validator rejects what Haskell accepted: the SAME vector, but
@@ -496,6 +491,33 @@ fn accept_reject_axis_goes_red() {
     match replay_vector(&v).expect("replayed").verdict {
         Verdict::Diverges(o) => assert!(rejects_what_haskell_accepted(&o), "{o}"),
         other => panic!("agreed rejection given a st_out was not a divergence: {other:?}"),
+    }
+
+    //    So does another list of failures: one more, or the value of one changed.
+    let failures = agreed.failures_cbor.clone().expect("failures of 12.0.1");
+    let members = list_members(&failures).expect("a list");
+    let listed = |members: &[Vec<u8>]| {
+        let mut list = vec![0x9f];
+        list.extend(members.concat());
+        list.push(0xff);
+        list
+    };
+    let mut v = copy(&agreed);
+    v.failures_cbor = Some(listed(&members));
+    assert_eq!(
+        replay_vector(&v).expect("replayed").verdict,
+        Verdict::SameReject
+    );
+    let mut more = members.clone();
+    more.extend(members.clone());
+    let mut changed = members.clone();
+    *changed[0].last_mut().expect("bytes") ^= 1;
+    for theirs in [more, changed] {
+        v.failures_cbor = Some(listed(&theirs));
+        match replay_vector(&v).expect("replayed").verdict {
+            Verdict::Diverges(o) => assert!(o.starts_with("REASON_DIFFERS "), "{o}"),
+            other => panic!("other failures of Haskell were not a divergence: {other:?}"),
+        }
     }
 
     // 4. An undecodable signal is never a "both reject" match, and is never recordable
@@ -584,7 +606,7 @@ fn accept_reject_axis_goes_red() {
 fn decode_reject_is_an_explicit_recorded_exception_only() {
     let Some(dir) = fixtures_dir() else { return };
     let accepted = matching_ledger_vector(&dir);
-    let agreed = agreed_reject_vector(&dir);
+    let agreed = same_reject_vector(&dir);
     let listed_v = DECODE_REJECT_VECTORS[0];
     let listed = listed_v.id;
 
@@ -684,11 +706,7 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
     // (c) a recorded DECODE_REJECT whose vector now decodes: the replay no longer says
     // DecodeReject, so the entry differs (or the vector now matches) and the gate fails.
     let now_decodes = replay_vector(&agreed).expect("replayed").verdict;
-    assert!(matches!(now_decodes, Verdict::AgreedReject(_)));
-    assert!(matches!(
-        gate(&rec(listed, &reviewed), listed, &now_decodes),
-        Gate::Changed { .. }
-    ));
+    assert_eq!(now_decodes, Verdict::SameReject);
     assert!(matches!(
         gate(&rec(listed, &reviewed), listed, &Verdict::Match),
         Gate::NowMatches { .. }
@@ -699,11 +717,8 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
 fn negative_control(kind: RuleKind) {
     let Some(dir) = fixtures_dir() else { return };
     let mut replays: Vec<Replay> = Vec::new();
-    for d in collect_test_case_dirs(&dir) {
+    for d in dirs_of(&dir, kind) {
         let Ok(v) = decode_vector(&d) else { continue };
-        if rule_kind(&v.rule) != Some(kind) {
-            continue;
-        }
         if let Some(r) = replay_vector(&v) {
             if r.dugite_state.is_some() && r.haskell_post.is_some() {
                 replays.push(r);

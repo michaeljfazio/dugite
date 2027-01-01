@@ -227,15 +227,14 @@ OPTIONAL_FILES=(
 )
 
 # Eras whose vectors go into the corpus. The ImpSpec runs every era's specs, and
-# the dump hook records each vector's era in conformance_dump_era.txt. The
-# corpus that main pins is of a cardano-ledger whose Dijkstra is not the released
-# one, so by default only Conway is kept. LEDGER_RULES_KEEP_ERAS="Conway Dijkstra"
-# keeps both, for a revision of cardano-node 12.0.1 or later. Every excluded vector is
+# the dump hook records each vector's era in conformance_dump_era.txt. A revision
+# before cardano-node 12.0.1 has another Dijkstra than the released one: keep its Conway
+# alone with LEDGER_RULES_KEEP_ERAS="Conway". Every excluded vector is
 # counted per era in EXCLUDED_ERAS.txt in the tarball, so none is dropped
 # silently. Vector ids keep the dump's numbering (gaps where an era was
 # excluded), so they do not move when this list changes. A vector without an
 # era file (the ExecSpecRule dump path) is kept.
-KEEP_ERAS=(${LEDGER_RULES_KEEP_ERAS:-Conway})
+KEEP_ERAS=(${LEDGER_RULES_KEEP_ERAS:-Conway Dijkstra})
 EXCLUDED_TALLY="${WORK_DIR}/excluded-eras.tally"
 : > "${EXCLUDED_TALLY}"
 

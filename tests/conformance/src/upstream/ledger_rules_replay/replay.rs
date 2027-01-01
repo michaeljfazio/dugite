@@ -53,6 +53,7 @@ use crate::upstream::ledger_rules_replay::apply::{
 };
 use crate::upstream::ledger_rules_replay::bridge::decode_epoch_no;
 use crate::upstream::ledger_rules_replay::compare::{compare_projections, CompareResult};
+use crate::upstream::ledger_rules_replay::expected::import_refused_observed;
 use crate::upstream::ledger_rules_replay::imp_state::{decode_imp_state, RuleKind};
 use crate::upstream::ledger_rules_replay::project::{from_dugite, from_haskell, Projection, Scope};
 use crate::upstream::ledger_rules_replay::vector::ImpVector;
@@ -80,6 +81,9 @@ pub enum Verdict {
     /// for a vector in `expected::DECODE_REJECT_VECTORS` reviewed with exactly that
     /// result; see the gate.
     DecodeReject(String),
+    /// The importer refuses the vector's pre-state, so nothing was compared. Recordable only for
+    /// the refusal reviewed in `expected::IMPORT_REFUSED_CONSTITUTION`.
+    ImportRefused(String),
 }
 
 /// Predicate failures, each in its CBOR.
@@ -295,7 +299,11 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
 
     let (imported, env_slot) = match import_state(st_for_import) {
         Ok(imported) => imported,
-        Err(e) => return harness_error(kind, e),
+        Err(e) => {
+            let mut refused = harness_error(kind, e.clone());
+            refused.verdict = Verdict::ImportRefused(import_refused_observed(&e));
+            return refused;
+        }
     };
     let dugite_pre = from_dugite(&imported, kind, Scope::Pre);
     let pre = compare_projections(&dugite_pre, &haskell_pre);

@@ -33,7 +33,7 @@ on:
         required: false
         default: ""
       ledger_rules_eras:
-        description: "Eras of the ledger-rules vectors to keep, separated by spaces (leave blank for Conway)"
+        description: "Eras of the ledger-rules vectors to keep, separated by spaces (leave blank for Conway and Dijkstra)"
         required: false
         default: ""
 
@@ -52,9 +52,8 @@ permissions:
 jobs:
   regenerate:
     runs-on: ubuntu-24.04
-    # The full run takes about 100 minutes. ledger-rules alone with two eras has twice as much to
-    # pack, and packing Conway takes 28 of them.
-    timeout-minutes: ${{ github.event.inputs.area != '' && 240 || 120 }}
+    # ledger-rules alone takes about 85 minutes with a warm cabal store; 27 of them pack it.
+    timeout-minutes: 240
 
     steps:
       - name: Checkout
