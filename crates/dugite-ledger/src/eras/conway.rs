@@ -96,41 +96,16 @@ impl ConwayRules {
         // Step 1: ExUnit budget check (shared with Alonzo/Babbage).
         common::validate_block_ex_units(block, ctx)?;
 
-        // Step 2: Block-level reference script size check —
-        // `totalRefScriptSizeInBlock` (`Conway/Rules/Bbody.hs`), which is
-        // PV-GATED and was not:
+        // Step 2: the reference scripts of the block. `LEDGERS` of cardano-ledger 12.0.1
+        // (`Conway/Rules/Ledgers.hs` L207-262) measures each transaction against the UTxO that it
+        // is applied to and compares the running sum with the limit, at every protocol version.
+        // Releases before that (11.2.4, `Conway/Rules/Bbody.hs` L372-390) measured against the
+        // UTxO before the block up to version 10, where an output of the same block counted
+        // nothing; upstream dropped that on purpose. On preview, 269 blocks of versions 9 to 11
+        // count more by this rule, none of them above 106 KB.
         //
-        // ```haskell
-        // totalRefScriptSizeInBlock protVer txs (UTxO utxo)
-        //   | pvMajor protVer <= natVersion @10 =
-        //       getSum $ foldMap' (Monoid.Sum . txNonDistinctRefScriptsSize (UTxO utxo)) txs
-        //   | otherwise =
-        //       snd $ F.foldl' accum (utxo, 0) txs
-        //   where
-        //     accum (!accUtxo, !accSum) tx =
-        //       let updatedUtxo = accUtxo `Map.union` unUTxO toAdd
-        //           toAdd | IsValid True <- tx ^. isValidTxL = txouts $ tx ^. bodyTxL
-        //                 | otherwise = collOuts $ tx ^. bodyTxL
-        //        in (updatedUtxo, accSum + txNonDistinctRefScriptsSize (UTxO accUtxo) tx)
-        // ```
-        //
-        // Below PV11 every transaction is measured against the BLOCK-INITIAL
-        // UTxO, so a reference to an output created earlier in the same block
-        // resolves to nothing and contributes zero. dugite applied the
-        // accumulating form at every protocol version, which OVER-counts before
-        // 11 and can reject a block cardano-node accepts — on mainnet that is
-        // every Conway epoch from 507 until the PV11 fork, i.e. the range the
-        // exactness replay covers.
-        //
-        // Two further details of the accumulating arm, both easy to lose:
-        //
-        //   * the size is measured against `accUtxo` BEFORE this transaction's
-        //     own outputs are folded in, so a transaction can never see its
-        //     own outputs — a pre-built overlay over all transactions lets it
-        //     see its own AND later ones, over-counting again;
-        //   * an `IsValid False` transaction contributes `collOuts`, its
-        //     collateral return, NOT nothing.
-        let pv_major = ctx.params.protocol_version_major;
+        //   * A transaction is measured BEFORE its own outputs are added, so it never counts them.
+        //   * A phase-2-invalid transaction adds its collateral return.
         let tx_ref_script_size = |tx: &dugite_primitives::transaction::Transaction,
                                   lookup: &dyn Fn(
             &dugite_primitives::transaction::TransactionInput,
@@ -162,30 +137,19 @@ impl ConwayRules {
                 .fold(0u64, |a, b| a.saturating_add(b))
         };
 
-        let total_ref_script_size: u64 = if pv_major <= 10 {
-            block
-                .transactions
-                .iter()
-                .map(|tx| tx_ref_script_size(tx, &|i| utxo.utxo_set.lookup(i)))
-                .fold(0u64, |a, b| a.saturating_add(b))
-        } else {
-            let mut acc: std::collections::HashMap<
-                dugite_primitives::transaction::TransactionInput,
-                dugite_primitives::transaction::TransactionOutput,
-            > = std::collections::HashMap::new();
-            let mut total = 0u64;
-            for tx in &block.transactions {
-                // Measure FIRST — against everything the block has produced so
-                // far but not this transaction.
-                total = total.saturating_add(tx_ref_script_size(tx, &|i| {
-                    acc.get(i).cloned().or_else(|| utxo.utxo_set.lookup(i))
+        let mut created: std::collections::HashMap<
+            dugite_primitives::transaction::TransactionInput,
+            dugite_primitives::transaction::TransactionOutput,
+        > = std::collections::HashMap::new();
+        let mut total_ref_script_size = 0u64;
+        for tx in &block.transactions {
+            total_ref_script_size = total_ref_script_size
+                .saturating_add(tx_ref_script_size(tx, &|i| {
+                    created.get(i).cloned().or_else(|| utxo.utxo_set.lookup(i))
                 }));
-                // Then fold this transaction's contribution in.
-                let created = tx.created_outputs();
-                acc.extend(created.map(|(input, output)| (input, output.clone())));
-            }
-            total
-        };
+            let outputs = tx.created_outputs();
+            created.extend(outputs.map(|(input, output)| (input, output.clone())));
+        }
 
         // 1 MiB in Conway, a protocol parameter from Dijkstra on.
         let maximum = crate::validation::dijkstra::max_ref_script_size_per_block(ctx.params);
@@ -195,7 +159,7 @@ impl ConwayRules {
                 tx_hash: String::from("(block-level check)"),
                 errors: format!(
                     "BodyRefScriptsSizeTooBig: totalRefScriptSize={total_ref_script_size} \
-                     exceeds maxRefScriptSizePerBlock={maximum} (Conway Bbody rule)"
+                     exceeds maxRefScriptSizePerBlock={maximum}"
                 ),
             });
         }
@@ -2912,106 +2876,44 @@ mod tests {
         assert_eq!(drep.registered_epoch, EpochNo(5));
     }
 
-    /// `totalRefScriptSizeInBlock` is PV-GATED, and the two arms must disagree.
-    ///
-    /// A block where tx[1] references a script output that tx[0] created:
-    ///
-    /// * at PV ≤ 10 the lookup is against the BLOCK-INITIAL UTxO, so it
-    ///   resolves to nothing and contributes ZERO;
-    /// * at PV ≥ 11 the accumulating fold has already folded tx[0]'s outputs
-    ///   in, so it contributes the script's size.
-    ///
-    /// dugite accumulated at every protocol version, which over-counts before
-    /// 11 and can reject a block cardano-node accepts. That is not a
-    /// hypothetical range: mainnet is Conway from epoch 507 and PV11 only from
-    /// ~644, so every epoch the exactness replay covers is in the ≤10 arm.
-    ///
-    /// Asserting the SIZES differ is what makes this fail if the gate is
-    /// dropped; a test that only checked "the block is accepted" passes under
-    /// either arm whenever the limit is generous, which it is.
+    /// A script that an earlier transaction of the block made counts as one on the chain does, at
+    /// every protocol version (`Conway/Rules/Ledgers.hs` L207-230 of cardano-ledger 12.0.1). Two
+    /// readers of half the limit are at it; one byte more is refused.
     #[test]
-    fn ref_script_size_counts_same_block_outputs_only_from_pv11() {
-        use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
-
-        // The script is deliberately LARGER than the 1 MiB block limit, so the
-        // two arms produce different VERDICTS and the difference is observable
-        // through the public API. With a small script both arms accept and the
-        // test proves nothing.
-        let script_ref =
-            dugite_primitives::transaction::ScriptRef::PlutusV2(vec![0xAB; 2 * 1024 * 1024]);
-        let mut tx0 = make_tx(0x01, vec![], vec![], 0);
-        tx0.body.outputs = vec![TransactionOutput {
-            address: make_enterprise_address(Hash28::from_bytes([0x0Bu8; 28])),
-            value: dugite_primitives::value::Value::lovelace(1_000_000),
-            datum: dugite_primitives::transaction::OutputDatum::None,
-            script_ref: Some(script_ref),
-            is_legacy: false,
-            raw_cbor: None,
-        }];
-        let mut tx1 = make_tx(0x02, vec![], vec![], 0);
-        tx1.body.reference_inputs = vec![TransactionInput {
-            transaction_id: tx0.hash,
-            index: 0,
-        }];
-
-        let block = Block {
-            era: Era::Conway,
-            header: dugite_primitives::block::BlockHeader {
-                header_hash: Hash32::ZERO,
-                prev_hash: Hash32::ZERO,
-                issuer_vkey: vec![],
-                vrf_vkey: vec![],
-                vrf_result: dugite_primitives::block::VrfOutput {
-                    output: vec![],
-                    proof: vec![],
-                },
-                block_number: dugite_primitives::time::BlockNo(0),
-                slot: dugite_primitives::time::SlotNo(0),
-                epoch_nonce: Hash32::ZERO,
-                body_size: 0,
-                body_hash: Hash32::ZERO,
-                operational_cert: dugite_primitives::block::OperationalCert {
-                    hot_vkey: vec![],
-                    sequence_number: 0,
-                    kes_period: 0,
-                    sigma: vec![],
-                },
-                protocol_version: dugite_primitives::block::ProtocolVersion { major: 9, minor: 0 },
-                kes_signature: vec![],
-                nonce_vrf_output: vec![],
-                nonce_vrf_proof: vec![],
-                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-                leios: None,
-            },
-            transactions: vec![tx0, tx1],
-            raw_cbor: None,
-            byron: None,
-            dijkstra: None,
-        };
-
-        let utxo = make_utxo_sub(vec![]);
-        let rules = ConwayRules::new();
-
-        let mut pv10 = ProtocolParameters::mainnet_defaults();
-        pv10.protocol_version_major = 10;
-        assert!(
-            rules
-                .validate_block_body(&block, &make_conway_ctx(&pv10), &utxo)
-                .is_ok(),
-            "at pv<=10 the reference resolves against the BLOCK-INITIAL UTxO, \
-             finds nothing, and contributes zero — the block must be accepted, \
-             exactly as cardano-node accepts it"
-        );
-
-        let mut pv11 = ProtocolParameters::mainnet_defaults();
-        pv11.protocol_version_major = 11;
-        assert!(
-            rules
-                .validate_block_body(&block, &make_conway_ctx(&pv11), &utxo)
-                .is_err(),
-            "at pv>=11 the accumulating fold has already folded tx0's outputs \
-             in, so the 2 MiB script counts and the block must be rejected"
-        );
+    fn the_block_counts_reference_scripts_made_in_it_at_every_version() {
+        let output = |script_len| script_utxo_entry(0x0B, script_len).1;
+        for pv in [9u64, 10, 11] {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = pv;
+            let verdict = |on_chain: usize, in_block: usize| {
+                let mut maker = make_tx(0x01, vec![], vec![], 0);
+                maker.body.outputs = vec![output(in_block)];
+                let made = TransactionInput {
+                    transaction_id: maker.hash,
+                    index: 0,
+                };
+                let there = script_utxo_entry(0x0C, on_chain);
+                let mut of_the_chain = make_tx(0x02, vec![], vec![], 0);
+                of_the_chain.body.reference_inputs = vec![there.0.clone()];
+                let mut of_the_block = make_tx(0x03, vec![], vec![], 0);
+                of_the_block.body.reference_inputs = vec![made];
+                // The maker does not count its own output.
+                let block = bare_conway_block(vec![maker, of_the_chain, of_the_block]);
+                let utxo = make_utxo_sub(vec![there]);
+                ConwayRules::new().validate_block_body(&block, &make_conway_ctx(&params), &utxo)
+            };
+            let half = 512 * 1024;
+            let at_the_limit = verdict(half, half);
+            assert!(at_the_limit.is_ok(), "pv{pv}: {at_the_limit:?}");
+            for (on_chain, in_block) in [(half, half + 1), (half + 1, half)] {
+                let above = verdict(on_chain, in_block);
+                assert!(
+                    matches!(&above, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+                        if errors.contains("totalRefScriptSize=1048577")),
+                    "pv{pv}: {above:?}"
+                );
+            }
+        }
     }
 
     /// A bare Conway block carrying `txs`, for `validate_block_body` tests.
@@ -3094,9 +2996,6 @@ mod tests {
     /// (`Conway/UTxO.hs`) with no protocol-version gate, so a TxIn that is
     /// BOTH a spending and a reference input counts once. A 700 KiB script
     /// held by one such TxIn is 700 KiB (< 1 MiB), not 1.4 MiB.
-    ///
-    /// Asserted at PV10 too: Haskell's union is not gated, and both arms of
-    /// `totalRefScriptSizeInBlock` call it.
     #[test]
     fn block_ref_script_size_counts_overlapping_txin_once() {
         for pv in [10u64, 11] {
