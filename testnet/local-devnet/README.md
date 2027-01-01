@@ -107,7 +107,7 @@ It runs `setup.sh` itself. Exit 0 pass, 1 fail, 3 nothing measured. Logs go to
 `evidence-archive/fork-depth/`.
 
 `--key-deposit` takes the fork across the epoch boundary that enacts a new `keyDeposit`
-(depth 30 unless given). Each fork registers one stake credential with the new deposit and
+(depth 38 unless given). Each fork registers one stake credential with the new deposit and
 deregisters one that paid the old deposit. After the switch every dugite node has to have the
 deposits, the refunds and the whole ledger state of cardano-node. It takes about 25 minutes.
 
