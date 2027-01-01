@@ -13,7 +13,8 @@
 //! These tests drive the real forge path, `Node::try_forge_block_at`. The clock
 //! that wakes it at slot boundaries is tested in `forge_clock_tests`.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use dugite_primitives::era::Era;
@@ -173,17 +174,21 @@ async fn a_check_that_waits_shows_its_delay() {
 async fn slots_that_begin_while_the_forger_waits_are_counted() {
     let (h, tip) = forging_node().await;
     h.node.copy_ledger_for_forger().await;
-    // Just before the end of slot `tip + 1`, and from there on with the real time.
+    // Just before the end of slot `tip + 1`, and a slot later with every step.
     let (at_start, _) = super::empty_topology_tests::counted_clock(&h, tip + 1, 1).await;
-    let (at_start, started) = (at_start(), tokio::time::Instant::now());
+    let at_start = at_start();
+    let steps = Arc::new(AtomicU64::new(0));
     let system_start = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap();
-    let mut clock = spawn_slot_clock(ForgeClock::new(
+    let clock = spawn_slot_clock(ForgeClock::new(
         h.node.era_history.clone(),
         Some(dugite_primitives::time::SystemStart {
             utc_time: system_start.with_timezone(&chrono::Utc),
         }),
         Duration::from_secs(1),
-        Box::new(move || at_start + chrono::Duration::from_std(started.elapsed()).unwrap()),
+        Box::new({
+            let steps = steps.clone();
+            move || at_start + chrono::Duration::seconds(steps.load(Ordering::SeqCst) as i64)
+        }),
         Box::new(|| None),
     ));
     let (to_run_loop, mut blocks) = tokio::sync::mpsc::channel(4);
@@ -198,33 +203,45 @@ async fn slots_that_begin_while_the_forger_waits_are_counted() {
     // No block of ours is taken.
     tokio::spawn(async move { while blocks.recv().await.is_some() {} });
 
-    // The node starts in a slot, or just before one.
-    clock.slot_rx.changed().await.expect("the clock runs");
-    let first = match *clock.slot_rx.borrow_and_update() {
-        SlotSignal::Slot(slot, None) => slot.0 + 1,
-        SlotSignal::Slot(slot, Some(_)) => slot.0,
-        ref other => panic!("{other:?}"),
+    // The slot after `n` steps has begun, for the forger too.
+    let begun = |n: u64| {
+        let mut slots = clock.slot_rx.clone();
+        async move {
+            let slot = SlotNo(tip + 1 + n);
+            let is_it =
+                |signal: &SlotSignal| matches!(signal, SlotSignal::Slot(s, _) if *s == slot);
+            let signal = slots.wait_for(is_it).await;
+            drop(signal.expect("the clock runs"));
+        }
     };
-    let begun = || match *clock.slot_rx.borrow() {
-        SlotSignal::Slot(slot, _) => slot.0 + 1 - first,
-        ref other => panic!("{other:?}"),
+    let counted = |slots: u64| {
+        let h = &h;
+        async move {
+            while leader_checks(h) + missed(h) < slots {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     };
-    while leader_checks(&h) < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
+    // The node starts in slot `tip + 1`, which is not checked.
+    begun(0).await;
+    for n in 1..=2 {
+        steps.store(n, Ordering::SeqCst);
+        begun(n).await;
+        counted(n).await;
     }
-    assert_eq!(missed(&h), 0, "control");
+    assert_eq!((leader_checks(&h), missed(&h)), (2, 0), "control");
+    // At most four of these are checked: the forger may wait in the check of the second one, and
+    // it makes up for the slot after the last one it checked, before that wait and after it.
     let db = h.node.chain_db.write().await;
-    tokio::time::sleep(Duration::from_millis(4500)).await;
+    for n in 3..=8 {
+        steps.store(n, Ordering::SeqCst);
+        begun(n).await;
+    }
     drop(db);
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    counted(8).await;
     let (checks, missed) = (leader_checks(&h), missed(&h));
-    let begun = begun();
-    assert!(missed >= 1, "{missed} of {begun}");
-    // The newest may have begun just now.
-    assert!(
-        (begun - 1..=begun).contains(&(checks + missed)),
-        "{checks} + {missed} of {begun}"
-    );
+    assert!(missed >= 1, "{checks} checks");
+    assert_eq!(checks + missed, 8);
 }
 
 /// While the chain is too far behind no check is due, so none is missed.
