@@ -30,10 +30,10 @@ cardano-cli conway governance drep registration-certificate \
 SIGNED=$(cert_build_signed "$NAME" "$ADDR" "$WA/payment.skey" "$DREP/drep.skey" -- \
             --certificate-file "$CERT") || {
     if grep -qiE "DRepAlreadyRegistered|already registered" "$ZOO_LOGS/$NAME.err"; then
-        zoo_ok "refused at build (DRep already registered)"
-        zoo_record "$NAME" PASS "" "rejected-ConwayDRepAlreadyRegistered-at-build"; exit 0
+        zoo_fail "refused at build (DRep already registered): no node was asked"
+        zoo_record "$NAME" FAIL "" "harness: refused-at-build: no node was asked"; exit 1
     fi
     zoo_fail "build failed unexpectedly: $(grep -m1 Error "$ZOO_LOGS/$NAME.err" | cut -c1-140)"
     zoo_record "$NAME" FAIL "" "build-failed"; exit 1
 }
-expect_cert_rejection "$NAME" "$SIGNED" "$(zoo_rule_of_era ConwayDRepAlreadyRegistered DijkstraDRepAlreadyRegistered)"
+expect_cert_rejection "$NAME" "$SIGNED" "$(zoo_rule_of_era ConwayDRepAlreadyRegistered DijkstraDRepAlreadyRegistered)" "$(cert_reply "82038200$KEY_HASH")"

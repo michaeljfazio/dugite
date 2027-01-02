@@ -661,6 +661,25 @@ zoo_expect_flag_refused() {
     zoo_record "$name" PASS "" "is_valid=false refused by both nodes at decoding"
 }
 
+# zoo_same_refusal <signed file> <regex of the reply in hex>: dugite-relay and cardano-bp refuse the
+# transaction with the same bytes, and those are the refusal that is asked for. Two nodes that both
+# say that the inputs are spent agree as well, and that says nothing about the case. Prints both
+# replies. A node may be a block behind, so a difference is asked again.
+zoo_same_refusal() {
+    local era ours theirs i
+    era=$("$CARDANO_CLI_BIN" query tip --testnet-magic "$LD_MAGIC" --socket-path "$LD_CARDANO_BP_SOCK" | jq -r .era)
+    case "$era" in Conway) era=6 ;; Dijkstra) era=7 ;; *) echo "no era: $era"; return 1 ;; esac
+    for i in 1 2 3; do
+        [ "$i" -eq 1 ] || sleep 5
+        ours=$(python3 "$ZOO_LIB/submit-raw.py" --socket "$LD_RELAY_SOCK" --magic "$LD_MAGIC" --era "$era" --in "$1" || true)
+        theirs=$(python3 "$ZOO_LIB/submit-raw.py" --socket "$LD_CARDANO_BP_SOCK" --magic "$LD_MAGIC" --era "$era" --in "$1" || true)
+        ours=${ours#refused: } theirs=${theirs#refused: }
+        [ "$ours" != "$theirs" ] || break
+    done
+    echo "dugite-relay=$ours cardano-bp=$theirs"
+    [ "$ours" = "$theirs" ] && [[ "$theirs" =~ $2 ]]
+}
+
 # ---- Who refused? ----
 # Whether a failed `dugite-cli transaction submit` that printed $1 got as far as the node. A
 # file that dugite-cli itself refuses never reaches the socket, and says nothing about the node.
