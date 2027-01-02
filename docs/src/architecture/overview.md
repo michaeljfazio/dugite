@@ -8,7 +8,7 @@ crate has a focused responsibility and well-defined dependencies.
 
 | Crate | Description |
 |-------|-------------|
-| `dugite-primitives` | Core types: hashes, blocks, transactions, addresses, values, protocol parameters (Byron through Conway, plus the in-progress Dijkstra era) |
+| `dugite-primitives` | Core types: hashes, blocks, transactions, addresses, values, protocol parameters (Byron through Dijkstra) |
 | `dugite-crypto` | Ed25519 keys, VRF, KES, text envelope format |
 | `dugite-serialization` | In-house multi-era CBOR encoding/decoding for Cardano wire format |
 | `dugite-lsm` | Pure Rust LSM-tree engine with compaction, bloom filters, and snapshots — standalone, no dependency on any other workspace crate |
@@ -107,7 +107,6 @@ Key patterns:
 
 ### Multi-Era Support
 
-Dugite handles all Cardano eras from Byron through Conway, plus early support for the
-not-yet-released Dijkstra era (protocol version 12, storage era tag 8, HFC index 7 — includes
-PlutusV4). The serialization layer handles era-specific block formats transparently, while the
+Dugite handles all Cardano eras from Byron through Dijkstra (protocol version 12, storage
+era tag 8, HFC index 7 — includes PlutusV4). The serialization layer handles era-specific block formats transparently, while the
 ledger layer applies era-appropriate validation rules.

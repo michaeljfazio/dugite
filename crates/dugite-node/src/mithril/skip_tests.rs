@@ -306,6 +306,7 @@ fn an_import_that_cannot_mark_the_network_replaces_nothing() {
 /// database, and the import does not end with success.
 #[test]
 fn an_import_of_an_unsupported_era_replaces_nothing() {
+    let _support = dugite_serialization::supported::for_tests::support_up_to_conway();
     let dijkstra = include_bytes!(
         "../../../dugite-serialization/tests/fixtures/preview_dijkstra_block_5003366.cbor"
     );

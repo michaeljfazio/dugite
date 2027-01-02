@@ -7,7 +7,7 @@ Dugite implements the full Ouroboros network protocol stack, supporting both Nod
 ```mermaid
 flowchart TB
     subgraph N2N ["Node-to-Node (TCP)"]
-        HS[Handshake V14/V15]
+        HS[Handshake V14/V15/V16]
         CSP[ChainSync<br/>Headers]
         BFP[BlockFetch<br/>Block Bodies]
         TX[TxSubmission2<br/>Transactions]
@@ -68,10 +68,10 @@ flowchart TB
 
 N2N connections use TCP and carry multiple mini-protocols over a multiplexed connection.
 
-### Handshake (V14/V15)
+### Handshake (V14/V15/V16)
 
 The N2N handshake negotiates the protocol version and network parameters:
-- Protocol version V14 (Plomin HF) and V15 (SRV DNS support)
+- Protocol version V14 (Plomin HF), V15 (SRV DNS support) and V16 (LeiosNotify and LeiosFetch)
 - Network magic number
 - Diffusion mode: `InitiatorOnly` or `InitiatorAndResponder`
 - Peer sharing flags

@@ -751,20 +751,20 @@ async fn a_block_that_names_two_versions_above_mainnets_is_invalid() {
     }
 }
 
-/// This node names version 11. While mainnet is at 9 it does not sign a block that everyone
-/// would refuse; at 10, and on a testnet, it forges.
+/// This node names version 12. While mainnet is at 10 it does not sign a block that everyone
+/// would refuse; at 11, and on a testnet, it forges.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_forger_makes_no_block_that_names_too_high_a_version() {
     use dugite_primitives::network::NetworkId;
     use std::sync::atomic::Ordering;
     for (network, chain, forges) in [
-        (NetworkId::Mainnet, 9, false),
-        (NetworkId::Mainnet, 10, true),
-        (NetworkId::Testnet, 9, true),
+        (NetworkId::Mainnet, 10, false),
+        (NetworkId::Mainnet, 11, true),
+        (NetworkId::Testnet, 10, true),
     ] {
         let what = format!("{network:?}, chain at {chain}");
         let mut h = Harness::new(chain).await;
-        assert_eq!(h.node.config.node_protocol_version().major, 11, "control");
+        assert_eq!(h.node.config.node_protocol_version().major, 12, "control");
         let (parent_slot, _) = h.bootstrap(Era::Conway, chain).await;
         h.node.ledger_state.write().await.set_node_network(network);
         h.enable_forging().await;

@@ -1,6 +1,6 @@
 # Ledger
 
-Dugite's ledger layer (`dugite-ledger`) implements full Cardano transaction validation, UTxO management, stake distribution, reward calculation, and Conway-era governance, with early support for the in-progress Dijkstra era. It closely follows the Haskell cardano-ledger STS (State Transition System) rules.
+Dugite's ledger layer (`dugite-ledger`) implements full Cardano transaction validation, UTxO management, stake distribution, reward calculation, and governance, from Byron through Dijkstra. It closely follows the Haskell cardano-ledger STS (State Transition System) rules.
 
 ## Ledger State
 

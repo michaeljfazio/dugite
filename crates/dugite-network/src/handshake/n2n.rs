@@ -14,7 +14,6 @@
 //! - `peer_sharing`: AND(ours, theirs) — both must opt in
 //! - `query`: OR(ours, theirs) — either side can request query mode
 
-use dugite_serialization::supported::HIGHEST_PROTOCOL_VERSION;
 use minicbor::{Decoder, Encoder};
 
 use super::term;
@@ -27,14 +26,9 @@ pub const N2N_V16: u16 = 16;
 
 /// All N2N versions we support, in preference order (highest first).
 ///
-/// 16 goes with protocol version 12: endorser blocks are of no use to a node that cannot follow
-/// the chain that has them. What cardano-node 11.2.4 calls 16 is experimental there and never
-/// offered. 17 adds Peras, which dugite does not have.
-pub const N2N_VERSIONS: &[u16] = if HIGHEST_PROTOCOL_VERSION >= 12 {
-    &[N2N_V16, N2N_V15, N2N_V14]
-} else {
-    &[N2N_V15, N2N_V14]
-};
+/// What cardano-node 11.2.4 calls 16 is experimental there and never offered. 17 adds Peras,
+/// which dugite does not have.
+pub const N2N_VERSIONS: &[u16] = &[N2N_V16, N2N_V15, N2N_V14];
 
 /// N2N version data exchanged during handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]

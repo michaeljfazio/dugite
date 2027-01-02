@@ -240,7 +240,7 @@ async fn unknown_versions_do_not_matter() {
     for (key, what) in [
         (&[0x18, 99][..], "99"),
         (&[13], "13"),
-        (&[16], "16, which cardano-node does not offer by default"),
+        (&[17], "17, which has Peras"),
         (&[0x20], "-1"),
         (&[0x1a, 0x00, 0x01, 0x00, 0x0e], "65550"),
         (
@@ -334,7 +334,7 @@ async fn a_version_mismatch_lists_our_versions_in_ascending_order() {
     let (_, reply, _) = propose(&proposal(&[(13, n2n_data(MAGIC, false))])).await;
     assert_eq!(
         reply.unwrap(),
-        [REFUSE_VERSION_MISMATCH, &[0x82, 14, 15]].concat()
+        [REFUSE_VERSION_MISMATCH, &[0x83, 14, 15, 16]].concat()
     );
 }
 
@@ -379,8 +379,8 @@ async fn only_an_accepted_version_makes_a_connection() {
         "query reply"
     );
     assert!(
-        !connects_on(&answer(&[0x83, 0x01, 0x10])).await,
-        "accepts 16"
+        !connects_on(&answer(&[0x83, 0x01, 0x11])).await,
+        "accepts 17"
     );
 }
 
@@ -412,7 +412,7 @@ async fn a_querier_that_reads_late_gets_the_whole_reply() {
     // Closed by now, and nothing of the reply read.
     tokio::time::sleep(Duration::from_secs(1)).await;
     let data = n2n_data(MAGIC, false);
-    let expected = [QUERY_REPLY, &[0xa2, 14], &data, &[15], &data].concat();
+    let expected = [QUERY_REPLY, &[0xa3, 14], &data, &[15], &data, &[16], &data].concat();
     assert_eq!(receive(&mut stream).await.unwrap(), expected);
     assert!(!open_after(&mut stream, Duration::from_secs(5)).await);
 }

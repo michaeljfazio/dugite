@@ -75,10 +75,6 @@ dugite-node mithril-import \
   --temp-dir ./mithril-tmp
 ```
 
-**Preview testnet:** Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it. The
-import downloads the snapshot, stops with an error that names the first block of that era, and
-does not replace the database.
-
 ## Mithril Aggregator Endpoints
 
 Dugite automatically selects the correct aggregator for each network:

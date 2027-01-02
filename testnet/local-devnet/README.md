@@ -70,9 +70,8 @@ injected) is accepted as empty. With cardano-cli 11.0 there is no
 LD_START_PV=12 DUGITE_BIN=... DUGITE_CLI=... ./core-rounds.sh
 ```
 
-dugite follows a chain only up to `HIGHEST_PROTOCOL_VERSION`
-(`crates/dugite-serialization/src/supported.rs`), so 12 needs binaries built with 12
-there. `DUGITE_BIN` and `DUGITE_CLI` name binaries outside `target/release/`.
+`DUGITE_BIN` and `DUGITE_CLI` name binaries outside `target/release/`. dugite follows a
+chain up to protocol version 12 (`HIGHEST_PROTOCOL_VERSION`); v2.8.0 ends at 11.
 
 The scripts write `cardano-cli conway ...`. In Dijkstra, `cardano-cli` on `$PATH` is
 `lib/cardano-cli-era.sh`, which turns that into `cardano-cli dijkstra ...`. In a shell

@@ -1522,6 +1522,7 @@ mod tests {
     use crate::config::ImmutableConfig;
     use crate::immutable_db::CLEAN_MARKER;
     use crate::praos_fixtures;
+    use dugite_serialization::supported::for_tests::support_up_to_conway;
     use std::collections::{BTreeMap, BTreeSet};
 
     const CHUNK: u64 = 100;
@@ -3631,6 +3632,7 @@ mod tests {
     /// `tip.meta` and the recorded chunk size.
     #[test]
     fn an_unsupported_era_ends_the_start_and_changes_no_file() {
+        let _support = support_up_to_conway();
         for first in [6, 7, 8, 9, LEN - 1] {
             for clean in [true, false] {
                 let what = format!("from block {first}, clean: {clean}");
@@ -3654,6 +3656,7 @@ mod tests {
     /// that block itself is the damaged one. Damage after it does not count.
     #[test]
     fn damage_is_cut_only_before_the_first_unsupported_block() {
+        let _support = support_up_to_conway();
         const FIRST: usize = 7;
         for n in 0..LEN {
             for clean in [true, false] {
@@ -3696,6 +3699,7 @@ mod tests {
     /// Blocks that are missing right before the first unsupported one are damage.
     #[test]
     fn a_gap_before_an_unsupported_block_is_cut() {
+        let _support = support_up_to_conway();
         for clean in [true, false] {
             // The first one starts chunk 3, and chunk 2 is gone.
             let (dir, chain) = stored_into_dijkstra(9, clean);
@@ -3752,6 +3756,7 @@ mod tests {
     /// chunks. A chain without one costs the reading of its last chunk.
     #[test]
     fn the_unsupported_end_is_found_from_the_last_chunk() {
+        let _support = support_up_to_conway();
         let end = |dir: &Path| unsupported_end(dir).unwrap().map(|u| u.slot);
         for first in [5, 6, 9, LEN - 1] {
             let (dir, chain) = stored_into_dijkstra(first, true);

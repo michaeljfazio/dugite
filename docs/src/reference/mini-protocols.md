@@ -263,7 +263,7 @@ Source: `ouroboros-network/cardano-diffusion/lib/Cardano/Network/Diffusion/Peer/
 ### Identity
 - **Protocol ID:** 0 (runs on raw socket bearer before mux starts)
 - **Direction:** Initiator sends `MsgProposeVersions`, responder replies
-- **Versions:** V14 (Plomin HF, mandatory since 2025-01-29), V15 (SRV DNS)
+- **Versions:** V14 (Plomin HF, mandatory since 2025-01-29), V15 (SRV DNS), V16 (LeiosNotify and LeiosFetch)
 
 ### State Machine
 
@@ -303,12 +303,12 @@ MsgQueryReply      = [3, versionTable]
 ; Keys are encoded in ascending order.
 versionTable = { * versionNumber => versionData }
 
-; N2N version numbers implemented by Dugite (V14=14, V15=15)
+; N2N version numbers implemented by Dugite (V14=14, V15=15, V16=16)
 ; Note: N2N does NOT set bit-15. Only N2C uses bit-15.
-; V16 (adds perasSupport) is defined in the Peras spec but not yet implemented.
-versionNumber = 14 / 15
+; V17 (adds Peras) is not implemented.
+versionNumber = 14 / 15 / 16
 
-; Version data for V14/V15: 4-element array
+; Version data for V14/V15/V16: 4-element array
 versionData_v14 = [networkMagic, initiatorOnly, peerSharing, query]
 
 networkMagic = uint .size 4   ; word32 (mainnet=764824073, preview=2, preprod=1)
@@ -359,7 +359,7 @@ SDU read cycle on each side.
 - **Temperature:** Hot (started on warm→hot promotion)
 - **Direction:** N2N ChainSync streams **block headers** only (not full blocks).
   Full blocks are fetched via BlockFetch.
-- **Versions:** All N2N versions (V7+ upstream; Dugite offers V14/V15)
+- **Versions:** All N2N versions (V7+ upstream; Dugite offers V14/V15/V16)
 
 ### State Machine
 
@@ -1483,7 +1483,7 @@ TxSubmission2 txids/txs) and N2C LocalChainSync blocks.
 | 4 | Alonzo (TPraos) |
 | 5 | Babbage (Praos) |
 | 6 | Conway (Praos) |
-| 7 | Dijkstra (Praos, future) |
+| 7 | Dijkstra (Praos, Leios) |
 
 Source: `ouroboros-consensus/ouroboros-consensus-cardano/src/unstable-cardano-consensus/Ouroboros/Consensus/Cardano/Block.hs`
 

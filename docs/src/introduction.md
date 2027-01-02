@@ -22,7 +22,7 @@ The Cardano ecosystem benefits from client diversity. Running multiple independe
 ## Key Features
 
 - **Full Ouroboros Praos consensus** — Slot leader checks, VRF validation, KES period tracking, epoch nonce computation.
-- **Multi-era support** — Byron, Shelley, Allegra, Mary, Alonzo, Babbage, and Conway eras.
+- **Multi-era support** — Byron, Shelley, Allegra, Mary, Alonzo, Babbage, Conway, and Dijkstra eras.
 - **Conway governance (CIP-1694)** — DRep registration, voting, proposals, constitutional committee, treasury withdrawals.
 - **Pipelined sync** — ChainSync headers are pipelined per peer (default depth 300, tunable via `DUGITE_PIPELINE_DEPTH`), decoupled from block fetching. Bulk block fetch uses a single active fetch slot contested by the fastest peers, mirroring cardano-node's `maxConcurrencyBulkSync = 1`.
 - **Plutus script execution** — Plutus V1/V2/V3 (and V4 from Dijkstra) evaluation via the in-house `dugite-uplc` CEK machine (1009 upstream plutus 1.71 evaluation vectors, textual and flat; two case-on-Data vectors gated to protocol version 12 are skipped).
@@ -44,7 +44,7 @@ The Cardano ecosystem benefits from client diversity. Running multiple independe
 > ones. **Do not use this software to operate a stake pool, manage real funds, or
 > participate in mainnet governance.** Use at your own risk on testnets only.
 
-Dugite is under active development. It can sync against the Cardano mainnet and the preprod testnet. Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it. The node implements the full N2N and N2C protocol stacks, ledger validation, epoch transitions with stake snapshots and reward distribution, and Conway-era governance.
+Dugite is under active development. It can sync against the Cardano mainnet and the preprod and preview testnets. Preview has been in the Dijkstra era since 28 December 2026. The node implements the full N2N and N2C protocol stacks, ledger validation, epoch transitions with stake snapshots and reward distribution, and Conway-era governance.
 
 For a detailed checklist of implemented and pending features, see the [Developer Wiki](https://github.com/michaeljfazio/dugite/wiki).
 

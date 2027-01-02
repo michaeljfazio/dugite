@@ -980,7 +980,6 @@ async fn a_node_restarted_before_a_certificate_can_still_switch_to_an_older_fork
     super::startup_replay_tests::copy_crash_image(h.dir.path(), image.path());
     drop(h);
 
-    let _supported = dugite_serialization::supported::for_tests::support_dijkstra();
     let node = super::era_tag_tests::try_build_node_with_config(
         image.path(),
         dugite_storage::StorageConfig::default(),

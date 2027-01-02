@@ -1252,8 +1252,8 @@ mod tests {
         egress_rx.recv().await.expect("an answer").2.to_vec()
     }
 
-    /// The whole answer of cardano-node 11.2.4 (magic 42, no peer sharing) to the same proposal
-    /// of magic 43, measured for versions 14 and 15.
+    /// The whole answer of cardano-node 12.0.1 (magic 42, no peer sharing) to the same proposal
+    /// of magic 43, measured for the versions 14, 15 and 16.
     #[tokio::test]
     async fn a_peer_of_another_network_is_told_both_version_data() {
         let text = "version data mismatch: \
@@ -1263,7 +1263,7 @@ mod tests {
             NodeToNodeVersionData {networkMagic = NetworkMagic 43, \
             diffusionMode = InitiatorAndResponderDiffusionMode, \
             peerSharing = PeerSharingDisabled, query = False, perasSupport = PerasUnsupported}";
-        for version in [14, 15] {
+        for version in [14, 15, 16] {
             // `[0, {version: [43, false, 0, false]}]`
             let proposal = vec![
                 0x82, 0x00, 0xa1, version, 0x84, 0x18, 0x2b, 0xf4, 0x00, 0xf4,
@@ -1509,24 +1509,25 @@ mod tests {
         );
     }
 
-    /// NodeToNodeV_16 has LeiosNotify and LeiosFetch, and nothing for a node that ends before
-    /// Dijkstra. This test goes when `HIGHEST_PROTOCOL_VERSION` is 12.
+    /// The answers of cardano-node 12.0.1 (magic 42, no peer sharing), measured: version 16 has
+    /// LeiosNotify and LeiosFetch, and is the highest. 17 has Peras, which neither offers.
     #[tokio::test]
-    async fn version_16_is_not_agreed_on_before_dijkstra() {
+    async fn version_16_is_the_highest_one_agreed_on() {
         let answer = |versions: &'static [u16]| async move {
             let (mut channel, mut egress, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
-            let data = N2NVersionData::new(2, false, true);
+            let data = N2NVersionData::new(42, false, false);
             let proposal = encode_propose_versions_n2n(versions, &data);
             peer.send(proposal.into()).await.unwrap();
             let result = run_n2n_handshake_server(&mut channel, &data).await;
             (result, egress.recv().await.expect("an answer").2)
         };
-        let (agreed, _) = answer(&[n2n::N2N_V16, n2n::N2N_V15, n2n::N2N_V14]).await;
-        assert_eq!(agreed.unwrap().version, n2n::N2N_V15);
-        let (refused, reply) = answer(&[n2n::N2N_V16]).await;
+        let (agreed, reply) = answer(&[n2n::N2N_V16, n2n::N2N_V15, n2n::N2N_V14]).await;
+        assert_eq!(agreed.unwrap().version, n2n::N2N_V16);
+        assert_eq!(hex::encode(&reply), "83011084182af400f4");
+        let (refused, reply) = answer(&[17]).await;
         assert!(refused.is_err(), "{refused:?}");
-        // `[2, [0, [14, 15]]]`: VersionMismatch with what we have.
-        assert_eq!(hex::encode(&reply), "82028200820e0f");
+        // `[2, [0, [14, 15, 16]]]`: VersionMismatch with what we have.
+        assert_eq!(hex::encode(&reply), "82028200830e0f10");
     }
 
     #[test]
@@ -1545,7 +1546,7 @@ mod tests {
     // ── What cardano-node answers ────────────────────────────────────────────
 
     /// Proposals and the answers of cardano-node to them, recorded on a network with magic 42:
-    /// 11.2.4 for node-to-node, 12.0.1 for node-to-client. The texts are from `nodeToNodeCodecCBORTerm` (ouroboros-network f4bf3dd066
+    /// 12.0.1. The texts are from `nodeToNodeCodecCBORTerm` (ouroboros-network f4bf3dd066
     /// `NodeToNode/Version.hs` L203, L213, L225) and `nodeToClientCodecCBORTerm`
     /// (`NodeToClient/Version.hs` L148, L152); `acceptOrRefuse` puts them into the refusal
     /// (`Protocol/Handshake/Client.hs` L210).
@@ -1555,7 +1556,12 @@ mod tests {
             (
                 "query",
                 "8200a10f84182af500f5",
-                "8203a20e84182af400f40f84182af400f4",
+                "8203a30e84182af400f40f84182af400f41084182af400f4",
+            ),
+            (
+                "peerSharing 2 in version 16",
+                "8200a11084182af502f4",
+                "8202830110781e7065657253686172696e67206973206f7574206f6620626f756e643a2032",
             ),
             (
                 "peerSharing 2",
@@ -1867,7 +1873,7 @@ mod tests {
             (&[0x82, 0x01, 0x0e][..], "a list of two"),
             (&[0x84, 0x01, 0x0e], "a list of four"),
             (&[0x83, 0x01, 0x0d], "version 13"),
-            (&[0x83, 0x01, 0x10], "version 16"),
+            (&[0x83, 0x01, 0x11], "version 17"),
         ] {
             assert!(accept(head).is_err(), "{what}");
         }

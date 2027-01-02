@@ -1,6 +1,6 @@
 # Quick Start
 
-This guide walks you through getting Dugite running on the Cardano preprod testnet. Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
+This guide walks you through getting Dugite running on the Cardano preprod testnet.
 
 > **Dugite is in early development and is not recommended for production use.** Run it on testnets only — see [Project Status](./introduction.md#project-status).
 

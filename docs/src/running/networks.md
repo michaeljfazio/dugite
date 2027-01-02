@@ -10,7 +10,7 @@ Dugite can connect to any Cardano network. Each network is identified by a uniqu
 | **Preprod** | `1` | Stable testnet that mirrors mainnet behavior. Start here |
 | **Preview** | `2` | Fast-moving testnet for early feature testing |
 
-Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
+Preview has been in the Dijkstra era (protocol version 12) since 28 December 2026. Mainnet and preprod are in Conway.
 
 ## Ready-Made Configs
 
@@ -102,9 +102,8 @@ dugite-node run \
 
 ## Connecting to Preview Testnet
 
-> **Note:** Preview entered the Dijkstra era (protocol version 12) on 28 December 2026.
-> This version of dugite cannot follow it, with any setting: a node syncs up to that
-> point and no further, and a Mithril import of preview is refused. Use preprod.
+> **Note:** Preview has been in the Dijkstra era (protocol version 12) since 28 December
+> 2026. dugite v2.8.0 and earlier cannot follow it past that point.
 
 Create a `config-preview.json`:
 

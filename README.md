@@ -16,7 +16,7 @@ Built by [Sandstone Pool](https://www.sandstone.io/)
 [![Docs](https://github.com/michaeljfazio/dugite/actions/workflows/docs.yml/badge.svg)](https://michaeljfazio.github.io/dugite/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
-[![Cardano](https://img.shields.io/badge/cardano-conway-blueviolet.svg)](https://cardano.org/)
+[![Cardano](https://img.shields.io/badge/cardano-dijkstra-blueviolet.svg)](https://cardano.org/)
 [![GitHub Discussions](https://img.shields.io/github/discussions/michaeljfazio/dugite)](https://github.com/michaeljfazio/dugite/discussions)
 [![GitHub Stars](https://img.shields.io/github/stars/michaeljfazio/dugite)](https://github.com/michaeljfazio/dugite/stargazers)
 
@@ -57,7 +57,6 @@ just run-relay preprod
 ```
 
 `mithril-import`, `run-relay`, and `run-bp` each take `mainnet`, `preview`, or `preprod`.
-Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
 
 Without `just`, the same steps map directly to the underlying scripts and `cargo` commands:
 
@@ -81,7 +80,7 @@ For installation, configuration, networks, monitoring, block-producer setup, and
 | Preprod | `1` | `config/preprod/` |
 | Preview | `2` | `config/preview/` |
 
-Each config directory is self-contained: `config.json`, `topology.json`, and the Byron, Shelley, Alonzo, and Conway genesis files.
+Each config directory is self-contained: `config.json`, `topology.json`, and the Byron, Shelley, Alonzo, Conway, and Dijkstra genesis files.
 
 ## Architecture
 

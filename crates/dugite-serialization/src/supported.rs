@@ -8,9 +8,8 @@ use dugite_primitives::hash::Hash32;
 /// The highest major protocol version this node supports: what it writes in the headers it
 /// forges, answers to `GetMaxMajorProtocolVersion`, and refuses every block above.
 ///
-/// THE switch for Dijkstra. cardano-node 12.0.1 has 12 here. dugite keeps 11 until it can follow
-/// a Dijkstra chain; setting this to 12 is all it takes to open it.
-pub const HIGHEST_PROTOCOL_VERSION: u64 = 11;
+/// cardano-node 12.0.1 has 12 here as well.
+pub const HIGHEST_PROTOCOL_VERSION: u64 = 12;
 
 /// The newest supported era, by the tag of a stored block (`[tag, block]`): the one that
 /// [`HIGHEST_PROTOCOL_VERSION`] belongs to.
@@ -53,34 +52,35 @@ pub fn unsupported_block(block: &[u8]) -> Option<UnsupportedBlock> {
     block_after_era(block, newest_era_tag())
 }
 
-/// [`NEWEST_ERA_TAG`]. A test can raise it for its own thread (`for_tests`).
+/// [`NEWEST_ERA_TAG`]. A test can lower it for its own thread (`for_tests`).
 pub fn newest_era_tag() -> u64 {
     #[cfg(feature = "test-fixtures")]
-    if let Some(tag) = for_tests::RAISED_TO.get() {
+    if let Some(tag) = for_tests::LOWERED_TO.get() {
         return tag;
     }
     NEWEST_ERA_TAG
 }
 
-/// Databases with Dijkstra blocks, in tests, while [`HIGHEST_PROTOCOL_VERSION`] is below 12.
+/// A version that ends before the newest era, in tests: real blocks of that era are then what
+/// blocks of the next one are to us.
 #[cfg(feature = "test-fixtures")]
 pub mod for_tests {
     thread_local! {
-        pub(super) static RAISED_TO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        pub(super) static LOWERED_TO: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     }
 
-    /// Until this is dropped, stored Dijkstra blocks are supported on this thread.
+    /// Until this is dropped, this thread supports stored blocks up to Conway's.
     #[must_use]
-    pub struct DijkstraIsSupported(());
+    pub struct UpToConway(());
 
-    pub fn support_dijkstra() -> DijkstraIsSupported {
-        RAISED_TO.set(Some(8));
-        DijkstraIsSupported(())
+    pub fn support_up_to_conway() -> UpToConway {
+        LOWERED_TO.set(Some(7));
+        UpToConway(())
     }
 
-    impl Drop for DijkstraIsSupported {
+    impl Drop for UpToConway {
         fn drop(&mut self) {
-            RAISED_TO.set(None);
+            LOWERED_TO.set(None);
         }
     }
 }
@@ -184,16 +184,21 @@ mod tests {
     }
 
     #[test]
-    fn a_real_dijkstra_block_is_not_supported() {
-        let found = unsupported_block(DIJKSTRA).expect("not supported");
+    fn a_real_dijkstra_block_is_supported_and_was_not_before_version_12() {
+        assert_eq!(unsupported_block(DIJKSTRA), None);
+        let found = block_after_era(DIJKSTRA, 7).expect("not supported");
         assert_eq!(found.era_tag, 8);
         let header = found.header.expect("a known header");
         assert_eq!((header.slot, header.protocol_major), (131_763_848, 12));
         assert!(header.prev.unwrap().to_hex().starts_with("30864831"));
         let text = found.to_string();
-        for part in ["era tag 8, Dijkstra", "protocol version 12", "Conway"] {
+        for part in ["(era tag 8, Dijkstra)", "protocol version 12"] {
             assert!(text.contains(part), "{part}: {text}");
         }
+        assert!(
+            text.ends_with("The newest it supports is era tag 8, Dijkstra"),
+            "{text}"
+        );
     }
 
     /// The version in a header is what its producer is ready for, and no reason to refuse a

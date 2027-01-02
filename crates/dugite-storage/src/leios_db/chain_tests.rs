@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use dugite_primitives::hash::Hash32;
-use dugite_serialization::supported::for_tests::support_dijkstra;
 
 use super::*;
 use crate::chain_db::{ChainDB, ChainDBError};
@@ -137,7 +136,6 @@ fn copy(db: &mut ChainDB) -> Result<(), ChainDBError> {
 
 #[test]
 fn headers_say_what_they_announce_and_certify() {
-    let _support = support_dijkstra();
     let mut certified = Vec::new();
     let mut before = InHeader::default();
     for block in chain() {
@@ -156,7 +154,6 @@ fn headers_say_what_they_announce_and_certify() {
 /// ones go with the garbage collection.
 #[test]
 fn an_endorser_block_becomes_final_with_the_block_that_certifies_it() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -183,7 +180,6 @@ fn an_endorser_block_becomes_final_with_the_block_that_certifies_it() {
 /// it are durable in the ImmutableDB.
 #[test]
 fn an_old_endorser_block_goes_only_when_the_final_blocks_are_durable() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -210,7 +206,6 @@ fn an_old_endorser_block_goes_only_when_the_final_blocks_are_durable() {
 /// at, and not its first block.
 #[test]
 fn a_start_cuts_the_chain_before_a_block_without_its_endorser_block() {
-    let _support = support_dijkstra();
     let chain = chain();
     let filled = tempfile::tempdir().unwrap();
     let mut db = open(filled.path(), &chain);
@@ -280,7 +275,6 @@ fn a_start_cuts_the_chain_before_a_block_without_its_endorser_block() {
 /// chain nor the endorser blocks lose anything.
 #[test]
 fn a_start_that_cannot_look_for_an_endorser_block_cuts_nothing() {
-    let _support = support_dijkstra();
     let chain = chain();
     for clean in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -320,7 +314,6 @@ fn certified(db: &ChainDB) -> [bool; 3] {
 /// blocks of the selected chain are validated, so a start need not.
 #[test]
 fn only_the_selected_chain_certifies_at_a_start() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -337,7 +330,6 @@ fn only_the_selected_chain_certifies_at_a_start() {
 /// ever can be: the ChainDB is not written any more, and says why.
 #[test]
 fn a_block_without_its_endorser_block_does_not_become_final() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -359,7 +351,6 @@ fn a_block_without_its_endorser_block_does_not_become_final() {
 /// when k blocks after it can be applied.
 #[test]
 fn a_start_selects_the_stored_chain_up_to_the_first_block_that_waits() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -391,7 +382,6 @@ fn a_start_selects_the_stored_chain_up_to_the_first_block_that_waits() {
 /// certifies an endorser block. The others are sent as they are stored.
 #[test]
 fn a_client_gets_the_transactions_of_the_endorser_block_in_the_block() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -423,7 +413,6 @@ fn uncertain(db: &ChainDB) -> HashSet<LeiosPoint> {
 /// Also a block that extends the selected chain.
 #[test]
 fn a_block_that_waits_is_stored_and_not_selected() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -453,7 +442,6 @@ fn a_block_that_waits_is_stored_and_not_selected() {
 /// The first block after the ImmutableDB waits, so nothing after it is selected.
 #[test]
 fn a_start_selects_nothing_if_the_first_block_waits() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -482,7 +470,6 @@ fn a_start_selects_nothing_if_the_first_block_waits() {
 /// The announcement is not known without the predecessor.
 #[test]
 fn a_block_without_its_predecessor_waits() {
-    let _support = support_dijkstra();
     let chain = chain();
     let dir = tempfile::tempdir().unwrap();
     let mut db = open(dir.path(), &chain);
@@ -498,7 +485,6 @@ fn a_block_without_its_predecessor_waits() {
 /// and the next run ends as if nothing had been.
 #[test]
 fn a_kill_while_blocks_become_final_leaves_none_without_its_endorser_block() {
-    let _support = support_dijkstra();
     let chain = chain();
     let filled = tempfile::tempdir().unwrap();
     let mut db = open(filled.path(), &chain);
