@@ -2,7 +2,7 @@ use dugite_node::config::{NodeConfig, HIGHEST_PROTOCOL_VERSION};
 use dugite_node::forge::BlockProducerConfig;
 use dugite_primitives::block::ProtocolVersion;
 
-/// The highest version is one constant, 11 until dugite follows a Dijkstra chain, and no
+/// The highest version is one constant, and no
 /// configuration changes it (cardano-node 12.0.1 `Protocol/Cardano.hs` L186 has a literal).
 #[test]
 fn the_configuration_does_not_decide_the_highest_protocol_version() {

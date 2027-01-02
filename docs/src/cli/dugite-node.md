@@ -177,8 +177,6 @@ dugite-node mithril-import [OPTIONS]
 | Preprod | `1` |
 | Preview | `2` |
 
-Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
-
 ### Example: Preprod Testnet
 
 ```bash

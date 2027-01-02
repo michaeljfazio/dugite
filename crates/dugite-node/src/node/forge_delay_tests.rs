@@ -389,7 +389,6 @@ fn cost_of_a_copy_of_a_utxo_set_in_memory() {
 #[ignore = "a measurement on a real ledger, meaningful in release only"]
 fn cost_of_an_epoch_change_on_a_real_ledger() {
     use dugite_ledger::BlockValidationMode::ApplyOnly;
-    let _support = dugite_serialization::supported::for_tests::support_dijkstra();
     let dir = std::env::var_os("DUGITE_LEDGER_DIR").map(std::path::PathBuf::from);
     let dir = dir.expect("DUGITE_LEDGER_DIR");
     let kib = |from: Option<usize>, to: Option<usize>| {
@@ -514,7 +513,6 @@ fn cost_of_an_epoch_change_on_a_real_ledger() {
 fn cost_of_an_epoch_change_on_a_made_ledger() {
     use super::forge_cost_tests::{ledger_before_an_epoch_change, Size, MAINNET};
     use dugite_ledger::BlockValidationMode::ApplyOnly;
-    let _support = dugite_serialization::supported::for_tests::support_dijkstra();
     let mut sizes = vec![];
     if let Some(dir) = std::env::var_os("DUGITE_LEDGER_DIR") {
         let state = std::path::PathBuf::from(dir).join("state.bin");

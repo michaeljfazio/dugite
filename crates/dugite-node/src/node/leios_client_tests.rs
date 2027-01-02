@@ -8,7 +8,6 @@ use dugite_network::handshake::n2c::{N2C_V23, N2C_V24};
 use dugite_primitives::hash::blake2b_256;
 use dugite_primitives::leios::LeiosPoint;
 use dugite_serialization::leios::decode_endorser_block;
-use dugite_serialization::supported::for_tests::support_dijkstra;
 use dugite_storage::{ChainDB, EndorserBlocks, ImmutableConfig, SharedChainDb};
 use tokio::net::UnixStream;
 
@@ -144,7 +143,6 @@ const REQUEST_NEXT: &[u8] = &[0x81, 0x00];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_gets_the_first_certified_block_of_preview_as_from_cardano_node() {
-    let _support = support_dijkstra();
     let h = Harness::new(10).await;
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(SharedChainDb::new(database(dir.path(), true)));
@@ -176,7 +174,6 @@ async fn a_client_gets_the_first_certified_block_of_preview_as_from_cardano_node
 /// its transactions.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_waits_for_the_endorser_block_of_a_certified_block() {
-    let _support = support_dijkstra();
     let h = Harness::new(10).await;
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(SharedChainDb::new(database(dir.path(), false)));

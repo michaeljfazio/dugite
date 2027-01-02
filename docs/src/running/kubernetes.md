@@ -31,7 +31,7 @@ helm install dugite-relay ./charts/dugite-node \
   --set network.name=preprod
 ```
 
-The chart's default network is preview, so give the name. Preview entered the Dijkstra era on 28 December 2026, and this version of dugite cannot follow it.
+The chart's default network is preview, so give the name for another network.
 
 This will:
 1. Run a Mithril snapshot import (init container) with the Haskell ancillary state, so that the node does not have to replay the chain.

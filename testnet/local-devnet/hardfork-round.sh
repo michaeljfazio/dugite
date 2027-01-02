@@ -74,10 +74,9 @@
 # ledger state is translated, blocks get era tag 8, queries and transactions a
 # new era index. cardano-cli's era commands refuse a node in another era, so the
 # round runs with LD_ERA=auto up to the boundary and LD_ERA=dijkstra after it
-# (lib/cardano-cli-era.sh). It needs LD_ORACLE=12.0.1 and a dugite-node whose
-# HIGHEST_PROTOCOL_VERSION (crates/dugite-serialization/src/supported.rs) is at
-# least 12; name it in DUGITE_BIN. Any other dugite-node stops at the boundary
-# and fails step 4.
+# (lib/cardano-cli-era.sh). It needs LD_ORACLE=12.0.1. A dugite-node whose
+# HIGHEST_PROTOCOL_VERSION (crates/dugite-serialization/src/supported.rs) is
+# below 12 stops at the boundary and fails step 4.
 #
 # WHAT THIS ROUND REUSES, AND FROM WHERE
 # ---------------------------------------

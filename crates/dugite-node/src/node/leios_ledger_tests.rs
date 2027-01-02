@@ -20,7 +20,6 @@ use dugite_primitives::leios::{EndorserBlock, LeiosPoint};
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{ExUnits, PlutusData, Redeemer, RedeemerTag};
 use dugite_serialization::leios::{decode_endorsed, decode_endorser_block};
-use dugite_serialization::supported::for_tests::support_dijkstra;
 use dugite_storage::{ChainDB, EndorserBlocks, LeiosDb};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -202,7 +201,6 @@ fn known_difference(slot: u64) -> Vec<&'static str> {
 /// transactions: the whole `NewEpochState`, the protocol state and the UTxO set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn endorser_blocks_change_the_ledger_as_in_cardano_node() {
-    let _support = support_dijkstra();
     let blocks = chain();
     for mode in [
         BlockValidationMode::ApplyOnly,
@@ -230,7 +228,6 @@ async fn endorser_blocks_change_the_ledger_as_in_cardano_node() {
 /// Control: the endorser blocks do change the outputs, by more than the blocks themselves.
 #[test]
 fn the_chain_does_depend_on_its_endorser_blocks() {
-    let _support = support_dijkstra();
     let blocks = chain();
     let certifying = blocks.iter().find(|b| b.slot().0 == 51).unwrap();
     assert!(certifying.transactions.is_empty());
@@ -266,7 +263,6 @@ fn the_chain_does_depend_on_its_endorser_blocks() {
 /// blocks then lead to the same state again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_rollback_undoes_the_endorser_block_with_its_block() {
-    let _support = support_dijkstra();
     let blocks = chain();
     let blocks = Vec::from_iter(blocks.iter().filter(|b| b.slot().0 <= 88));
     let mut ledger = import(SNAPSHOTS[0]);
@@ -393,7 +389,6 @@ fn a_certifying_block_has_the_body_that_cardano_node_makes() {
 fn a_copy_with_an_endorser_block_is_the_ledger_with_it() {
     use dugite_ledger::state::ledger_view::{EndorsedState, LedgerView};
     use dugite_ledger::UtxoLookup;
-    let _support = support_dijkstra();
     let mut ledger = import(SNAPSHOTS[0]);
     let chain = chain();
     // The store does not keep the bytes of an output.
@@ -504,7 +499,6 @@ fn judge(ledger: &mut LedgerState, endorser_block: &EndorserBlock) -> Result<(),
 /// The rules EB and EBLEDGERS, each failure alone, and each limit at the last value that passes.
 #[test]
 fn an_endorser_block_is_validated_as_in_cardano_node() {
-    let _support = support_dijkstra();
     assert_eq!(validate(|_, _| ()), Ok(()));
     let refused: [(&str, Change); 10] = [
         ("EbWasNotAnnounced", |l, _| l.last_eb_announcement = None),
@@ -636,7 +630,6 @@ fn put_a_reference_script(ledger: &mut LedgerState) {
 /// which names the block. What only validation looks at does not matter after a certificate.
 #[test]
 fn a_certified_endorser_block_is_applied_or_is_an_error_that_names_the_block() {
-    let _support = support_dijkstra();
     let certifying = || {
         let blocks = chain();
         blocks.into_iter().find(|b| b.slot().0 == 51).unwrap()
@@ -694,7 +687,6 @@ fn a_certified_endorser_block_is_applied_or_is_an_error_that_names_the_block() {
 /// ouroboros-consensus 12.0.1 `Shelley/Ledger/Ledger.hs`).
 #[test]
 fn an_endorser_block_that_is_applied_already_is_not_applied_again() {
-    let _support = support_dijkstra();
     let (mut ledger, endorser_block) = announced();
     let mode = BlockValidationMode::ValidateAll;
     // Its outputs come from here, and not from the block's diff.
@@ -712,7 +704,6 @@ fn an_endorser_block_that_is_applied_already_is_not_applied_again() {
 #[test]
 fn the_ledger_follows_the_chain_with_the_stored_endorser_blocks() {
     const K: usize = 5;
-    let _support = support_dijkstra();
     let blocks = chain();
     let (from, to) = (SNAPSHOTS[0], SNAPSHOTS[5]);
     let dir = tempfile::tempdir().unwrap();
@@ -783,7 +774,6 @@ fn the_ledger_follows_the_chain_with_the_stored_endorser_blocks() {
 /// ouroboros-consensus 12.0.1 `Node/Exit.hs`, and `Node/Recovery.hs`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_final_block_without_its_endorser_block_makes_the_next_start_check_all_blocks() {
-    let _support = support_dijkstra();
     let chunks = tempfile::tempdir().unwrap();
     let cbor = Vec::from_iter(chain().into_iter().map(|b| b.raw_cbor.unwrap()));
     std::fs::create_dir_all(chunks.path().join("db/immutable")).unwrap();
@@ -839,7 +829,6 @@ fn store(store: &LeiosDb, slot: u64, (body, txs): Files) {
 #[tokio::test(flavor = "multi_thread")]
 async fn clients_find_the_transactions_of_an_endorser_block() {
     use dugite_network::BlockProvider;
-    let _support = support_dijkstra();
     let blocks = chain();
     let dir = tempfile::tempdir().unwrap();
     let config = dugite_storage::ImmutableConfig::default();
