@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 const INCOMPLETE: &str = "ConwayIncompleteWithdrawals";
 const MISSING: &str = "ConwayWithdrawalsMissingAccounts";
+const NEVER_THERE: &str = "WithdrawalAccountsMissingFromOriginal";
 const NO_DREP: &str = "WdrlNotDelegatedToDRep";
 
 #[test]
@@ -55,7 +56,7 @@ fn a_withdrawal_takes_any_amount_the_account_holds() {
     });
     assert_eq!(after.balance(), Some(BALANCE));
     for amount in [0, 1] {
-        judge("no account", MISSING, MISSING, |w| w.withdraw(amount));
+        judge("no account", MISSING, NEVER_THERE, |w| w.withdraw(amount));
     }
 }
 

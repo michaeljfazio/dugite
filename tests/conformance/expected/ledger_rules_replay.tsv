@@ -185,32 +185,6 @@ LEDGER/test_20789	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #6f8bea8446e
 LEDGER/test_20796	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #a5b3aeac5861	#2296
 LEDGER/test_20802	REASON_DIFFERS dugite=text haskell=1.0.0 pre=none #e1b8bb4ab2ca	#2296
 
-# 24 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.0.1 pre=none
-LEDGER/test_6822	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #605c167efa2d	#2296
-LEDGER/test_6824	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #df703f43328c	#2296
-LEDGER/test_6839	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #df703f43328c	#2296
-LEDGER/test_6859	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #8549421aa87d	#2296
-LEDGER/test_6863	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #3616cf49de10	#2296
-LEDGER/test_6884	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #cb9186eaa855	#2296
-LEDGER/test_6887	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #43a592cb1ccc	#2296
-LEDGER/test_6954	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #0ba24ee64fe6	#2296
-LEDGER/test_6956	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #df703f43328c	#2296
-LEDGER/test_9081	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #850c2ecb5e61	#2296
-LEDGER/test_9117	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #9540c0967dfd	#2296
-LEDGER/test_9119	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #54e013d1869a	#2296
-LEDGER/test_9121	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #cdf10da9c608	#2296
-LEDGER/test_9124	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #dd3202aba885	#2296
-LEDGER/test_9125	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #dd3202aba885	#2296
-LEDGER/test_9130	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #d3d2f57049da	#2296
-LEDGER/test_9134	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #39003b48345d	#2296
-LEDGER/test_9136	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #d3d2f57049da	#2296
-LEDGER/test_9138	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #39003b48345d	#2296
-LEDGER/test_9140	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #f51289332f35	#2296
-LEDGER/test_9157	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #850c2ecb5e61	#2296
-LEDGER/test_9164	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #bf812e0edaf1	#2296
-LEDGER/test_9180	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #3212f1699204	#2296
-LEDGER/test_9181	REASON_DIFFERS dugite=text haskell=2.0.1 pre=none #c7e3baac35bb	#2296
-
 # 12 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.0 pre=none
 LEDGER/test_19470	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #5d337454dc60	#2296
 LEDGER/test_19473	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #045d39d961fe	#2296
@@ -225,18 +199,6 @@ LEDGER/test_19529	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #5a1afc86449
 LEDGER/test_19530	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #02fa58785377	#2296
 LEDGER/test_19552	REASON_DIFFERS dugite=text haskell=6.1.0 pre=none #02fa58785377	#2296
 
-# 10 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.5 pre=none
-LEDGER/test_6631	REASON_DIFFERS dugite=text haskell=2.5 pre=none #5dfaa6267ac1	#2296
-LEDGER/test_6651	REASON_DIFFERS dugite=text haskell=2.5 pre=none #5dfaa6267ac1	#2296
-LEDGER/test_6659	REASON_DIFFERS dugite=text haskell=2.5 pre=none #5dfaa6267ac1	#2296
-LEDGER/test_6667	REASON_DIFFERS dugite=text haskell=2.5 pre=none #b470d802b213	#2296
-LEDGER/test_6668	REASON_DIFFERS dugite=text haskell=2.5 pre=none #0749fa6c6e4f	#2296
-LEDGER/test_6677	REASON_DIFFERS dugite=text haskell=2.5 pre=none #63328582aa92	#2296
-LEDGER/test_6680	REASON_DIFFERS dugite=text haskell=2.5 pre=none #0749fa6c6e4f	#2296
-LEDGER/test_6715	REASON_DIFFERS dugite=text haskell=2.5 pre=none #823d53fe9a46	#2296
-LEDGER/test_6728	REASON_DIFFERS dugite=text haskell=2.5 pre=none #823d53fe9a46	#2296
-LEDGER/test_6733	REASON_DIFFERS dugite=text haskell=2.5 pre=none #823d53fe9a46	#2296
-
 # 9 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.2 pre=none
 LEDGER/test_20037	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
 LEDGER/test_20042	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
@@ -247,16 +209,6 @@ LEDGER/test_20057	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d2
 LEDGER/test_20061	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #0dca940ea416	#2296
 LEDGER/test_20067	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #645c1ee36d28	#2296
 LEDGER/test_20068	REASON_DIFFERS dugite=text haskell=6.1.2 pre=none #027da62a1ff7	#2296
-
-# 8 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.10 pre=none
-LEDGER/test_6763	REASON_DIFFERS dugite=text haskell=2.10 pre=none #db99932f74ff	#2296
-LEDGER/test_6793	REASON_DIFFERS dugite=text haskell=2.10 pre=none #606fb127bd8c	#2296
-LEDGER/test_6795	REASON_DIFFERS dugite=text haskell=2.10 pre=none #4c02e4e2561f	#2296
-LEDGER/test_6806	REASON_DIFFERS dugite=text haskell=2.10 pre=none #db99932f74ff	#2296
-LEDGER/test_6810	REASON_DIFFERS dugite=text haskell=2.10 pre=none #b918597fa4eb	#2296
-LEDGER/test_6814	REASON_DIFFERS dugite=text haskell=2.10 pre=none #4c29cac02e59	#2296
-LEDGER/test_6820	REASON_DIFFERS dugite=text haskell=2.10 pre=none #6b07159b360c	#2296
-LEDGER/test_20958	REASON_DIFFERS dugite=text haskell=2.10 pre=none #be7c45e47967	#2296
 
 # 8 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none
 LEDGER/test_17058	REASON_DIFFERS dugite=text+text haskell=6.1.2 pre=none #21121ff9b413	#2296
@@ -318,13 +270,6 @@ LEDGER/test_19491	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none 
 LEDGER/test_19499	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none #a0783fd62ded	#2296
 LEDGER/test_19562	REASON_DIFFERS dugite=1.0.1+text haskell=6.1.0+1.0.1 pre=none #a0783fd62ded	#2296
 
-# 5 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.4 pre=none
-LEDGER/test_6594	REASON_DIFFERS dugite=text haskell=2.4 pre=none #578260ae0335	#2296
-LEDGER/test_6639	REASON_DIFFERS dugite=text haskell=2.4 pre=none #955303e51a62	#2296
-LEDGER/test_6648	REASON_DIFFERS dugite=text haskell=2.4 pre=none #57f659e57faf	#2296
-LEDGER/test_6679	REASON_DIFFERS dugite=text haskell=2.4 pre=none #d2a62e2d195b	#2296
-LEDGER/test_6689	REASON_DIFFERS dugite=text haskell=2.4 pre=none #f991dfb1a5e8	#2296
-
 # 4 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.15 pre=none
 LEDGER/test_20142	REASON_DIFFERS dugite=text haskell=6.1.15 pre=none #244ba7ed7bc0	#2296
 LEDGER/test_20170	REASON_DIFFERS dugite=text haskell=6.1.15 pre=none #86d0eee4e376	#2296
@@ -362,11 +307,6 @@ LEDGER/test_20124	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.9+1.0.0 pre=none 
 LEDGER/test_20148	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.9+1.0.0 pre=none #6f6f2ac868a3	#2296
 LEDGER/test_20176	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.9+1.0.0 pre=none #c994abe27ebe	#2296
 
-# 3 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.3 pre=none
-LEDGER/test_6681	REASON_DIFFERS dugite=text haskell=2.3 pre=none #0babd28a3269	#2296
-LEDGER/test_6732	REASON_DIFFERS dugite=text haskell=2.3 pre=none #6b672c528d6a	#2296
-LEDGER/test_6747	REASON_DIFFERS dugite=text haskell=2.3 pre=none #a511f682716e	#2296
-
 # 3 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.16 pre=none
 LEDGER/test_20098	REASON_DIFFERS dugite=text haskell=6.1.16 pre=none #1a8f27332da9	#2296
 LEDGER/test_20212	REASON_DIFFERS dugite=text haskell=6.1.16 pre=none #b2b722b0d2d2	#2296
@@ -391,22 +331,6 @@ LEDGER/test_17418	REASON_DIFFERS dugite=text+text haskell=6.2.0+6.2.0 pre=none #
 LEDGER/test_20113	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.12+1.0.0 pre=none #fb18d67f9039	#2296
 LEDGER/test_20118	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.12+1.0.0 pre=none #63234d90420b	#2296
 
-# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.0.23 pre=none
-LEDGER/test_19348	REASON_DIFFERS dugite=text haskell=1.0.23 pre=none #b4e094a9d6c6	#2296
-LEDGER/test_19381	REASON_DIFFERS dugite=text haskell=1.0.23 pre=none #7b254b55fd15	#2296
-
-# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.19 pre=none
-LEDGER/test_19892	REASON_DIFFERS dugite=text haskell=1.19 pre=none #ca049ad5b7e7	#2296
-LEDGER/test_19898	REASON_DIFFERS dugite=text haskell=1.19 pre=none #ca049ad5b7e7	#2296
-
-# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.20 pre=none
-LEDGER/test_19897	REASON_DIFFERS dugite=text haskell=1.20 pre=none #e4df13fe8fe5	#2296
-LEDGER/test_19900	REASON_DIFFERS dugite=text haskell=1.20 pre=none #916ba9e20d86	#2296
-
-# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.2 pre=none
-LEDGER/test_6695	REASON_DIFFERS dugite=text haskell=2.2 pre=none #89e21b665b90	#2296
-LEDGER/test_6707	REASON_DIFFERS dugite=text haskell=2.2 pre=none #89e21b665b90	#2296
-
 # 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.13 pre=none
 LEDGER/test_20095	REASON_DIFFERS dugite=text haskell=6.1.13 pre=none #c0b652b337b4	#2296
 LEDGER/test_20097	REASON_DIFFERS dugite=text haskell=6.1.13 pre=none #5bf29c80f1e7	#2296
@@ -430,10 +354,6 @@ LEDGER/test_8863	REASON_DIFFERS dugite=text haskell=6.3.10 pre=none #030cc7f99ca
 # 2 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.5.1 pre=none
 LEDGER/test_15993	REASON_DIFFERS dugite=text haskell=6.5.1 pre=none #e2641312fdc0	#2296
 LEDGER/test_16007	REASON_DIFFERS dugite=text haskell=6.5.1 pre=none #e2641312fdc0	#2296
-
-# 2 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=2.0.1+2.0.1 pre=none
-LEDGER/test_7185	REASON_DIFFERS dugite=text+text haskell=2.0.1+2.0.1 pre=none #62150a8099b0	#2296
-LEDGER/test_9123	REASON_DIFFERS dugite=text+text haskell=2.0.1+2.0.1 pre=none #5c5198d2d344	#2296
 
 # 2 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.1.0 pre=none
 LEDGER/test_19483	REASON_DIFFERS dugite=text+text haskell=6.1.0 pre=none #a276b81bc157	#2296
@@ -461,8 +381,17 @@ LEDGER/test_19479	REASON_DIFFERS dugite=1.0.0+text haskell=6.1.0+1.0.0 pre=none 
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.1+text+text+text+text+text+text haskell=6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+1.0.1 pre=none
 LEDGER/test_19537	REASON_DIFFERS dugite=1.0.1+text+text+text+text+text+text haskell=6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+6.1.0+1.0.1 pre=none #bfc1a1b5b422	#2296
 
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=1.0.6+text haskell=1.0.6+1.0.23 pre=none
-LEDGER/test_19379	REASON_DIFFERS dugite=1.0.6+text haskell=1.0.6+1.0.23 pre=none #302d3413f4ea	#2296
+# 1 vector(s), issue #2296,#2297: REASON_DIFFERS dugite=1.20+text haskell=1.10+1.20+1.0.0 pre=none
+LEDGER/test_19901	REASON_DIFFERS dugite=1.20+text haskell=1.10+1.20+1.0.0 pre=none #99774b633742	#2296,#2297
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=2.1+2.6+2.3+2.7+text+text+text+text haskell=6.2.1+6.2.4+6.2.3+6.2.2+6.2.5+2.1+2.6+2.3+2.7 pre=none
+LEDGER/test_6712	REASON_DIFFERS dugite=2.1+2.6+2.3+2.7+text+text+text+text haskell=6.2.1+6.2.4+6.2.3+6.2.2+6.2.5+2.1+2.6+2.3+2.7 pre=none #69e581540107	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=2.3+text+text haskell=6.2.3+6.2.2+6.2.3+6.2.2+2.3 pre=none
+LEDGER/test_6687	REASON_DIFFERS dugite=2.3+text+text haskell=6.2.3+6.2.2+6.2.3+6.2.2+2.3 pre=none #95a1b91e1bbe	#2296
+
+# 1 vector(s), issue #2296: REASON_DIFFERS dugite=2.7+text+text haskell=6.2.5+6.2.5+2.7 pre=none
+LEDGER/test_6704	REASON_DIFFERS dugite=2.7+text+text haskell=6.2.5+6.2.5+2.7 pre=none #d0cae99fee41	#2296
 
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=3.16+text haskell=6.3.16+3.16 pre=none
 LEDGER/test_8973	REASON_DIFFERS dugite=3.16+text haskell=6.3.16+3.16 pre=none #efea0acf0388	#2296
@@ -470,29 +399,8 @@ LEDGER/test_8973	REASON_DIFFERS dugite=3.16+text haskell=6.3.16+3.16 pre=none #e
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=4.2+text haskell=6.5.1+4.2 pre=none
 LEDGER/test_15979	REASON_DIFFERS dugite=4.2+text haskell=6.5.1+4.2 pre=none #28bb9b090aa4	#2296
 
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=1.0.22 pre=none
-LEDGER/test_19111	REASON_DIFFERS dugite=text haskell=1.0.22 pre=none #20bdffdc53f0	#2296
-
 # 1 vector(s), issue #2296,#2297: REASON_DIFFERS dugite=text haskell=1.10+1.0.0 pre=none
 LEDGER/test_19903	REASON_DIFFERS dugite=text haskell=1.10+1.0.0 pre=none #a0fe66ee3b5d	#2296,#2297
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.11 pre=none
-LEDGER/test_6771	REASON_DIFFERS dugite=text haskell=2.11 pre=none #d3ca21f53802	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.12 pre=none
-LEDGER/test_6773	REASON_DIFFERS dugite=text haskell=2.12 pre=none #1236da067c10	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.13 pre=none
-LEDGER/test_6776	REASON_DIFFERS dugite=text haskell=2.13 pre=none #54c2c6964db9	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.7 pre=none
-LEDGER/test_6698	REASON_DIFFERS dugite=text haskell=2.7 pre=none #e105056de06b	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.8 pre=none
-LEDGER/test_6760	REASON_DIFFERS dugite=text haskell=2.8 pre=none #c7a85be2955b	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=2.9 pre=none
-LEDGER/test_6762	REASON_DIFFERS dugite=text haskell=2.9 pre=none #6c700eee1e95	#2296
 
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.1.1 pre=none
 LEDGER/test_20036	REASON_DIFFERS dugite=text haskell=6.1.1 pre=none #506def4cfff2	#2296
@@ -560,15 +468,6 @@ LEDGER/test_8903	REASON_DIFFERS dugite=text haskell=6.3.8 pre=none #86c16d7a4a0f
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=text haskell=6.3.9 pre=none
 LEDGER/test_9156	REASON_DIFFERS dugite=text haskell=6.3.9 pre=none #1f79acbcb42f	#2296
 
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+1.0.6 haskell=2.0.1+1.0.6 pre=none
-LEDGER/test_19089	REASON_DIFFERS dugite=text+1.0.6 haskell=2.0.1+1.0.6 pre=none #5a8f540e4cfd	#2296
-
-# 1 vector(s), issue #2296,#2297: REASON_DIFFERS dugite=text+text haskell=1.10+1.20+1.0.0 pre=none
-LEDGER/test_19901	REASON_DIFFERS dugite=text+text haskell=1.10+1.20+1.0.0 pre=none #25399e091393	#2296,#2297
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=2.10+2.13 pre=none
-LEDGER/test_6813	REASON_DIFFERS dugite=text+text haskell=2.10+2.13 pre=none #0bcd322feeb4	#2296
-
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.1.0+6.1.0 pre=none
 LEDGER/test_19539	REASON_DIFFERS dugite=text+text haskell=6.1.0+6.1.0 pre=none #44cbe5e0adae	#2296
 
@@ -581,23 +480,8 @@ LEDGER/test_8966	REASON_DIFFERS dugite=text+text haskell=6.3.6+6.3.7 pre=none #1
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text haskell=6.5.1+6.5.2 pre=none
 LEDGER/test_15996	REASON_DIFFERS dugite=text+text haskell=6.5.1+6.5.2 pre=none #eaae02988b75	#2296
 
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=2.8+2.9+2.10 pre=none
-LEDGER/test_6786	REASON_DIFFERS dugite=text+text+text haskell=2.8+2.9+2.10 pre=none #8e485478dfaf	#2296
-
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=6.1.2 pre=none
 LEDGER/test_17170	REASON_DIFFERS dugite=text+text+text haskell=6.1.2 pre=none #78e93bf541cd	#2296
 
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=6.2.3+6.2.2+6.2.3+6.2.2+2.3 pre=none
-LEDGER/test_6687	REASON_DIFFERS dugite=text+text+text haskell=6.2.3+6.2.2+6.2.3+6.2.2+2.3 pre=none #a4f39cf940f2	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text haskell=6.2.5+6.2.5+2.7 pre=none
-LEDGER/test_6704	REASON_DIFFERS dugite=text+text+text haskell=6.2.5+6.2.5+2.7 pre=none #cf75db1c841e	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text+text haskell=2.1+2.6+2.3+2.7 pre=none
-LEDGER/test_6708	REASON_DIFFERS dugite=text+text+text+text haskell=2.1+2.6+2.3+2.7 pre=none #77b4480d83b7	#2296
-
 # 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text+text+text+text+text haskell=6.3.16+6.3.17+6.3.4+6.3.2+6.3.3+6.3.11+6.3.15 pre=none
 LEDGER/test_8968	REASON_DIFFERS dugite=text+text+text+text+text+text+text haskell=6.3.16+6.3.17+6.3.4+6.3.2+6.3.3+6.3.11+6.3.15 pre=none #735eda1889aa	#2296
-
-# 1 vector(s), issue #2296: REASON_DIFFERS dugite=text+text+text+text+text+text+text+text haskell=6.2.1+6.2.4+6.2.3+6.2.2+6.2.5+2.1+2.6+2.3+2.7 pre=none
-LEDGER/test_6712	REASON_DIFFERS dugite=text+text+text+text+text+text+text+text haskell=6.2.1+6.2.4+6.2.3+6.2.2+6.2.5+2.1+2.6+2.3+2.7 pre=none #1bb51ba15402	#2296

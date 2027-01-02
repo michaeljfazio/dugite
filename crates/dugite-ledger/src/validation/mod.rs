@@ -1094,6 +1094,43 @@ pub use dugite_uplc::phase_two::{ContextError, TxOutSource};
 
 pub use dugite_primitives::transaction::ScriptIntegrityBytes;
 
+/// What a failure of Dijkstra's ENTITIES about direct deposits or account balance intervals tells of
+/// one account ([`ValidationError::DijkstraAccounts`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountFault {
+    /// Its address is not of this network, the node's.
+    NotOf(dugite_primitives::network::NetworkId),
+    /// It is not there, and this deposit is for it.
+    NoneForDeposit(Lovelace),
+    /// It is not there, and this is demanded of its balance.
+    NoneForInterval(dugite_primitives::transaction::AccountBalanceInterval),
+    /// It holds this, which is not what is demanded.
+    Outside(
+        Lovelace,
+        dugite_primitives::transaction::AccountBalanceInterval,
+    ),
+}
+
+/// What follows the address.
+impl std::fmt::Display for AccountFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Outside(balance, interval) => {
+                write!(f, " holds {}, not {interval:?}", balance.0)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn guard_name(guard: &dugite_primitives::credentials::Credential) -> String {
+    use dugite_primitives::credentials::Credential;
+    match guard {
+        Credential::VerificationKey(hash) => format!("key {}", hash.to_hex()),
+        Credential::Script(hash) => format!("script {}", hash.to_hex()),
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
     #[error("No inputs in transaction")]
@@ -2130,39 +2167,43 @@ pub enum ValidationError {
         /// withdrawal.
         incomplete: Vec<(String, u64, u64)>,
     },
-    /// Dijkstra UTXO `WithdrawalsExceedAccountBalance` (tag 24): per account,
-    /// the withdrawals of the whole batch (top level and every sub-transaction)
-    /// exceed the account's balance before the transaction. An unregistered
-    /// account has balance 0.
-    ///
-    /// Reference: cardano-ledger a88b60bdcf32,
-    /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxo.hs:254-283`
-    /// (`validateBatchWithdrawals`), run at `Utxo.hs:404`. At the 95b369053fd3 pin it is
-    /// `validateWithdrawalsAgainstOriginalAccounts`, `Rules/Entities.hs:368`.
+    /// Dijkstra `WithdrawalAccountsMissingFromOriginal` (cardano-ledger 12.0.1
+    /// `Dijkstra/Rules/Entities.hs`): withdrawals of the top level from accounts that were not
+    /// there before the transaction. Of accounts that its sub-transactions have closed the failure
+    /// is `WithdrawalAccountsMissing`, which is [`Self::ConwayWithdrawalsMissingAccounts`] here.
+    #[error("WithdrawalAccountsMissingFromOriginal: {missing:?}")]
+    WithdrawalAccountsMissingFromOriginal {
+        /// `(addr_hex, amount)` per withdrawal.
+        missing: Vec<(String, u64)>,
+    },
+    /// Dijkstra `WithdrawalAmountsExceedingOriginalBalance` (cardano-ledger 12.0.1
+    /// `Dijkstra/Rules/Entities.hs`, `validateWithdrawalsAgainstOriginalAccounts`): per account, the
+    /// withdrawals of the whole batch (top level and every sub-transaction) exceed the account's
+    /// balance before the transaction.
     #[error("WithdrawalsExceedAccountBalance: {exceeded:?}")]
     WithdrawalsExceedAccountBalance {
         /// `(reward_account_hex, withdrawn_in_batch, original_balance)` per
         /// offending account.
-        exceeded: Vec<(String, u64, u64)>,
+        exceeded: Vec<(String, u128, u64)>,
     },
     /// A failure of Dijkstra's ENTITIES or SUBENTITIES about the accounts that a direct deposit or
     /// an account balance interval names: `rule` is the constructor (cardano-ledger 12.0.1
     /// `Dijkstra/Rules/Entities.hs:117-134`).
-    #[error("{rule}: {}", .accounts.join(", "))]
+    #[error("{rule}: {}", .accounts.iter().map(|(a, fault)| format!("{a}{fault}")).collect::<Vec<_>>().join(", "))]
     DijkstraAccounts {
         /// The constructor.
         rule: &'static str,
-        /// The account addresses, hex, each with what is wrong if the rule does not say it.
-        accounts: Vec<String>,
+        /// The account addresses, hex, each with what the constructor tells of it.
+        accounts: Vec<(String, AccountFault)>,
     },
     /// A failure of Dijkstra's UTXOW or SUBUTXOW about the guards that a level requires of the top
     /// level: `rule` is the constructor (cardano-ledger 12.0.1 `Dijkstra/Rules/Utxow.hs:322-333`).
-    #[error("{rule}: {}", .guards.join(", "))]
+    #[error("{rule}: {}", .guards.iter().map(guard_name).collect::<Vec<_>>().join(", "))]
     DijkstraGuards {
         /// The constructor.
         rule: &'static str,
-        /// The credentials, with their kind.
-        guards: Vec<String>,
+        /// The credentials, each once, in the ledger's order.
+        guards: Vec<dugite_primitives::credentials::Credential>,
     },
     /// A Dijkstra withdrawal key (at any level) that is not an account
     /// address: not 29 bytes with header E0/E1/F0/F1. Haskell fails such a key
@@ -2185,14 +2226,10 @@ pub enum ValidationError {
     /// Dijkstra `ValueNotConservedInLegacyMode` (cardano-ledger 12.0.1 `Dijkstra/Rules/Utxo.hs`):
     /// the top level runs a script of PlutusV1 to V3 and does not balance without its
     /// sub-transactions.
-    #[error("ValueNotConservedInLegacyMode: the top level alone consumes {consumed} and produces {produced} lovelace; tokens agree: {tokens_agree}")]
+    #[error("ValueNotConservedInLegacyMode: the top level alone consumes {} and produces {} lovelace; tokens agree: {}", .consumed.coin, .produced.coin, .consumed.multi_asset == .produced.multi_asset)]
     ValueNotConservedInLegacyMode {
-        /// Lovelace.
-        consumed: u128,
-        /// Lovelace.
-        produced: u128,
-        /// Whether the tokens balance.
-        tokens_agree: bool,
+        consumed: dugite_primitives::value::WideValue,
+        produced: dugite_primitives::value::WideValue,
     },
     /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0): `inputs` a sub-transaction spends that are not
     /// in the UTxO those before it leave (cardano-ledger 12.0.1 `Dijkstra/Rules/SubUtxo.hs`,
@@ -3002,6 +3039,7 @@ impl ValidationError {
             | Self::ZeroWithdrawal { .. }
             | Self::ConwayWithdrawalsMissingAccounts { .. }
             | Self::ConwayIncompleteWithdrawals { .. }
+            | Self::WithdrawalAccountsMissingFromOriginal { .. }
             | Self::DijkstraAccounts { .. }
             | Self::StakeKeyHasNonZeroBalance { .. }
             | Self::StakeDeregistrationRefundMismatch { .. }

@@ -759,7 +759,7 @@ fn add_mint(
 }
 
 /// The failure payload's `WideValue`: no zero quantities, nothing clamped.
-fn wide_value(coin: u128, assets: &WideAssets) -> dugite_primitives::value::WideValue {
+pub(super) fn wide_value(coin: u128, assets: &WideAssets) -> dugite_primitives::value::WideValue {
     let mut multi_asset: std::collections::BTreeMap<_, std::collections::BTreeMap<_, u128>> =
         std::collections::BTreeMap::new();
     for ((policy, name), qty) in assets {
