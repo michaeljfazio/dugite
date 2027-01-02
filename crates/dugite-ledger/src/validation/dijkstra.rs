@@ -201,12 +201,10 @@ pub(super) fn check_withdrawals(
             sums.entry(key).or_insert((address, balance, 0)).2 += u128::from(amount.0);
         }
     }
-    let exceeded: Vec<(String, u64, u64)> = sums
+    let exceeded: Vec<(String, u128, u64)> = sums
         .into_values()
-        .filter_map(|(address, balance, sum)| {
-            let sum_64 = u64::try_from(sum).unwrap_or(u64::MAX);
-            (sum > u128::from(balance)).then(|| (hex_encode(address), sum_64, balance))
-        })
+        .filter(|(_, balance, sum)| *sum > u128::from(*balance))
+        .map(|(address, balance, sum)| (hex_encode(address), sum, balance))
         .collect();
     let gone = if legacy { vec![] } else { missing(original) };
     let elsewhere = |a: &Vec<u8>| network.is_some_and(|n| a[0] & 0x01 != n.to_u8());
@@ -215,7 +213,8 @@ pub(super) fn check_withdrawals(
         || !exceeded.is_empty()
         || top.keys().any(|a| !a.is_empty() && elsewhere(a));
     if !gone.is_empty() {
-        errors.push(ValidationError::ConwayWithdrawalsMissingAccounts { missing: gone });
+        let missing = gone;
+        errors.push(ValidationError::WithdrawalAccountsMissingFromOriginal { missing });
     }
     if !exceeded.is_empty() {
         errors.push(ValidationError::WithdrawalsExceedAccountBalance { exceeded });

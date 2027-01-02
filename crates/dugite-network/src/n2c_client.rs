@@ -1818,15 +1818,211 @@ fn read_list_entries<'b>(
 
 /// `DijkstraMempoolPredFailure` (cardano-ledger 12.0.1 `Dijkstra/Rules/Mempool.hs`).
 fn decode_dijkstra_mempool_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
-    let start = decoder.position();
     decoder.array().ok()?;
     match decoder.u8().ok()? {
         2 => Some(decoder.str().ok()?.to_string()),
         3 => Some(crate::ALL_INPUTS_SPENT_TEXT.to_string()),
-        _ => {
-            decoder.set_position(start);
-            decode_conway_pred_failure(decoder)
+        1 => decode_dijkstra_ledger_failure(decoder),
+        tag => Some(format!("DijkstraMempoolPredFailure(tag={tag})")),
+    }
+}
+
+/// The failures of one rule of Dijkstra by their tags: a name, or the rule that fails.
+struct RuleFailures {
+    names: &'static [(u8, &'static str)],
+    rules: &'static [(u8, &'static RuleFailures)],
+}
+
+/// From cardano-ledger 12.0.1, `Dijkstra/Rules/` `Ledger.hs` L255-262, `Utxow.hs` L394-414,
+/// `Utxo.hs` L517-540, `Gov.hs` L161-197, `Entities.hs` L156-169, `Pool.hs` L92-108 and
+/// `GovCert.hs` L79-84, and `Conway/Rules/` `Cert.hs` L279-281 and `Deleg.hs` L132-146, which
+/// Dijkstra keeps.
+mod dijkstra_rules {
+    use super::RuleFailures;
+
+    pub(super) static LEDGER: RuleFailures = RuleFailures {
+        names: &[
+            (4, "DijkstraTreasuryValueMismatch"),
+            (5, "DijkstraTxRefScriptsSizeTooBig"),
+            (6, "DijkstraSubLedgersFailure"),
+        ],
+        rules: &[(1, &UTXOW), (2, &ENTITIES), (3, &GOV)],
+    };
+    static UTXOW: RuleFailures = RuleFailures {
+        names: &[
+            (1, "InvalidWitnessesUTXOW"),
+            (2, "MissingVKeyWitnessesUTXOW"),
+            (3, "MissingScriptWitnessesUTXOW"),
+            (4, "ScriptWitnessNotValidatingUTXOW"),
+            (5, "MissingTxBodyMetadataHash"),
+            (6, "MissingTxMetadata"),
+            (7, "ConflictingMetadataHash"),
+            (8, "InvalidMetadata"),
+            (9, "ExtraneousScriptWitnessesUTXOW"),
+            (10, "MissingRedeemers"),
+            (11, "MissingRequiredDatums"),
+            (12, "NotAllowedSupplementalDatums"),
+            (13, "PPViewHashesDontMatch"),
+            (14, "UnspendableUTxONoDatumHash"),
+            (15, "ExtraRedeemers"),
+            (16, "MalformedScriptWitnesses"),
+            (17, "MalformedReferenceScripts"),
+            (18, "ScriptIntegrityHashMismatch"),
+            (19, "MissingRequiredGuards"),
+            (20, "MalformedGuardDatums"),
+        ],
+        rules: &[(0, &UTXO)],
+    };
+    static UTXO: RuleFailures = RuleFailures {
+        names: &[
+            (1, "BadInputsUTxO"),
+            (2, "OutsideValidityIntervalUTxO"),
+            (3, "MaxTxSizeUTxO"),
+            (4, "InputSetEmptyUTxO"),
+            (5, "FeeTooSmallUTxO"),
+            (6, "ValueNotConservedUTxO"),
+            (7, "WrongNetwork"),
+            (9, "OutputBootAddrAttrsTooBig"),
+            (10, "OutputTooBigUTxO"),
+            (11, "InsufficientCollateral"),
+            (12, "ScriptsNotPaidUTxO"),
+            (13, "ExUnitsTooBigUTxO"),
+            (14, "CollateralContainsNonADA"),
+            (15, "WrongNetworkInTxBody"),
+            (16, "OutsideForecast"),
+            (17, "TooManyCollateralInputs"),
+            (18, "NoCollateralInputs"),
+            (19, "IncorrectTotalCollateralField"),
+            (20, "BabbageOutputTooSmallUTxO"),
+            (21, "BabbageNonDisjointRefInputs"),
+            (22, "PtrPresentInCollateralReturn"),
+            (23, "ValueNotConservedInLegacyMode"),
+        ],
+        rules: &[(0, &UTXOS)],
+    };
+    static UTXOS: RuleFailures = RuleFailures {
+        names: &[(0, "ValidationTagMismatch"), (1, "CollectErrors")],
+        rules: &[],
+    };
+    static GOV: RuleFailures = RuleFailures {
+        names: &[
+            (0, "GovActionsDoNotExist"),
+            (1, "MalformedProposal"),
+            (2, "ProposalProcedureNetworkIdMismatch"),
+            (3, "TreasuryWithdrawalsNetworkIdMismatch"),
+            (4, "ProposalDepositIncorrect"),
+            (5, "DisallowedVoters"),
+            (6, "ConflictingCommitteeUpdate"),
+            (7, "ExpirationEpochTooSmall"),
+            (8, "InvalidPrevGovActionId"),
+            (9, "VotingOnExpiredGovAction"),
+            (10, "ProposalCantFollow"),
+            (11, "InvalidGuardrailsScriptHash"),
+            (12, "DisallowedProposalDuringBootstrap"),
+            (13, "DisallowedVotesDuringBootstrap"),
+            (14, "VotersDoNotExist"),
+            (15, "ZeroTreasuryWithdrawals"),
+            (16, "ProposalReturnAccountDoesNotExist"),
+            (17, "TreasuryWithdrawalReturnAccountsDoNotExist"),
+            (18, "UnelectedCommitteeVoters"),
+        ],
+        rules: &[],
+    };
+    static ENTITIES: RuleFailures = RuleFailures {
+        names: &[
+            (1, "WithdrawalAddressesWithWrongNetwork"),
+            (2, "WithdrawalAccountsMissing"),
+            (3, "WithdrawalAccountsMissingFromOriginal"),
+            (4, "WithdrawalPositiveNonDrainingAmountsInLegacyMode"),
+            (5, "WithdrawalAmountsExceedingOriginalBalance"),
+            (6, "DirectDepositAddressesWithWrongNetwork"),
+            (7, "DirectDepositAccountsMissing"),
+            (8, "WrongNetworkInAccountBalanceIntervals"),
+            (9, "MissingAccountsInAccountBalanceIntervals"),
+            (10, "BalancesOutsideAccountBalanceIntervals"),
+            (11, "WrongNetworkInStartingAccountBalanceIntervals"),
+            (12, "MissingAccountsInStartingAccountBalanceIntervals"),
+            (13, "BalancesOutsideStartingAccountBalanceIntervals"),
+        ],
+        rules: &[(0, &CERTS)],
+    };
+    static CERTS: RuleFailures = RuleFailures {
+        names: &[],
+        rules: &[(1, &CERT)],
+    };
+    static CERT: RuleFailures = RuleFailures {
+        names: &[],
+        rules: &[(1, &DELEG), (2, &POOL), (3, &GOVCERT)],
+    };
+    static DELEG: RuleFailures = RuleFailures {
+        names: &[
+            (1, "IncorrectDepositDELEG"),
+            (2, "DelegAccountAlreadyRegistered"),
+            (3, "StakeKeyNotRegisteredDELEG"),
+            (4, "StakeKeyHasNonZeroAccountBalanceDELEG"),
+            (5, "DelegateeDRepNotRegisteredDELEG"),
+            (6, "DelegateeStakePoolNotRegisteredDELEG"),
+            (7, "DepositIncorrectDELEG"),
+            (8, "RefundIncorrectDELEG"),
+        ],
+        rules: &[],
+    };
+    static POOL: RuleFailures = RuleFailures {
+        names: &[
+            (0, "StakePoolNotRegisteredOnKeyPOOL"),
+            (1, "StakePoolRetirementWrongEpochPOOL"),
+            (4, "WrongNetworkPOOL"),
+            (5, "PoolMedataHashTooBig"),
+            (6, "VRFKeyHashAlreadyRegistered"),
+            (7, "BlsKeyInvalidProofOfPossession"),
+            (8, "BlsKeyAlreadyRegistered"),
+        ],
+        rules: &[],
+    };
+    static GOVCERT: RuleFailures = RuleFailures {
+        names: &[
+            (0, "DijkstraDRepAlreadyRegistered"),
+            (1, "DijkstraDRepNotRegistered"),
+            (2, "DijkstraDRepIncorrectDeposit"),
+            (3, "DijkstraCommitteeHasPreviouslyResigned"),
+            (4, "DijkstraDRepIncorrectRefund"),
+            (5, "DijkstraCommitteeIsUnknown"),
+        ],
+        rules: &[],
+    };
+}
+
+/// `DijkstraLedgerPredFailure`: the name of the failure, and its fields as they are encoded. The
+/// failure of a script says what the script did.
+fn decode_dijkstra_ledger_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
+    let mut rule = &dijkstra_rules::LEDGER;
+    let mut tags = Vec::new();
+    loop {
+        let start = decoder.position();
+        let fields = decoder.array().ok()??.checked_sub(1)?;
+        let tag = decoder.u8().ok()?;
+        tags.push(tag);
+        if let Some((_, inner)) = rule.rules.iter().find(|(of, _)| *of == tag) {
+            rule = inner;
+            continue;
         }
+        let name = rule.names.iter().find(|(of, _)| *of == tag);
+        let Some((_, name)) = name else {
+            return Some(format!("DijkstraLedgerPredFailure(tags={tags:?})"));
+        };
+        if *name == "ValidationTagMismatch" {
+            decoder.set_position(start);
+            return decode_conway_utxos_pred_failure(decoder);
+        }
+        let start = decoder.position();
+        for _ in 0..fields {
+            decoder.skip().ok()?;
+        }
+        let fields = decoder.input().get(start..decoder.position())?;
+        return Some(match fields {
+            [] => name.to_string(),
+            _ => format!("{name} (CBOR {})", hex::encode(fields)),
+        });
     }
 }
 
@@ -2464,6 +2660,50 @@ mod tests {
             shown(&[0x81, 0x82, 0x07, 0x81, 0x82, 0x02, 0x62, b'n', b'o']).unwrap(),
             "no"
         );
+    }
+
+    /// A failure of a Dijkstra rule has the name that its rule gives its number, which is not the
+    /// one of Conway: three replies of cardano-node 12.0.1, and one failure of each other depth.
+    #[test]
+    fn a_rejection_of_a_dijkstra_rule_has_the_name_of_its_failure() {
+        let key = "78a1276e1f676519ee0e3301f246cecb742a922fdd0c3aca901f9e65";
+        for (reply, text) in [
+            (
+                format!("8201820282008201820182028200581c{key}"),
+                format!("DelegAccountAlreadyRegistered (CBOR 8200581c{key})"),
+            ),
+            (
+                "820182028200820182018207821a001e84811a001e8480".into(),
+                "DepositIncorrectDELEG (CBOR 821a001e84811a001e8480)".into(),
+            ),
+            (
+                format!("820182028200820182028200581c{key}"),
+                format!("StakePoolNotRegisteredOnKeyPOOL (CBOR 581c{key})"),
+            ),
+            (
+                "82018202820380".into(),
+                "WithdrawalAccountsMissingFromOriginal (CBOR 80)".into(),
+            ),
+            ("820182018108".into(), "InvalidMetadata".into()),
+            (
+                "820182018200820b820102".into(),
+                "InsufficientCollateral (CBOR 820102)".into(),
+            ),
+            ("82018203820580".into(), "DisallowedVoters (CBOR 80)".into()),
+            (
+                "82018201820082008300f58100".into(),
+                "ValidationTagMismatch: transaction declared is_valid = true but every script \
+                 PASSED (PassedUnexpectedly)"
+                    .into(),
+            ),
+            (
+                "820182018200820880".into(),
+                "DijkstraLedgerPredFailure(tags=[1, 0, 8])".into(),
+            ),
+        ] {
+            let reply = hex::decode(format!("81820781{reply}")).unwrap();
+            assert_eq!(shown(&reply), Some(text));
+        }
     }
 
     /// Every refusal with a list or a set names all of its entries, however many there are.

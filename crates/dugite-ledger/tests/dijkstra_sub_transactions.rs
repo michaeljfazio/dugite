@@ -1125,7 +1125,8 @@ fn an_account_must_be_there_before_the_transaction_and_when_its_turn_comes() {
             let after = accepted("the top level, in legacy mode", of_top);
             assert_eq!(after.balance(), Some(0));
         } else {
-            refused("the top level", missing, of_top);
+            let never_there = "WithdrawalAccountsMissingFromOriginal";
+            refused("the top level", never_there, of_top);
         }
     }
 }

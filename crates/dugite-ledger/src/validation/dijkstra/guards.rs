@@ -12,18 +12,11 @@ use crate::validation::ValidationError;
 
 type Required = [(Credential, Option<PlutusData>)];
 
-fn name(guard: &Credential) -> String {
-    match guard {
-        Credential::VerificationKey(hash) => format!("key {}", hash.to_hex()),
-        Credential::Script(hash) => format!("script {}", hash.to_hex()),
-    }
-}
-
 fn fail(rule: &'static str, mut guards: Vec<&Credential>, errors: &mut Vec<ValidationError>) {
-    guards.sort();
+    guards.sort_by(|a, b| a.cmp_ledger(b));
     guards.dedup();
     if !guards.is_empty() {
-        let guards = guards.into_iter().map(name).collect();
+        let guards = guards.into_iter().cloned().collect();
         errors.push(ValidationError::DijkstraGuards { rule, guards });
     }
 }

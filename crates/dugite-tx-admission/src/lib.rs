@@ -293,11 +293,8 @@ fn context_translation_error(
                 .collect();
             guards.sort_by(|a, b| a.cmp_ledger(b));
             guards.dedup();
-            let form = |guard: &Credential| match guard {
-                Credential::VerificationKey(hash) => (0, hash.0),
-                Credential::Script(hash) => (1, hash.0),
-            };
-            C::RequiredTopLevelGuardsNotSupported(guards.into_iter().map(form).collect())
+            let guards = guards.into_iter().map(credential_to_wire);
+            C::RequiredTopLevelGuardsNotSupported(guards.collect())
         }
         K::PointerPresentInOutput(output) => C::PointerPresentInOutput(source(output)),
         K::ByronTxOutInContext(output) => C::ByronTxOutInContext(source(output)),
@@ -311,6 +308,53 @@ fn context_translation_error(
             error: Box::new(context_translation_error(error, tx)?),
         },
     })
+}
+
+/// A credential as it is on the wire: 0 for a key, 1 for a script, and the hash.
+fn credential_to_wire(credential: &dugite_primitives::credentials::Credential) -> (u8, [u8; 28]) {
+    use dugite_primitives::credentials::Credential;
+    match credential {
+        Credential::VerificationKey(hash) => (0, hash.0),
+        Credential::Script(hash) => (1, hash.0),
+    }
+}
+
+/// An encoded `Coin`, which is an `Integer`.
+fn wide_coin(coin: u128) -> Vec<u8> {
+    dugite_serialization::encode_wide_value(&dugite_primitives::value::WideValue {
+        coin,
+        multi_asset: Default::default(),
+    })
+}
+
+/// The failures of Dijkstra's ENTITIES about direct deposits and account balance intervals
+/// (cardano-ledger 12.0.1 `Dijkstra/Rules/Entities.hs` L162-169).
+fn dijkstra_accounts(
+    rule: &'static str,
+    accounts: Vec<(String, dugite_ledger::validation::AccountFault)>,
+) -> TxValidationError {
+    use dugite_ledger::validation::AccountFault as F;
+    use dugite_serialization::encode_account_balance_interval as interval;
+    let network = accounts.iter().find_map(|(_, fault)| match fault {
+        F::NotOf(network) => Some(network_id_to_wire(*network)),
+        _ => None,
+    });
+    let value = |fault: F| match fault {
+        F::NotOf(_) => vec![],
+        F::NoneForDeposit(amount) => wide_coin(amount.0.into()),
+        F::NoneForInterval(demanded) => interval(&demanded),
+        F::Outside(balance, demanded) => {
+            [vec![0x82], wide_coin(balance.0.into()), interval(&demanded)].concat()
+        }
+    };
+    let accounts = accounts.into_iter();
+    TxValidationError::DijkstraEntities {
+        rule,
+        network,
+        accounts: accounts
+            .map(|(account, fault)| (account, hex::encode(value(fault))))
+            .collect(),
+    }
 }
 
 /// `both` are inputs as the ledger's errors write them: the id in hex, `#` and the index.
@@ -435,6 +479,16 @@ pub fn enrich_validation_errors(
                 mapped.push(TxValidationError::OutputBootAddrAttrsTooBigUTXO { outputs_raw_cbor });
                 consumed[i] = true;
             }
+        }
+    }
+
+    // ── Dijkstra's PtrPresentInCollateralReturn (UTXO tag 22) ──
+    for (i, e) in errors.iter().enumerate() {
+        let of_this = matches!(e, VE::PtrPresentInCollateralReturn);
+        if let Some(output) = tx.body.collateral_return.as_ref().filter(|_| of_this) {
+            let output_raw_cbor = raw_output_hex(output);
+            mapped.push(TxValidationError::PtrPresentInCollateralReturn { output_raw_cbor });
+            consumed[i] = true;
         }
     }
 
@@ -1412,14 +1466,33 @@ pub fn convert_validation_error(
                 missing: missing.clone(),
             }
         }
-        VE::WithdrawalsExceedAccountBalance { exceeded } => TxValidationError::ScriptFailed {
-            reason: format!("WithdrawalsExceedAccountBalance: {exceeded:?}"),
-        },
-        VE::DijkstraAccounts { rule, accounts } => TxValidationError::ScriptFailed {
-            reason: format!("{rule}: {}", accounts.join(", ")),
-        },
-        VE::DijkstraGuards { rule, guards } => TxValidationError::ScriptFailed {
-            reason: format!("{rule}: {}", guards.join(", ")),
+        VE::WithdrawalAccountsMissingFromOriginal { missing } => {
+            let missing = missing
+                .into_iter()
+                .map(|(account, amount)| (account, hex::encode(wide_coin(amount.into()))));
+            TxValidationError::DijkstraEntities {
+                rule: "WithdrawalAccountsMissingFromOriginal",
+                network: None,
+                accounts: missing.collect(),
+            }
+        }
+        VE::WithdrawalsExceedAccountBalance { exceeded } => {
+            // `Mismatch`: what the whole batch withdraws, which no `Word64` need hold, and the
+            // balance.
+            let exceeded = exceeded.into_iter().map(|(account, sum, balance)| {
+                let mismatch = [vec![0x82], wide_coin(sum), wide_coin(balance.into())];
+                (account, hex::encode(mismatch.concat()))
+            });
+            TxValidationError::DijkstraEntities {
+                rule: "WithdrawalAmountsExceedingOriginalBalance",
+                network: None,
+                accounts: exceeded.collect(),
+            }
+        }
+        VE::DijkstraAccounts { rule, accounts } => dijkstra_accounts(rule, accounts),
+        VE::DijkstraGuards { rule, guards } => TxValidationError::DijkstraGuards {
+            rule,
+            guards: guards.iter().map(credential_to_wire).collect(),
         },
         VE::WithdrawalKeyNotAnAccount { key } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalKeyNotAnAccount: {key}"),
@@ -1427,9 +1500,9 @@ pub fn convert_validation_error(
         VE::InSubTransaction { .. } => TxValidationError::ScriptFailed {
             reason: e.to_string(),
         },
-        VE::ValueNotConservedInLegacyMode { .. } => TxValidationError::ScriptFailed {
-            reason: e.to_string(),
-        },
+        VE::ValueNotConservedInLegacyMode { consumed, produced } => {
+            TxValidationError::ValueNotConservedInLegacyMode { consumed, produced }
+        }
         VE::SubBadInputsUTxO { .. } => TxValidationError::ScriptFailed {
             reason: e.to_string(),
         },
@@ -2215,24 +2288,11 @@ mod tests {
                 "dugite parse guard; no Conway constructor",
             ),
             ("ZeroWithdrawal", "no Conway constructor"),
-            // ── Dijkstra-only: no typed arm yet ──
+            // ── Dijkstra-only ──
             (
                 "PtrPresentInCollateralReturn",
-                "Dijkstra UTXO; Dijkstra-only, no TxValidationError arm yet",
-            ),
-            (
-                "WithdrawalsExceedAccountBalance",
-                "Dijkstra UTXO tag 24 (#1507); Dijkstra-only, no TxValidationError arm yet",
-            ),
-            (
-                "DijkstraAccounts",
-                "Dijkstra ENTITIES / SUBENTITIES balance intervals and direct deposits; \
-                 Dijkstra-only, no TxValidationError arm yet",
-            ),
-            (
-                "DijkstraGuards",
-                "Dijkstra UTXOW / SUBUTXOW required top-level guards; Dijkstra-only, no \
-                 TxValidationError arm yet",
+                "UTXO 22 is typed by `enrich_validation_errors`, which takes the output from \
+                 the transaction. This arm is the fallback for a transaction without one.",
             ),
             (
                 "WithdrawalKeyNotAnAccount",
@@ -2242,10 +2302,6 @@ mod tests {
             (
                 "InSubTransaction",
                 "a failure of Dijkstra SUBLEDGERS; Dijkstra-only, no TxValidationError arm yet",
-            ),
-            (
-                "ValueNotConservedInLegacyMode",
-                "Dijkstra UTXO; Dijkstra-only, no TxValidationError arm yet",
             ),
             (
                 "SubBadInputsUTxO",

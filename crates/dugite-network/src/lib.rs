@@ -2054,6 +2054,34 @@ pub enum TxValidationError {
     /// [`ALL_INPUTS_SPENT_TEXT`].
     AllInputsAreSpent,
 
+    /// A failure of Dijkstra's ENTITIES about accounts that Conway has no constructor for
+    /// (cardano-ledger 12.0.1 `Dijkstra/Rules/Entities.hs`).
+    DijkstraEntities {
+        /// The constructor.
+        rule: &'static str,
+        /// The node's network, in the failures of addresses of another: `[tag, network, set]`.
+        /// Without it the failure is a map, `[tag, {account => value}]`.
+        network: Option<u8>,
+        /// The address and the encoded value of the map (empty in a set), in hex.
+        accounts: Vec<(String, String)>,
+    },
+    /// Dijkstra's UTXOW `MissingRequiredGuards` (19) and `MalformedGuardDatums` (20).
+    DijkstraGuards {
+        /// The constructor.
+        rule: &'static str,
+        /// 0 for a key, 1 for a script, and the hash, in the order of the set.
+        guards: Vec<(u8, [u8; 28])>,
+    },
+    /// Dijkstra's UTXO `PtrPresentInCollateralReturn` (22), with the encoded output in hex.
+    PtrPresentInCollateralReturn {
+        output_raw_cbor: String,
+    },
+    /// Dijkstra's UTXO `ValueNotConservedInLegacyMode` (23).
+    ValueNotConservedInLegacyMode {
+        consumed: dugite_primitives::value::WideValue,
+        produced: dugite_primitives::value::WideValue,
+    },
+
     /// Multiple validation errors collected.
     Multiple(Vec<TxValidationError>),
     /// Catch-all for other validation failures.

@@ -40,7 +40,7 @@ use super::guards::check_guard_datums;
 use super::{apply_direct_deposits, dijkstra_account_key, is_in_legacy_mode};
 use crate::state::DRepRegistration;
 use crate::utxo::UtxoLookup;
-use crate::validation::phase1::{dijkstra_batch_balance, script_hashes_needed};
+use crate::validation::phase1::{dijkstra_batch_balance, script_hashes_needed, wide_value};
 use crate::validation::{
     failing_native_scripts_among, native_scripts_provided, plutus_script_version_map,
     validate_level, ActiveProposal, Contains, Level, ValidationContext, ValidationError,
@@ -248,12 +248,10 @@ pub(in crate::validation) fn check_legacy_balance(
         return;
     }
     let alone = dijkstra_batch_balance(&tx.body, &[], utxo, params, pools);
-    let tokens_agree = alone.tokens_agree();
-    if alone.consumed != alone.produced || !tokens_agree {
+    if alone.consumed != alone.produced || !alone.tokens_agree() {
         errors.push(ValidationError::ValueNotConservedInLegacyMode {
-            consumed: alone.consumed,
-            produced: alone.produced,
-            tokens_agree,
+            consumed: wide_value(alone.consumed, &alone.consumed_assets),
+            produced: wide_value(alone.produced, &alone.produced_assets),
         });
     }
 }

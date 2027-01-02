@@ -9,7 +9,7 @@ use dugite_primitives::network::NetworkId;
 use dugite_primitives::transaction::{AccountBalanceInterval, Certificate};
 
 use super::{dijkstra_account_key, hex_encode, Accounts, Withdrawals};
-use crate::validation::ValidationError;
+use crate::validation::{AccountFault, ValidationError};
 
 type Intervals = [(Vec<u8>, AccountBalanceInterval)];
 
@@ -35,12 +35,16 @@ pub(crate) const STARTING: IntervalFailures = IntervalFailures {
     outside: "BalancesOutsideStartingAccountBalanceIntervals",
 };
 
-fn is_elsewhere(address: &[u8], network: Option<NetworkId>) -> bool {
+/// The fault of an address that is not of `network`, the node's.
+fn elsewhere(address: &[u8], network: Option<NetworkId>) -> Option<AccountFault> {
     let of = address.first().map(|header| header & 0x01);
-    network.is_some_and(|n| of != Some(n.to_u8()))
+    let other = network.filter(|n| of != Some(n.to_u8()));
+    other.map(AccountFault::NotOf)
 }
 
-fn fail(rule: &'static str, accounts: Vec<String>, errors: &mut Vec<ValidationError>) {
+type Faults = Vec<(String, AccountFault)>;
+
+fn fail(rule: &'static str, accounts: Faults, errors: &mut Vec<ValidationError>) {
     if !accounts.is_empty() {
         errors.push(ValidationError::DijkstraAccounts { rule, accounts });
     }
@@ -59,14 +63,15 @@ pub(crate) fn check_intervals(
     let (mut wrong_network, mut missing, mut outside) = (vec![], vec![], vec![]);
     for (address, interval) in intervals {
         let account = hex_encode(address);
-        if is_elsewhere(address, network) {
-            wrong_network.push(account);
+        if let Some(fault) = elsewhere(address, network) {
+            wrong_network.push((account, fault));
             continue;
         }
         match dijkstra_account_key(address).and_then(|key| accounts.get(&key)) {
-            None => missing.push(account),
+            None => missing.push((account, AccountFault::NoneForInterval(interval.clone()))),
             Some(balance) if !interval.contains(*balance) => {
-                outside.push(format!("{account} holds {}, not {interval:?}", balance.0));
+                let fault = AccountFault::Outside(*balance, interval.clone());
+                outside.push((account, fault));
             }
             Some(_) => {}
         }
@@ -88,15 +93,15 @@ pub(crate) fn check_direct_deposits(
     errors: &mut Vec<ValidationError>,
 ) {
     let (mut wrong_network, mut missing) = (vec![], vec![]);
-    for address in deposits.keys() {
-        let elsewhere = is_elsewhere(address, network);
+    for (address, amount) in deposits {
+        let elsewhere = elsewhere(address, network);
         let key = dijkstra_account_key(address);
         let is_there = |key| is_registered_after(certificates, &key, accounts);
-        if elsewhere || !key.is_some_and(is_there) {
-            missing.push(hex_encode(address));
+        if elsewhere.is_some() || !key.is_some_and(is_there) {
+            missing.push((hex_encode(address), AccountFault::NoneForDeposit(*amount)));
         }
-        if elsewhere {
-            wrong_network.push(hex_encode(address));
+        if let Some(fault) = elsewhere {
+            wrong_network.push((hex_encode(address), fault));
         }
     }
     let rule = "DirectDepositAddressesWithWrongNetwork";

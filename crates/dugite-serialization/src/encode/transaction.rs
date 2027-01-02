@@ -1232,7 +1232,7 @@ pub fn encode_account_balance_intervals(
 /// Encode a single `AccountBalanceInterval` as a 2-element CBOR array
 /// `[lower, upper]`, with `null` for missing bounds; an exact balance as the coin alone
 /// (`AccountBalanceExact exactCoin -> encCBOR exactCoin`, `Dijkstra/Scripts.hs` L682).
-pub(crate) fn encode_account_balance_interval(
+pub fn encode_account_balance_interval(
     iv: &dugite_primitives::transaction::AccountBalanceInterval,
 ) -> Vec<u8> {
     if let Some(exact) = iv.exact {

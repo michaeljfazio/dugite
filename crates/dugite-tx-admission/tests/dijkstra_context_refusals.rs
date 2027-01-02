@@ -147,3 +147,75 @@ fn a_context_error_of_a_sub_transaction_is_one_of_the_transaction() {
     };
     assert_eq!(reply(&tx, vec![VE::Phase2ContextError(error)]), expected);
 }
+
+/// Certificates that cannot be applied, with the replies of cardano-node 12.0.1 to seven
+/// transactions on a test network: registered already, not registered (to delegate), no such pool,
+/// DRep registered already, deposit one lovelace too high, not registered (to deregister), no such
+/// pool to retire.
+#[test]
+fn a_certificate_is_refused_as_cardano_node_refuses_it() {
+    let typed = |hash: &str| format!("{hash}00000000");
+    let (tx, _) = refused("v3 direct deposits");
+    for (error, expected) in [
+        (
+            VE::StakeKeyAlreadyRegistered {
+                credential_hash: typed("78a1276e1f676519ee0e3301f246cecb742a922fdd0c3aca901f9e65"),
+            },
+            "8201820282008201820182028200581c78a1276e1f676519ee0e3301f246cecb742a922fdd0c3aca901f9e65",
+        ),
+        (
+            VE::StakeKeyNotRegisteredForDelegation {
+                credential_hash: typed("d1b0d6f27a2a7132a27d95c1fdd88faa0922194a5cc9651e0061192a"),
+            },
+            "8201820282008201820182038200581cd1b0d6f27a2a7132a27d95c1fdd88faa0922194a5cc9651e0061192a",
+        ),
+        (
+            VE::DelegateePoolNotRegistered {
+                pool_id: "ab".repeat(28),
+            },
+            "820182028200820182018206581cabababababababababababababababababababababababababababab",
+        ),
+        (
+            VE::DRepAlreadyRegistered {
+                credential_hash: typed("2eb9226f301a09ecb245f75308910cf859af26091a666c8c7350cd5a"),
+            },
+            "8201820282008201820382008200581c2eb9226f301a09ecb245f75308910cf859af26091a666c8c7350cd5a",
+        ),
+        (
+            VE::StakeRegistrationDepositMismatch {
+                declared: 2_000_001,
+                expected: 2_000_000,
+            },
+            "820182028200820182018207821a001e84811a001e8480",
+        ),
+        (
+            VE::StakeKeyNotRegisteredForDeregistration {
+                credential_hash: typed("abeb2b52a05a5f6a8b25936499265e2398bb93ef777b4a167516d497"),
+            },
+            "8201820282008201820182038200581cabeb2b52a05a5f6a8b25936499265e2398bb93ef777b4a167516d497",
+        ),
+        (
+            VE::StakePoolNotRegisteredForRetirement {
+                pool_id: "58a333fc3df42e6b2dd24ae83648534bb38a8f06b70eb07c987d760c".into(),
+            },
+            "820182028200820182028200581c58a333fc3df42e6b2dd24ae83648534bb38a8f06b70eb07c987d760c",
+        ),
+    ] {
+        let case = format!("{error:?}");
+        assert_eq!(reply(&tx, vec![error]), format!("81820781{expected}"), "{case}");
+    }
+}
+
+/// Withdrawals of a whole batch may come to more than a `Word64`; the sum is a `Coin`, which is an
+/// `Integer` (`WithdrawalAmountsExceedingOriginalBalance`, cardano-ledger 12.0.1
+/// `Dijkstra/Rules/Entities.hs`).
+#[test]
+fn withdrawals_over_the_balance_are_told_with_their_whole_sum() {
+    let (tx, _) = refused("v3 direct deposits");
+    let account = "e0".to_string() + &"11".repeat(28);
+    let error = VE::WithdrawalsExceedAccountBalance {
+        exceeded: vec![(account.clone(), 1 << 64, 7)],
+    };
+    let expected = format!("81820781820182028205a1581d{account}82c24901000000000000000007");
+    assert_eq!(reply(&tx, vec![error]), expected);
+}

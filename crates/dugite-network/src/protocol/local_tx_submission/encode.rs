@@ -90,9 +90,9 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
         })
         .collect();
     if era_id == CONWAY_ERA_ID {
-        failures.sort_by_key(|failure| report_rank(failure, &UTXO_CHECK_ORDER));
+        failures.sort_by_key(|failure| report_rank(failure, &CONWAY_CHECK_ORDER));
     } else if era_id >= DIJKSTRA_ERA_ID {
-        let ranked = failures.iter().zip(&errors).map(|(conway, err)| {
+        let own = failures.iter().zip(&errors).map(|(conway, err)| {
             let mut own = Vec::new();
             if !encode_dijkstra_failure(&mut Encoder::new(&mut own), err) {
                 own = into_dijkstra(conway).unwrap_or_else(|| {
@@ -102,11 +102,10 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
                     text
                 });
             }
-            (report_rank(conway, &DIJKSTRA_UTXO_CHECK_ORDER), own)
+            own
         });
-        let mut ranked: Vec<_> = ranked.collect();
-        ranked.sort_by_key(|(rank, _)| *rank);
-        failures = ranked.into_iter().map(|(_, own)| own).collect();
+        failures = own.collect();
+        failures.sort_by_key(|failure| report_rank(failure, &DIJKSTRA_CHECK_ORDER));
     }
     list_open(&mut enc, failures.len());
     for failure in &failures {
@@ -122,42 +121,69 @@ const CONWAY_ERA_ID: u16 = 6;
 /// That of Dijkstra.
 const DIJKSTRA_ERA_ID: u16 = 7;
 
-/// `ConwayLedgerPredFailure` tags in the order LEDGER checks them: its own checks, CERTS, GOV,
-/// UTXOW (`Conway/Rules/Ledger.hs` L384-462 of cardano-ledger 12.0.1, the two withdrawal failures in
-/// `Shelley/Rules/Ledger.hs` L370-388; `Dijkstra/Rules/Ledger.hs` L412-482 has the same order). Our
-/// text fallback has MEMPOOL's tag, 7, and goes last.
-const LEDGER_CHECK_ORDER: [u8; 9] = [5, 6, 4, 8, 9, 2, 3, 1, 7];
+/// The order in which an era's rules check, as the tags of their failures.
+struct CheckOrder {
+    ledger: &'static [u8],
+    utxow: &'static [u8],
+    utxo: &'static [u8],
+    /// Of Dijkstra's ENTITIES, LEDGER tag 2; empty in Conway, whose CERTS that is.
+    entities: &'static [u8],
+}
 
-/// `ConwayUtxowPredFailure` tags in the order `babbageUtxowTransition` checks them
-/// (`Babbage/Rules/Utxow.hs` L340-404), which Dijkstra's keeps.
-const UTXOW_CHECK_ORDER: [u8; 18] = [
-    4, 9, 3, 14, 11, 12, 15, 10, 1, 2, 5, 6, 7, 8, 16, 17, 13, 18,
-];
+/// Conway's order.
+///
+/// LEDGER: its own checks, CERTS, GOV, UTXOW (`Conway/Rules/Ledger.hs` L384-462 of cardano-ledger
+/// 12.0.1, the two withdrawal failures in `Shelley/Rules/Ledger.hs` L370-388). Our text fallback
+/// has MEMPOOL's tag, 7, and goes last.
+///
+/// UTXOW: `babbageUtxowTransition` (`Babbage/Rules/Utxow.hs` L340-404).
+///
+/// UTXO: `babbageUtxoValidation` (`Babbage/Rules/Utxo.hs` L345-427) with the collateral group of
+/// `validateTotalCollateral` (L223-243) in place, then UTXOS (0).
+const CONWAY_CHECK_ORDER: CheckOrder = CheckOrder {
+    ledger: &[5, 6, 4, 8, 9, 2, 3, 1, 7],
+    utxow: &[
+        4, 9, 3, 14, 11, 12, 15, 10, 1, 2, 5, 6, 7, 8, 16, 17, 13, 18,
+    ],
+    utxo: &[
+        22, 2, 17, 4, // disjoint reference inputs, validity interval, forecast, no inputs
+        5, 13, 15, 12, 20, 19, // the fee, then the collateral
+        1, 6, // bad inputs, value not conserved
+        9, 21, 11, 10, 7, 8, 16, // outputs, networks
+        3, 14, 18, // tx size, execution units, too many collateral inputs
+        0,
+    ],
+    entities: &[],
+};
 
-/// `ConwayUtxoPredFailure` tags in the order UTXO checks them: `babbageUtxoValidation`
-/// (`Babbage/Rules/Utxo.hs` L345-427) with the collateral group of `validateTotalCollateral`
-/// (L223-243) in place, then UTXOS (0).
-const UTXO_CHECK_ORDER: [u8; 23] = [
-    22, 2, 17, 4, // disjoint reference inputs, validity interval, forecast, no inputs
-    5, 13, 15, 12, 20, 19, // the fee, then the collateral
-    1, 6, // bad inputs, value not conserved
-    9, 21, 11, 10, 7, 8, 16, // outputs, networks
-    3, 14, 18, // tx size, execution units, too many collateral inputs
-    0,
-];
+/// Dijkstra's order, in its own numbers (cardano-ledger 12.0.1 `Dijkstra/Rules/`: `Ledger.hs`
+/// L412-482, `Utxow.hs` L262-336, `Utxo.hs` L359-444, `Entities.hs` L276-343).
+const DIJKSTRA_CHECK_ORDER: CheckOrder = CheckOrder {
+    ledger: &[6, 4, 5, 2, 3, 1],
+    utxow: &[
+        4, 9, 3, 14, 11, 12, 15, 10, 1, 2, 5, 6, 7, 8, 16, 17, 13, 18, 19, 20,
+    ],
+    utxo: &[
+        21, 2, 16, 4, // disjoint reference inputs, validity interval, forecast, no inputs
+        1, 5, 12, 14, 11, 19, 18, // bad inputs, the fee, the collateral
+        6, 23, // value not conserved, and not without the sub-transactions
+        20, 10, 9, 7, 15, // outputs, networks
+        22, // a pointer in the collateral return
+        3, 13, 17, // tx size, execution units, too many collateral inputs
+        0,
+    ],
+    entities: &[
+        1, 6, // addresses of another network: withdrawals, deposits
+        8, 9, 10, 11, 12, 13, // the balance intervals
+        3, 5, // withdrawals, against the accounts before the transaction
+        2, 4, // and against those that its sub-transactions leave
+        0, // CERTS
+        7, // deposits to accounts that are not there after it
+    ],
+};
 
-/// The same in Dijkstra (`Dijkstra/Rules/Utxo.hs` L359-444): bad inputs come before the fee.
-const DIJKSTRA_UTXO_CHECK_ORDER: [u8; 23] = [
-    22, 2, 17, 4, // disjoint reference inputs, validity interval, forecast, no inputs
-    1, 5, 13, 15, 12, 20, 19, // bad inputs, the fee, the collateral
-    6,  // value not conserved
-    9, 21, 11, 10, 7, 8, 16, // outputs, networks
-    3, 14, 18, // tx size, execution units, too many collateral inputs
-    0,
-];
-
-/// Where a failure stands in the list that cardano-node sends, from its encoding as a
-/// `ConwayLedgerPredFailure` and the order in which the era's UTXO checks.
+/// Where a failure stands in the list that cardano-node sends, from its encoding and the order in
+/// which the era's rules check.
 ///
 /// The small-steps of cardano-ledger 12.0.1 puts a new failure at the END of the list, a callee's
 /// as well (`Control/State/Transition/Extended.hs` L722-738), so every rule of every era reports in
@@ -168,9 +194,22 @@ const DIJKSTRA_UTXO_CHECK_ORDER: [u8; 23] = [
 /// members, and tells it first (`Conway/Rules/Mempool.hs` L125-148). Failures with the same rank
 /// keep the order they came in; that includes everything inside CERTS and inside GOV. Eras before
 /// Conway are not ranked.
-fn report_rank(failure: &[u8], utxo_order: &[u8]) -> (usize, usize, usize) {
-    // Every level is `[tag, ..]`; only the UTXOW and UTXO levels are looked into.
-    let mut dec = minicbor::Decoder::new(failure);
+fn report_rank(failure: &[u8], order: &CheckOrder) -> (usize, usize, usize) {
+    let is_dijkstra = !order.entities.is_empty();
+    // MEMPOOL's text, and the LEDGER failure: in Dijkstra the two are one level deeper.
+    let (text, ledger) = match failure {
+        [0x82, 7, text @ ..] if !is_dijkstra => (text, failure),
+        [0x82, 2, text @ ..] if is_dijkstra => (text, &[][..]),
+        [0x82, 1, ledger @ ..] if is_dijkstra => (&[][..], ledger),
+        _ if is_dijkstra => (&[][..], &[][..]),
+        _ => (&[][..], failure),
+    };
+    let text = minicbor::Decoder::new(text).str();
+    if text.is_ok_and(|text| text.starts_with(UNELECTED_VOTERS)) {
+        return (0, 0, 0);
+    }
+    // Every level is `[tag, ..]`; only UTXOW, UTXO and ENTITIES are looked into.
+    let mut dec = minicbor::Decoder::new(ledger);
     let mut tag = || {
         dec.array().ok()?;
         dec.u8().ok()
@@ -181,17 +220,13 @@ fn report_rank(failure: &[u8], utxo_order: &[u8]) -> (usize, usize, usize) {
         known.unwrap_or(order.len()) + 1
     };
     let ledger = tag();
-    let rank = position(&LEDGER_CHECK_ORDER, ledger);
+    let rank = position(order.ledger, ledger);
     match ledger {
         Some(1) => match tag() {
-            Some(0) => (
-                rank,
-                UTXOW_CHECK_ORDER.len() + 2,
-                position(utxo_order, tag()),
-            ),
-            utxow => (rank, position(&UTXOW_CHECK_ORDER, utxow), 0),
+            Some(0) => (rank, order.utxow.len() + 2, position(order.utxo, tag())),
+            utxow => (rank, position(order.utxow, utxow), 0),
         },
-        Some(7) if dec.str().is_ok_and(|t| t.starts_with(UNELECTED_VOTERS)) => (0, 0, 0),
+        Some(2) if is_dijkstra => (rank, position(order.entities, tag()), 0),
         _ => (rank, 0, 0),
     }
 }
@@ -1730,6 +1765,11 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::AllInputsAreSpent => {
             encode_mempool_fallback(enc, crate::ALL_INPUTS_SPENT_TEXT);
         }
+        // Dijkstra's alone: see `encode_dijkstra_only`.
+        TxValidationError::DijkstraEntities { .. }
+        | TxValidationError::DijkstraGuards { .. }
+        | TxValidationError::PtrPresentInCollateralReturn { .. }
+        | TxValidationError::ValueNotConservedInLegacyMode { .. } => partial_fallback(enc, err),
 
         // ── Fallback for all unmapped variants ──
         // ConwayMempoolFailure (Ledger tag 7): [7, "descriptive text"]
@@ -2352,7 +2392,8 @@ fn encode_pool_failure(
 }
 
 /// A failure whose content Dijkstra has in another form, with nothing written and `false` if `err`
-/// is not one: that of spent inputs, those of its POOL rule and those of a script context.
+/// is not one: that of spent inputs, those that only Dijkstra has, those of its POOL rule and those
+/// of a script context.
 fn encode_dijkstra_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxValidationError) -> bool {
     use crate::ContextTranslationError as C;
     let context = match err {
@@ -2371,13 +2412,106 @@ fn encode_dijkstra_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxValidationEr
                 None => return false,
             }
         }
-        _ => return encode_dijkstra_pool_failure(enc, err),
+        _ => {
+            let own = encode_dijkstra_only(err);
+            enc.writer_mut()
+                .extend_from_slice(own.as_deref().unwrap_or_default());
+            return own.is_some() || encode_dijkstra_pool_failure(enc, err);
+        }
     };
     // LedgerFailure 1, UTXOW 1, UTXO 0, UTXOS 0, CollectErrors 1, of a list of one, BadTranslation 3.
     let levels = [0x82, 1, 0x82, 1, 0x82, 0, 0x82, 0, 0x82, 1, 0x81, 0x82, 3];
     enc.writer_mut().extend_from_slice(&levels);
     encode_dijkstra_context_error(enc, &context);
     true
+}
+
+/// The constructors of `DijkstraEntitiesPredFailure` by their tags (cardano-ledger 12.0.1
+/// `Dijkstra/Rules/Entities.hs` L156-169).
+const ENTITIES_FAILURES: [&str; 14] = [
+    "CertsFailure",
+    "WithdrawalAddressesWithWrongNetwork",
+    "WithdrawalAccountsMissing",
+    "WithdrawalAccountsMissingFromOriginal",
+    "WithdrawalPositiveNonDrainingAmountsInLegacyMode",
+    "WithdrawalAmountsExceedingOriginalBalance",
+    "DirectDepositAddressesWithWrongNetwork",
+    "DirectDepositAccountsMissing",
+    "WrongNetworkInAccountBalanceIntervals",
+    "MissingAccountsInAccountBalanceIntervals",
+    "BalancesOutsideAccountBalanceIntervals",
+    "WrongNetworkInStartingAccountBalanceIntervals",
+    "MissingAccountsInStartingAccountBalanceIntervals",
+    "BalancesOutsideStartingAccountBalanceIntervals",
+];
+
+/// A failure of ENTITIES, UTXOW or UTXO that Conway has no constructor for. `None` if `err` is
+/// another one, or holds what cannot be encoded.
+fn encode_dijkstra_only(err: &TxValidationError) -> Option<Vec<u8>> {
+    let mut own = Vec::new();
+    let mut e = Encoder::new(&mut own);
+    // LedgerFailure 1, then the numbers of LEDGER and of the rules below it.
+    let levels: &[u8] = match err {
+        TxValidationError::DijkstraEntities {
+            rule,
+            network,
+            accounts,
+        } => {
+            let tag = ENTITIES_FAILURES.iter().position(|name| name == rule)?;
+            let accounts = sorted_by_account(accounts, |(account, _)| account);
+            e.array(if network.is_some() { 3 } else { 2 }).ok()?;
+            e.u8(tag as u8).ok()?;
+            match network {
+                Some(network) => {
+                    e.u8(*network).ok()?;
+                    set_open(&mut e, accounts.len());
+                }
+                None => map_open(&mut e, accounts.len()),
+            }
+            for (account, value) in &accounts {
+                e.bytes(&hex::decode(account).ok()?).ok()?;
+                e.writer_mut().extend(hex::decode(value).ok()?);
+            }
+            match network {
+                Some(_) => set_close(&mut e, accounts.len()),
+                None => map_close(&mut e, accounts.len()),
+            }
+            &[0x82, 1, 0x82, 2]
+        }
+        TxValidationError::DijkstraGuards { rule, guards } => {
+            let tag = match *rule {
+                "MissingRequiredGuards" => 19,
+                "MalformedGuardDatums" => 20,
+                _ => return None,
+            };
+            e.array(2).ok()?;
+            e.u8(tag).ok()?;
+            set_open(&mut e, guards.len());
+            for (kind, hash) in guards {
+                encode_credential(&mut e, *kind, hash);
+            }
+            set_close(&mut e, guards.len());
+            &[0x82, 1, 0x82, 1]
+        }
+        TxValidationError::PtrPresentInCollateralReturn { output_raw_cbor } => {
+            e.array(2).ok()?;
+            e.u8(22).ok()?;
+            e.writer_mut().extend(hex::decode(output_raw_cbor).ok()?);
+            &[0x82, 1, 0x82, 1, 0x82, 0]
+        }
+        TxValidationError::ValueNotConservedInLegacyMode { consumed, produced } => {
+            e.array(2).ok()?;
+            e.u8(23).ok()?;
+            e.array(2).ok()?;
+            for value in [consumed, produced] {
+                e.writer_mut()
+                    .extend(dugite_serialization::encode_wide_value(value));
+            }
+            &[0x82, 1, 0x82, 1, 0x82, 0]
+        }
+        _ => return None,
+    };
+    Some([levels, &own].concat())
 }
 
 /// `DijkstraContextError` (cardano-ledger 12.0.1 `Dijkstra/TxInfo.hs` L265-289). Its last,
@@ -2458,9 +2592,10 @@ fn encode_dijkstra_context_error(
 }
 
 /// A failure in Conway's form as Dijkstra has it (cardano-ledger 12.0.1, `Dijkstra/Rules/`
-/// `Mempool.hs` L120, `Ledger.hs` L257, `Utxow.hs`, `Utxo.hs` and `Gov.hs`): one level more, other
-/// numbers, and two values that differ as one pair, the supplied one first. `None` for CERTS and the
-/// withdrawals, which are in the ENTITIES rule there.
+/// `Mempool.hs` L120, `Ledger.hs` L257, `Utxow.hs`, `Utxo.hs`, `Gov.hs`, `Entities.hs` L156-161 and
+/// `GovCert.hs` L79-84): one level more, other numbers, and two values that differ as one pair, the
+/// supplied one first. The withdrawals and CERTS are in the ENTITIES rule there. `None` for what
+/// Dijkstra has no constructor for; its POOL is in [`encode_dijkstra_pool_failure`].
 fn into_dijkstra(conway: &[u8]) -> Option<Vec<u8>> {
     let split = |fields: &[u8]| {
         let mut d = minicbor::Decoder::new(fields);
@@ -2475,6 +2610,21 @@ fn into_dijkstra(conway: &[u8]) -> Option<Vec<u8>> {
     };
     let own: Vec<u8> = match conway {
         [0x82, 7, text @ ..] => return Some([&[0x82, 2], text].concat()),
+        // WrongNetworkWithdrawal, ConwayWithdrawalsMissingAccounts, ConwayIncompleteWithdrawals.
+        [0x82, 1, 0x82, 0, 0x83, 8, fields @ ..] => [&[0x82, 2, 0x83, 1], fields].concat(),
+        [0x82, 8, fields @ ..] => [&[0x82, 2, 0x82, 2], fields].concat(),
+        [0x82, 9, fields @ ..] => [&[0x82, 2, 0x82, 4], fields].concat(),
+        // DELEG is Conway's. In GOVCERT the deposit and the refund of a DRep are a pair.
+        [0x82, 2, cert @ ..] => {
+            let cert = match cert {
+                [0x82, 1, 0x82, 3, 0x83, tag @ (2 | 4), fields @ ..] => {
+                    [&[0x82, 1, 0x82, 3], &pair(*tag, fields)[..]].concat()
+                }
+                [0x82, 1, 0x82, 1 | 3, ..] => cert.to_vec(),
+                _ => return None,
+            };
+            [&[0x82, 2, 0x82, 0], &cert[..]].concat()
+        }
         [0x82, 1, 0x82, 0, head, tag, fields @ ..] => {
             let utxo = match tag {
                 0..=2 | 4 | 7 => conway[4..].to_vec(),
@@ -3351,32 +3501,32 @@ mod tests {
     }
 
     /// The order in which cardano-node 12.0.1 told the failures of one transaction that breaks 16
-    /// rules, written with Conway's numbers. Sorting any other order gives this one.
+    /// rules. Sorting any other order gives this one.
     #[test]
     fn a_dijkstra_refusal_lists_its_failures_in_cardano_nodes_order() {
         let told: Vec<Vec<u8>> = [
-            "820500", // the treasury value
-            "820300", // GOV
-            "8201820900",
-            "8201820f00",
-            "8201820200",
-            "8201820600",
-            "8201821200", // UTXOW
-            "82018200820200",
-            "82018200820100",
-            "82018200820500", // UTXO: validity, inputs, fee
-            "82018200821400",
-            "82018200820600", // collateral, value
-            "82018200821500",
-            "82018200820700",
-            "82018200821000", // outputs, networks
-            "82018200821200", // too many collateral inputs
+            "8201820400", // the treasury value
+            "8201820300", // GOV
+            "82018201820900",
+            "82018201820f00",
+            "82018201820200",
+            "82018201820600",
+            "82018201821200", // UTXOW
+            "820182018200820200",
+            "820182018200820100",
+            "820182018200820500", // UTXO: validity, inputs, fee
+            "820182018200821300",
+            "820182018200820600", // collateral, value
+            "820182018200821400",
+            "820182018200820700",
+            "820182018200820f00", // outputs, networks
+            "820182018200821100", // too many collateral inputs
         ]
         .map(|text| hex::decode(text).unwrap())
         .to_vec();
         let mut sorted = told.clone();
         sorted.reverse();
-        sorted.sort_by_key(|failure| report_rank(failure, &DIJKSTRA_UTXO_CHECK_ORDER));
+        sorted.sort_by_key(|failure| report_rank(failure, &DIJKSTRA_CHECK_ORDER));
         assert_eq!(sorted, told);
     }
 
@@ -3404,6 +3554,14 @@ mod tests {
             // LEDGER: the treasury value 5 -> 4, the size of the reference scripts 6 -> 5.
             ("83050102", "82018204820201"),
             ("83060102", "82018205820102"),
+            // ENTITIES: three failures of withdrawals, and CERTS with the DRep's deposit and refund.
+            ("82018200830800 80", "820182028301 0080"),
+            ("8208a0", "820182028202a0"),
+            ("8209a0", "820182028204a0"),
+            ("820282018201820780", "82018202820082018201820780"),
+            ("8202820182038201 80", "82018202820082018203820180"),
+            ("820282018203830201 02", "820182028200820182038202820102"),
+            ("820282018203830401 02", "820182028200820182038204820102"),
             // The mempool's own text.
             ("82076178", "82026178"),
         ] {
@@ -3414,8 +3572,8 @@ mod tests {
                 "{conway}"
             );
         }
-        // CERTS and the withdrawals are in ENTITIES there: not one number, another tree.
-        for conway in ["82028201 82008101", "820481 01", "820881 01", "820981 01"] {
+        // A withdrawal needs no DRep there, and POOL has a form of its own.
+        for conway in ["82048101", "820282018202820080"] {
             let bytes = hex::decode(conway.replace(' ', "")).unwrap();
             assert_eq!(into_dijkstra(&bytes), None, "{conway}");
         }
@@ -3425,6 +3583,109 @@ mod tests {
         };
         let reply = encode_apply_tx_err(&err, DIJKSTRA_ERA_ID);
         assert!(hex::encode(&reply).starts_with("818207818202"), "{reply:?}");
+    }
+
+    /// The failures of ENTITIES and UTXO that only Dijkstra has, from cardano-ledger 12.0.1
+    /// `Dijkstra/Rules/{Entities,Utxo,Utxow}.hs`; accounts and credentials in the order of their
+    /// sets, a script before a key. Conway can only say that the transaction is not valid.
+    #[test]
+    fn the_failures_that_only_dijkstra_has_are_told_as_such() {
+        let account = |header: u8, byte| hex::encode([vec![header], vec![byte; 28]].concat());
+        let (key, script) = (account(0xe0, 1), account(0xf0, 2));
+        let entities = |rule, network, of_key: &str, of_script: &str| {
+            let of = |account: &String, value: &str| (account.clone(), value.to_string());
+            TxValidationError::DijkstraEntities {
+                rule,
+                network,
+                accounts: vec![of(&key, of_key), of(&script, of_script)],
+            }
+        };
+        let wide = |coin| dugite_primitives::value::WideValue {
+            coin,
+            multi_asset: Default::default(),
+        };
+        let guards = vec![(1, [2; 28]), (0, [1; 28])];
+        let set = format!("8201581c{}8200581c{}", "02".repeat(28), "01".repeat(28));
+        for (err, own) in [
+            (
+                entities("DirectDepositAccountsMissing", None, "05", "06"),
+                format!("82028207a2581d{script}06581d{key}05"),
+            ),
+            (
+                entities("WrongNetworkInAccountBalanceIntervals", Some(1), "", ""),
+                format!("8202830801d9010282581d{script}581d{key}"),
+            ),
+            (
+                TxValidationError::DijkstraGuards {
+                    rule: "MissingRequiredGuards",
+                    guards: guards.clone(),
+                },
+                format!("82018213d9010282{set}"),
+            ),
+            (
+                TxValidationError::DijkstraGuards {
+                    rule: "MalformedGuardDatums",
+                    guards,
+                },
+                format!("82018214d9010282{set}"),
+            ),
+            (
+                TxValidationError::PtrPresentInCollateralReturn {
+                    output_raw_cbor: "a0".into(),
+                },
+                "820182008216a0".into(),
+            ),
+            (
+                TxValidationError::ValueNotConservedInLegacyMode {
+                    consumed: wide(5),
+                    produced: wide(6),
+                },
+                "820182008217820506".into(),
+            ),
+        ] {
+            let reply = |era| hex::encode(encode_apply_tx_err(&err, era));
+            assert_eq!(reply(DIJKSTRA_ERA_ID), format!("818207818201{own}"));
+            assert!(reply(CONWAY_ERA_ID).starts_with("818206818207"), "{err:?}");
+        }
+    }
+
+    /// The names by which the failures of ENTITIES come have the numbers that ENTITIES gives them,
+    /// and go in the order in which it checks.
+    #[test]
+    fn a_refusal_lists_the_failures_of_entities_in_their_order() {
+        let entities = |rule| TxValidationError::DijkstraEntities {
+            rule,
+            network: None,
+            accounts: vec![],
+        };
+        // All but CERTS, by number, with one failure of LEDGER that is checked before them.
+        let mut failures: Vec<_> = ENTITIES_FAILURES[1..]
+            .iter()
+            .copied()
+            .map(entities)
+            .collect();
+        failures.push(TxValidationError::StakeKeyHasNonZeroAccountBalanceDELEG { balance: 1 });
+        failures.push(TxValidationError::TreasuryValueMismatch {
+            supplied: 1,
+            expected: 2,
+        });
+        let reply = encode_apply_tx_err(&TxValidationError::Multiple(failures), 7);
+        let mut dec = minicbor::Decoder::new(&reply);
+        dec.array().unwrap();
+        dec.array().unwrap();
+        dec.u8().unwrap();
+        let tags = (0..dec.array().unwrap().unwrap()).map(|_| {
+            let start = dec.position();
+            dec.skip().unwrap();
+            let failure = &reply[start..dec.position()];
+            assert_eq!(failure[..2], [0x82, 1]);
+            (failure[3], failure[5])
+        });
+        let order = [1, 6, 8, 9, 10, 11, 12, 13, 3, 5, 2, 4, 0, 7];
+        let expected = [(4, 1)].into_iter().chain(order.map(|tag| (2, tag)));
+        let tags: Vec<_> = tags.collect();
+        // The fields of the treasury's failure are a pair of 1 and 2.
+        assert_eq!(tags, expected.collect::<Vec<_>>());
     }
 
     /// What cardano-node 12.0.1 answers in Dijkstra to a transaction whose inputs are all spent,
