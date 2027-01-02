@@ -12,15 +12,17 @@
 # `ConwayMempoolFailure "transaction validation failed"`, so a test that only
 # checked for rejection passed while the wire form was wrong.
 
-# expect_cert_rejection <name> <signed-tx> <expected-constructor> [<note>]
-# The constructor is an extended regex: `A|B` for one that was renamed.
+# expect_cert_rejection <name> <signed-tx> <expected-constructor> <reply> [<note>]
+# The constructor is an extended regex: `A|B` for one that was renamed. <reply> is one for the bytes of
+# the whole reply, as cardano-node 12.0.1 sent them (cert_reply for the certificates).
 #
 # Three outcomes, all distinct:
 #   accepted            -> FAIL (dugite too lax)
-#   rejected, named     -> PASS
+#   rejected, named     -> PASS, if both nodes reply with the same bytes, and those are <reply>.
+#                          Both replies are in the row.
 #   rejected, different -> FAIL (reject-reason divergence)
 expect_cert_rejection() {
-    local name="$1" signed="$2" want="$3" note="${4:-}"
+    local name="$1" signed="$2" want="$3" reply="$4" note="${5:-}"
     local out rc
     out=$(cardano-cli conway transaction submit \
             --testnet-magic "$LD_MAGIC" --socket-path "$ZOO_SOCKET" \
@@ -41,8 +43,14 @@ expect_cert_rejection() {
     local matched
     matched=$(echo "$out" | grep -oE "$want" | head -1 || true)
     if [ -n "$matched" ]; then
-        zoo_ok "$name: rejected with $matched${note:+ ($note)}"
-        zoo_record "$name" PASS "" "rejected-$matched"
+        local raw
+        if ! raw=$(zoo_same_refusal "$signed" "$reply"); then
+            zoo_fail "$name: rejected with $matched, but the replies are not equal or another refusal: $raw"
+            zoo_record "$name" FAIL "" "replies-differ-or-not-$matched: $raw"
+            return 1
+        fi
+        zoo_ok "$name: rejected with $matched${note:+ ($note)}: $raw"
+        zoo_record "$name" PASS "" "rejected-$matched $raw"
         return 0
     fi
     local got
@@ -73,4 +81,18 @@ cert_build_signed() {   # cert_build_signed <name> <addr> <skey...> -- <build ar
     for k in "${skeys[@]}"; do args+=(--signing-key-file "$k"); done
     cardano-cli conway transaction sign "${args[@]}" --out-file "$signed" >/dev/null || return 1
     printf '%s' "$signed"
+}
+
+# The reply to a certificate: the levels above CERT of the era, then <bytes of the CERT failure>.
+cert_reply() {
+    echo "^$(zoo_rule_of_era 82028182068182028201 8202818207818201820282008201)$1\$"
+}
+KEY_HASH='8200581c[0-9a-f]{56}'
+
+# A stake account that the ledger has never seen: <path>.vkey, .skey and .addr.
+cert_fresh_account() { # <path>
+    cardano-cli conway stake-address key-gen \
+        --verification-key-file "$1.vkey" --signing-key-file "$1.skey" || return 1
+    cardano-cli conway stake-address build --stake-verification-key-file "$1.vkey" \
+        --testnet-magic "$LD_MAGIC" --out-file "$1.addr"
 }

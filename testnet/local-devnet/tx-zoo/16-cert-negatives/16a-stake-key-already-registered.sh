@@ -95,10 +95,10 @@ SIGNED=$(cert_build_signed "$NAME" "$ADDR" "$WA/payment.skey" "$WA/stake.skey" -
             --certificate-file "$CERT") || {
     # cardano-cli's `build` resolves the ledger state and may refuse locally.
     if grep -qiE "StakeKeyRegistered|AccountAlreadyRegistered|already registered" "$ZOO_LOGS/$NAME.err"; then
-        zoo_ok "refused at build (stake key already registered)"
-        zoo_record "$NAME" PASS "" "rejected-DelegAccountAlreadyRegistered-at-build"; exit 0
+        zoo_fail "refused at build (stake key already registered): no node was asked"
+        zoo_record "$NAME" FAIL "" "harness: refused-at-build: no node was asked"; exit 1
     fi
     zoo_fail "build failed unexpectedly: $(grep -m1 Error "$ZOO_LOGS/$NAME.err" | cut -c1-140)"
     zoo_record "$NAME" FAIL "" "build-failed"; exit 1
 }
-expect_cert_rejection "$NAME" "$SIGNED" "DelegAccountAlreadyRegistered|StakeKeyRegisteredDELEG"
+expect_cert_rejection "$NAME" "$SIGNED" "DelegAccountAlreadyRegistered|StakeKeyRegisteredDELEG" "$(cert_reply "82018202$KEY_HASH")"
